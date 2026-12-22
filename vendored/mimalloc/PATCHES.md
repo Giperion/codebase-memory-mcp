@@ -66,11 +66,11 @@ upstream line as a blocked subprocess call.
 
 ## Build configuration
 
-`Makefile.cbm` compiles the production object with `-DMI_PROFILE=0`, which
+`CMakeLists.txt` compiles the object with `MI_PROFILE=0`, which
 leaves out mimalloc's allocation-sampling profiler (on by default since 3.5.2)
-and its sample countdown on the allocation path. Pinned by: the banner fixture
-in `tests/test_prod_allocator_contract.sh` (a profiling build prints a
-`profiling` line). The test build keeps upstream's default.
+and its sample countdown on the allocation path, with `MI_DEBUG=0` (the release
+build) and with `MI_MALLOC_OVERRIDE=1`, which replaces `malloc` and `free` of the
+static MSVC runtime.
 
 ## Dropped patches
 
@@ -90,6 +90,5 @@ in `tests/test_prod_allocator_contract.sh` (a profiling build prints a
    them to "Dropped patches" with the upstream reference).
 3. Update the pin in this file and `versionInfo` in
    `scripts/ci/generate-sbom.py`, then run `scripts/security-vendored.sh --update`.
-4. After `make -f Makefile.cbm cbm`, run
-   `bash tests/test_prod_allocator_contract.sh build/c` on Linux and macOS
-   (`scripts/test.sh` runs it on every CI leg), and `scripts/security-vendored.sh`.
+4. Rebuild and check that the log at `CBM_LOG_LEVEL=info` still says
+   `mem.allocator.owned classes=all`.

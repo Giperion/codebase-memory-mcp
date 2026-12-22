@@ -1,8 +1,7 @@
 /*
  * slab_alloc.h — Slab allocator for tree-sitter.
  *
- * Replaces malloc/calloc/realloc/free for ALL tree-sitter allocations
- * to eliminate ptmalloc2's per-thread arena fragmentation.
+ * Replaces malloc/calloc/realloc/free for ALL tree-sitter allocations.
  *
  * Tier 1 (≤64B): Fixed-size slab free list — O(1) alloc/free.
  *   Matches tree-sitter SubtreeHeapData (CBM_SZ_64 bytes). Backed by

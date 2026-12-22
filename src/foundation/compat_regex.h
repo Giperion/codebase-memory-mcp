@@ -1,10 +1,7 @@
 /*
- * compat_regex.h — Portable regular expression API.
+ * compat_regex.h — Regular expression API (vendored TRE).
  *
- * POSIX: direct wrappers around <regex.h> (regcomp, regexec, regfree).
- * Windows: TODO — vendor TRE regex or use a C++ wrapper around <regex>.
- *
- * Uses our own types so callers never include <regex.h> directly.
+ * Uses our own types so callers never include TRE's regex.h directly.
  */
 #ifndef CBM_COMPAT_REGEX_H
 #define CBM_COMPAT_REGEX_H
@@ -50,10 +47,8 @@ enum {
 
 /* ── Types ────────────────────────────────────────────────────── */
 
-/* Opaque regex handle — sized to hold the platform's regex_t. */
+/* Opaque regex handle — sized to hold TRE's regex_t (~80 bytes). */
 typedef struct {
-    /* CBM_SZ_256 bytes should be large enough for any platform's regex_t.
-     * POSIX regex_t is typically 48-CBM_SZ_64 bytes; TRE is ~80 bytes. */
     char opaque[CBM_SZ_256];
 } cbm_regex_t;
 

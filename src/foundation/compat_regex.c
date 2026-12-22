@@ -1,13 +1,10 @@
 /*
- * compat_regex.c — Portable regular expression implementation.
+ * compat_regex.c — Regular expressions over the vendored TRE library
+ * (BSD-licensed).
  *
- * POSIX: direct wrappers around <regex.h>.
- * Windows: vendored TRE regex library (BSD-licensed).
- *
- * Both backends expand bounded repetition at compile time, so cbm_regcomp
- * sizes a pattern first (the compile-size guard below) and refuses one whose
- * compiled form would be too large, before the platform compiler allocates
- * anything.
+ * TRE expands bounded repetition at compile time, so cbm_regcomp sizes a
+ * pattern first (the compile-size guard below) and refuses one whose compiled
+ * form would be too large, before the compiler allocates anything.
  */
 #include "foundation/constants.h"
 #include "foundation/compat_regex.h"
@@ -16,21 +13,19 @@
 #include <stdint.h>
 #include <string.h>
 
-/* ── Compile-size guard (shared by both backends) ─────────────────
+/* ── Compile-size guard ───────────────────────────────────────────
  *
- * The platform compilers expand `X{m,n}` into n copies of X, so nested
+ * TRE-derived compilers expand `X{m,n}` into n copies of X, so nested
  * intervals multiply: `((((a){20}){20}){20}){20}` is 160,000 expanded atoms
  * from 25 bytes of pattern. A K-way alternation additionally costs about K^2
- * position-set entries on the TRE-derived backends (macOS libc and the vendored
- * TRE), because every union node copies its branches' sets.
+ * position-set entries, because every union node copies its branches' sets.
  *
- * Measured on macOS libc with REG_EXTENDED|REG_NOSUB: the nested shape costs
+ * Measured on a TRE-derived libc with REG_EXTENDED|REG_NOSUB: the nested shape costs
  * about 0.6 KB of heap per expanded atom, 1.1 KB with submatch tracking on,
  * 1.7 KB with REG_ICASE and 2.3 KB with both; a K-way alternation adds about
  * 70 B x K^2 on top of its branches (twice that under REG_ICASE), and an
  * alternation under an interval pays that for every copy, about 1 KB per unit
- * with REG_NOSUB and 2.8 KB with REG_ICASE plus submatches. glibc costs about
- * 0.45 KB per atom and expands intervals the same way.
+ * with REG_NOSUB and 2.8 KB with REG_ICASE plus submatches.
  *
  * cbm_regcomp_estimate_units() counts expanded atoms in one linear pass with
  * saturating arithmetic and charges a K-way alternation K^2/8 units, the
@@ -236,7 +231,7 @@ uint64_t cbm_regcomp_estimate_units(const char *pattern, int flags) {
     return regex_frame_units(&frames[0]);
 }
 
-/* Refuse a pattern before the platform compiler sees it. */
+/* Refuse a pattern before the compiler sees it. */
 static int regex_compile_guard(const char *pattern, int flags) {
     size_t len = 0;
     while (len <= (size_t)CBM_REGEX_PATTERN_MAX_BYTES && pattern[len]) {
@@ -251,9 +246,6 @@ static int regex_compile_guard(const char *pattern, int flags) {
     return CBM_REG_OK;
 }
 
-#ifdef _WIN32
-
-/* ── Windows: use vendored TRE regex ─────────────────────────── */
 #include "../../vendored/tre/regex.h"
 
 _Static_assert(sizeof(regex_t) <= CBM_SZ_256,
@@ -305,71 +297,3 @@ void cbm_regfree(cbm_regex_t *r) {
     regex_t *re = (regex_t *)r->opaque;
     tre_regfree(re);
 }
-
-#else /* POSIX */
-
-/* ── POSIX implementation ─────────────────────────────────────── */
-
-#include <regex.h>
-
-/* Static assert: our opaque buffer is large enough for regex_t.
- * If this fires, increase cbm_regex_t.opaque size. */
-_Static_assert(sizeof(regex_t) <= CBM_SZ_256, "cbm_regex_t opaque buffer too small for regex_t");
-
-static int translate_flags(int flags) {
-    int posix_flags = 0;
-    if (flags & CBM_REG_EXTENDED) {
-        posix_flags |= REG_EXTENDED;
-    }
-    if (flags & CBM_REG_ICASE) {
-        posix_flags |= REG_ICASE;
-    }
-    if (flags & CBM_REG_NOSUB) {
-        posix_flags |= REG_NOSUB;
-    }
-    if (flags & CBM_REG_NEWLINE) {
-        posix_flags |= REG_NEWLINE;
-    }
-    return posix_flags;
-}
-
-int cbm_regcomp(cbm_regex_t *r, const char *pattern, int flags) {
-    int refused = regex_compile_guard(pattern, flags);
-    if (refused != CBM_REG_OK) {
-        return refused;
-    }
-    regex_t *re = (regex_t *)r->opaque;
-    int rc = regcomp(re, pattern, translate_flags(flags));
-    return rc == 0 ? CBM_REG_OK : rc;
-}
-
-int cbm_regexec(const cbm_regex_t *r, const char *str, int nmatch, cbm_regmatch_t *matches,
-                int eflags) {
-    const regex_t *re = (const regex_t *)r->opaque;
-
-    if (nmatch <= 0 || !matches) {
-        int rc = regexec(re, str, 0, NULL, eflags);
-        return rc == 0 ? CBM_REG_OK : CBM_REG_NOMATCH;
-    }
-
-    /* Map through POSIX regmatch_t */
-    regmatch_t pmatch[CBM_SZ_32];
-    int n = nmatch > CBM_SZ_32 ? CBM_SZ_32 : nmatch;
-    int rc = regexec(re, str, (size_t)n, pmatch, eflags);
-    if (rc != 0) {
-        return CBM_REG_NOMATCH;
-    }
-
-    for (int i = 0; i < n; i++) {
-        matches[i].rm_so = (int)pmatch[i].rm_so;
-        matches[i].rm_eo = (int)pmatch[i].rm_eo;
-    }
-    return CBM_REG_OK;
-}
-
-void cbm_regfree(cbm_regex_t *r) {
-    regex_t *re = (regex_t *)r->opaque;
-    regfree(re);
-}
-
-#endif /* _WIN32 */

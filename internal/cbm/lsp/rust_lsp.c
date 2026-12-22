@@ -1,7 +1,6 @@
 /* rust_lsp.c — Type-aware call resolution for Rust source files.
  *
- * Mirrors the structure of `go_lsp.c` and reverse-engineers the relevant
- * pieces of `rust-analyzer` (`hir-def/resolver.rs`,
+ * Reverse-engineers the relevant pieces of `rust-analyzer` (`hir-def/resolver.rs`,
  * `hir-ty/method_resolution.rs`, `hir-ty/infer.rs`) into a per-file walk
  * driven by tree-sitter-rust.
  *
@@ -20,8 +19,7 @@
  *   11. Per-file entry            (~250 lines)
  *   12. Cross-file + batch        (~250 lines)
  *
- * Total ~3300 lines, matching the depth of go_lsp.c (2750) and py_lsp.c
- * (3188). The code is structured so each section has a single coherent
+ * The code is structured so each section has a single coherent
  * responsibility — there are no surprise back-edges between sections.
  */
 
@@ -29,6 +27,7 @@
 #include "lsp_work.h"
 #include "rust_cargo.h"
 #include "../../../src/foundation/arena.h"
+#include "../../../src/foundation/compat.h" /* cbm_strtok_r */
 #include "../../../src/foundation/mem_core.h"
 #include "../helpers.h"
 #include <ctype.h>
@@ -624,34 +623,6 @@ static void rust_registered_type_add_embedded(CBMArena *arena, CBMRegisteredType
     type->embedded_types = items;
 }
 
-/* Strip a leading `&` / `&mut` reference prefix from a textual type so we
- * can compare the inner head segment against builtins. */
-static const char *skip_ref_prefix(const char *text) {
-    if (!text) {
-        return text;
-    }
-    while (*text == '&' || isspace((unsigned char)*text)) {
-        text++;
-    }
-    if (strncmp(text, "mut ", 4) == 0) {
-        text += 4;
-        while (isspace((unsigned char)*text)) {
-            text++;
-        }
-    }
-    /* Also strip a single explicit lifetime: `'a ` */
-    if (*text == '\'') {
-        text++;
-        while (*text && (isalnum((unsigned char)*text) || *text == '_')) {
-            text++;
-        }
-        while (isspace((unsigned char)*text)) {
-            text++;
-        }
-    }
-    return text;
-}
-
 /* Resolve an otherwise-relative multi-segment type only when its head is an
  * explicit top-level `mod head;` declaration and exactly one graph-qualified
  * candidate exists. Rust filename-stem QNs do not encode whether a source is
@@ -1050,8 +1021,7 @@ const CBMType *rust_parse_type_node(RustLSPContext *ctx, TSNode node) {
  *
  * The parser is intentionally simple: it recognises the small surface
  * area that tree-sitter would produce in `rust_parse_type_node` but
- * without a parser. This is the same trade-off `cbm_rust_parse_return_type_text`
- * makes for Go. */
+ * without a parser. */
 static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *text,
                                                   const char *module_qn, const char **type_params) {
     if (!text || !text[0]) {
@@ -1338,138 +1308,6 @@ static const CBMType *rust_substitute_type(CBMArena *arena, const CBMType *t, co
         int n = 0;
         for (; n < t->data.tuple.count && n < 16; n++) {
             new_elems[n] = rust_substitute_type(arena, t->data.tuple.elems[n], params, args);
-        }
-        return cbm_type_tuple(arena, new_elems, n);
-    }
-    default:
-        return t;
-    }
-}
-
-/* Naive Hindley-Milner-style type unification. Walks `param_type`
- * structurally against `arg_type`; whenever a `TYPE_PARAM` is bound for
- * the first time, store the corresponding `arg_type`. Subsequent
- * conflicting bindings are ignored (best-effort). */
-static void rust_unify_type(const CBMType *param_type, const CBMType *arg_type,
-                            const char **type_param_names, const CBMType **inferred,
-                            int param_count) {
-    if (!param_type || !arg_type || cbm_type_is_unknown(arg_type)) {
-        return;
-    }
-    if (param_type->kind == CBM_TYPE_TYPE_PARAM) {
-        for (int i = 0; i < param_count; i++) {
-            if (strcmp(param_type->data.type_param.name, type_param_names[i]) == 0) {
-                if (!inferred[i]) {
-                    inferred[i] = arg_type;
-                }
-                return;
-            }
-        }
-        return;
-    }
-    if (param_type->kind == CBM_TYPE_REFERENCE && arg_type->kind == CBM_TYPE_REFERENCE) {
-        rust_unify_type(param_type->data.reference.elem, arg_type->data.reference.elem,
-                        type_param_names, inferred, param_count);
-        return;
-    }
-    if (param_type->kind == CBM_TYPE_REFERENCE) {
-        rust_unify_type(param_type->data.reference.elem, arg_type, type_param_names, inferred,
-                        param_count);
-        return;
-    }
-    if (param_type->kind == CBM_TYPE_SLICE && arg_type->kind == CBM_TYPE_SLICE) {
-        rust_unify_type(param_type->data.slice.elem, arg_type->data.slice.elem, type_param_names,
-                        inferred, param_count);
-        return;
-    }
-    if (param_type->kind == CBM_TYPE_TEMPLATE && arg_type->kind == CBM_TYPE_TEMPLATE) {
-        if (param_type->data.template_type.arg_count == arg_type->data.template_type.arg_count) {
-            int ac = param_type->data.template_type.arg_count;
-            for (int i = 0; i < ac; i++) {
-                rust_unify_type(param_type->data.template_type.template_args[i],
-                                arg_type->data.template_type.template_args[i], type_param_names,
-                                inferred, param_count);
-            }
-        }
-        return;
-    }
-    /* TUPLE unification — needed for tuple-return generics like
-     * `fn pair<A, B>(a: A, b: B) -> (A, B)`. */
-    if (param_type->kind == CBM_TYPE_TUPLE && arg_type->kind == CBM_TYPE_TUPLE) {
-        int pc = param_type->data.tuple.count;
-        int ac = arg_type->data.tuple.count;
-        int min_ = pc < ac ? pc : ac;
-        for (int i = 0; i < min_; i++) {
-            rust_unify_type(param_type->data.tuple.elems[i], arg_type->data.tuple.elems[i],
-                            type_param_names, inferred, param_count);
-        }
-        return;
-    }
-    /* POINTER unification. */
-    if (param_type->kind == CBM_TYPE_POINTER && arg_type->kind == CBM_TYPE_POINTER) {
-        rust_unify_type(param_type->data.pointer.elem, arg_type->data.pointer.elem,
-                        type_param_names, inferred, param_count);
-        return;
-    }
-    /* Bidirectional fallback: if `arg_type` (rather than `param_type`)
-     * carries the type-param marker, swap and retry. This lets
-     * `unify(known_concrete, fresh_var)` solve the var. */
-    if (arg_type->kind == CBM_TYPE_TYPE_PARAM) {
-        rust_unify_type(arg_type, param_type, type_param_names, inferred, param_count);
-        return;
-    }
-}
-
-/* Apply a solved type-param environment to a type, recursively
- * substituting bound param names with their concrete types. Returns
- * the substituted type (arena-allocated when new structure is built).
- *
- * This is the post-solve step of HM-lite: after `rust_unify_type` has
- * filled the `inferred` array, this helper walks a target type and
- * rewrites every `TYPE_PARAM` reference. */
-static const CBMType *rust_apply_subst(CBMArena *arena, const CBMType *t, const char **names,
-                                       const CBMType **inferred, int count) {
-    if (!t)
-        return t;
-    switch (t->kind) {
-    case CBM_TYPE_TYPE_PARAM:
-        for (int i = 0; i < count; i++) {
-            if (inferred[i] && names[i] && strcmp(t->data.type_param.name, names[i]) == 0) {
-                return inferred[i];
-            }
-        }
-        return t;
-    case CBM_TYPE_REFERENCE:
-        return cbm_type_reference(
-            arena, rust_apply_subst(arena, t->data.reference.elem, names, inferred, count));
-    case CBM_TYPE_POINTER:
-        return cbm_type_pointer(
-            arena, rust_apply_subst(arena, t->data.pointer.elem, names, inferred, count));
-    case CBM_TYPE_SLICE:
-        return cbm_type_slice(arena,
-                              rust_apply_subst(arena, t->data.slice.elem, names, inferred, count));
-    case CBM_TYPE_TEMPLATE: {
-        int n = t->data.template_type.arg_count;
-        if (n <= 0)
-            return t;
-        const CBMType *new_args[16];
-        if (n > 16)
-            n = 16;
-        for (int i = 0; i < n; i++) {
-            new_args[i] = rust_apply_subst(arena, t->data.template_type.template_args[i], names,
-                                           inferred, count);
-        }
-        return cbm_type_template(arena, t->data.template_type.template_name, new_args, n);
-    }
-    case CBM_TYPE_TUPLE: {
-        int n = t->data.tuple.count;
-        if (n <= 0)
-            return t;
-        const CBMType *new_elems[16];
-        if (n > 16)
-            n = 16;
-        for (int i = 0; i < n; i++) {
-            new_elems[i] = rust_apply_subst(arena, t->data.tuple.elems[i], names, inferred, count);
         }
         return cbm_type_tuple(arena, new_elems, n);
     }
@@ -2372,7 +2210,6 @@ static const CBMType *rust_eval_member_access(RustLSPContext *ctx, const CBMType
 
     const char *type_qn = NULL;
     const CBMType **template_args = NULL;
-    int template_count = 0;
     const char **template_params = NULL;
 
     if (base->kind == CBM_TYPE_NAMED) {
@@ -2380,7 +2217,6 @@ static const CBMType *rust_eval_member_access(RustLSPContext *ctx, const CBMType
     } else if (base->kind == CBM_TYPE_TEMPLATE) {
         type_qn = base->data.template_type.template_name;
         template_args = (const CBMType **)base->data.template_type.template_args;
-        template_count = base->data.template_type.arg_count;
     } else if (base->kind == CBM_TYPE_BUILTIN) {
         /* Map a few primitives into stdlib QNs so registered methods on
          * `str`/`String`/integers are findable. */
@@ -2596,7 +2432,7 @@ static const CBMRegisteredFunc *rust_registry_lookup_trait_impl_method(const CBM
     const CBMTypeRegistry *best_reg = NULL;
     int best_index = -1;
     const char *matched_trait = NULL;
-    /* Walk each link directly rather than cbm_registry_methods_chain: Rust
+    /* Walk each link directly, without QN shadowing: Rust
      * inherent and trait-impl methods intentionally share a source-level QN,
      * so QN-based shadowing would hide a distinct trait impl in fallback. */
     for (const CBMTypeRegistry *link = reg; link; link = link->fallback) {
@@ -3203,7 +3039,6 @@ static bool rust_has_visible_macro_definition(RustLSPContext *ctx, const char *m
  * resolver. */
 
 #define RUST_MACRO_MAX_BINDINGS 32
-#define RUST_MACRO_MAX_REPS 32
 
 typedef struct {
     char name[32];     /* metavar name (without `$`) */
@@ -3214,15 +3049,6 @@ typedef struct {
 typedef struct {
     MacroBinding kv[RUST_MACRO_MAX_BINDINGS];
     int count;
-    /* Repetition bindings: each metavar that appears inside `$(...)*`
-     * collects an array of values (one per iteration). */
-    struct {
-        char name[32];
-        const char **values; /* arena-allocated array of strings */
-        int *lengths;
-        int count;
-    } reps[RUST_MACRO_MAX_REPS];
-    int rep_count;
 } MacroEnv;
 
 /* Skip leading ASCII whitespace and Rust line comments. */
@@ -3272,14 +3098,7 @@ static int macro_consume_balanced(const char *s, int len, int from) {
     if (from >= len)
         return from;
     char open = s[from];
-    char close = 0;
-    if (open == '(')
-        close = ')';
-    else if (open == '[')
-        close = ']';
-    else if (open == '{')
-        close = '}';
-    else
+    if (open != '(' && open != '[' && open != '{')
         return from;
     int depth = 1;
     int p = from + 1;
@@ -5731,7 +5550,7 @@ static void rust_collect_uses(RustLSPContext *ctx, TSNode root) {
                         if (blen > 0 && body[blen - 1] == '}')
                             body[blen - 1] = '\0';
                         char *save = NULL;
-                        char *tok = strtok_r(body, ",", &save);
+                        char *tok = cbm_strtok_r(body, ",", &save);
                         while (tok) {
                             while (*tok == ' ')
                                 tok++;
@@ -5739,7 +5558,7 @@ static void rust_collect_uses(RustLSPContext *ctx, TSNode root) {
                             while (eb > tok && *eb == ' ')
                                 *eb-- = '\0';
                             if (*tok == '\0') {
-                                tok = strtok_r(NULL, ",", &save);
+                                tok = cbm_strtok_r(NULL, ",", &save);
                                 continue;
                             }
                             /* `Read` or `Read as R`. */
@@ -5759,7 +5578,7 @@ static void rust_collect_uses(RustLSPContext *ctx, TSNode root) {
                                     ? cbm_arena_strdup(ctx->arena, prefix)
                                     : cbm_arena_sprintf(ctx->arena, "%s::%s", prefix, path_part);
                             rust_lsp_add_use(ctx, alias, full_path);
-                            tok = strtok_r(NULL, ",", &save);
+                            tok = cbm_strtok_r(NULL, ",", &save);
                         }
                     }
                 } else {
@@ -7008,13 +6827,13 @@ static void rust_resolve_against_registry(CBMArena *arena, const char *source, i
 }
 
 /* Tier-2: build the Rust cross registry ONCE from all project defs, sealed
- * read-only, and shared across every Rust file's resolve (mirrors C/py/cs/ts).
+ * read-only, and shared across every Rust file's resolve (mirrors C and C#).
  * Converts the pipeline's CBMLSPDef into CBMRustLSPDef inline (same field copy as
  * pass_lsp_cross.c's pxc_lspdefs_to_rust, including proven trait provenance).
  * module_qn=NULL is byte-identical because all_defs always carry def_module_qn.
  * all_defs is mixed-language: only Rust defs are registered, exactly like the
- * per-file conversion, so a Perl `new` or a C function can never become the
- * target of a Rust call (the Go builder filters the same way). */
+ * per-file conversion, so a C function can never become the target of a Rust
+ * call. */
 CBMTypeRegistry *cbm_rust_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
     if (!arena)
         return NULL;
@@ -7050,7 +6869,6 @@ CBMTypeRegistry *cbm_rust_build_cross_registry(CBMArena *arena, CBMLSPDef *defs,
             rdefs[n].return_types = defs[i].return_types;
             rdefs[n].embedded_types = defs[i].embedded_types;
             rdefs[n].field_defs = defs[i].field_defs;
-            rdefs[n].method_names_str = defs[i].method_names_str;
             rdefs[n].signature_param_types = defs[i].signature_param_types;
             rdefs[n].signature_param_count = defs[i].signature_param_count;
             rdefs[n].trait_qn = defs[i].trait_qn;

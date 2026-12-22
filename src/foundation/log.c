@@ -16,22 +16,16 @@
 #include <time.h>
 
 /* These four are written by whatever thread configures logging and read by
- * every thread that logs — daemon connection workers, pipeline workers, the
- * watcher. They were plain globals, which is a data race on the SINK in the
- * strict sense that matters: emit_line reads the pointer and CALLS it, so a
- * torn or stale read is a jump through a partially-written pointer, not just
- * a stale value. Found by running the daemon_runtime suite under TSan (that
- * suite had been excluded from the TSan set, which is why it went unseen).
+ * every thread that logs — pipeline workers, the watcher. As plain globals they
+ * would be a data race on the SINK in the strict sense that matters: emit_line
+ * reads the pointer and CALLS it, so a torn or stale read is a jump through a
+ * partially-written pointer, not just a stale value.
  *
  * Relaxed ordering is the right level: each is an independent scalar with no
  * happens-before relationship to publish alongside it, and the log path must
  * stay cheap enough that nobody is tempted to route around it. */
 static _Atomic CBMLogLevel g_log_level = CBM_LOG_INFO;
 static _Atomic CBMLogFormat g_log_format = CBM_LOG_FORMAT_TEXT;
-/* Cast, not bare NULL: NULL is ((void*)0) and the implicit void*-to-
- * function-pointer conversion is not a compile-time constant, which
- * older Apple clang (Xcode 15.4, the macOS CI image) rejects outright
- * in a static initializer. The cast makes it an address constant. */
 static _Atomic cbm_log_sink_fn g_log_sink = (cbm_log_sink_fn)NULL;
 static _Atomic CBMLogSinkMode g_log_sink_mode = CBM_LOG_SINK_REPLACE;
 
@@ -54,9 +48,7 @@ bool cbm_log_crash_durable(void) {
     return atomic_load_explicit(&g_log_crash_durable, memory_order_relaxed);
 }
 
-/* CBM_LOG_LEVEL support — distilled from #414 (closes #413, thanks @santanusinha). */
 void cbm_log_init_from_env(void) {
-    /* Resolve the immutable startup override before the inherited environment. */
     const char *raw = cbm_runtime_getenv("CBM_LOG_LEVEL");
     if (raw && raw[0] != '\0') {
         /* Textual form, case-insensitive. Index of each name == its enum value. */
@@ -103,9 +95,7 @@ parse_format:;
         return;
     }
 
-    /* Format is intentionally explicit-only. Logs stay local to stderr and the
-     * optional in-process sink; deployment environment variables must not
-     * silently change the operator-selected output shape. */
+    /* Format is intentionally explicit-only. */
 }
 
 void cbm_log_init_for_process(bool quiet_by_default, bool require_info_liveness) {
@@ -357,28 +347,6 @@ void cbm_log_control_record(const char *msg, ...) {
     emit_line(line_buf);
 }
 
-void cbm_log_int(CBMLogLevel level, const char *msg, const char *key, int64_t value) {
-    char value_buf[CBM_SZ_32];
-    snprintf(value_buf, sizeof(value_buf), "%" PRId64, value);
-    cbm_log(level, msg, key ? key : "?", value_buf, NULL);
-}
-
-static void copy_path_without_query(const char *path, char *out, size_t outsz) {
-    if (!out || outsz == 0) {
-        return;
-    }
-    out[0] = '\0';
-    if (!path) {
-        return;
-    }
-    size_t n = 0;
-    while (path[n] && path[n] != '?' && path[n] != '#' && n < outsz - 1) {
-        out[n] = path[n];
-        n++;
-    }
-    out[n] = '\0';
-}
-
 void cbm_log_mcp_request(const char *method, const char *tool_name, bool is_error,
                          int64_t duration_us, int64_t handler_duration_us,
                          int64_t response_serialization_us, bool cancelled, bool timed_out,
@@ -408,29 +376,4 @@ void cbm_log_mcp_request(const char *method, const char *tool_name, bool is_erro
                 response_serialization_ms, "cancelled", cancelled ? "true" : "false", "timed_out",
                 timed_out ? "true" : "false", error_key, error_message, code_key, error_code, NULL);
     }
-}
-
-void cbm_log_http_request(const char *component, const char *method, const char *path, int status,
-                          int64_t duration_ms, size_t request_bytes, size_t response_bytes) {
-    char safe_path[CBM_SZ_1K];
-    char status_buf[CBM_SZ_16];
-    char duration_buf[CBM_SZ_32];
-    char request_buf[CBM_SZ_32];
-    char response_buf[CBM_SZ_32];
-    copy_path_without_query(path, safe_path, sizeof(safe_path));
-    snprintf(status_buf, sizeof(status_buf), "%d", status);
-    snprintf(duration_buf, sizeof(duration_buf), "%" PRId64, duration_ms);
-    snprintf(request_buf, sizeof(request_buf), "%zu", request_bytes);
-    snprintf(response_buf, sizeof(response_buf), "%zu", response_bytes);
-
-    CBMLogLevel level = CBM_LOG_INFO;
-    if (status >= 500) {
-        level = CBM_LOG_ERROR;
-    } else if (status >= 400) {
-        level = CBM_LOG_WARN;
-    }
-
-    cbm_log(level, "http.request", "component", component ? component : "", "method",
-            method ? method : "", "path", safe_path, "status", status_buf, "duration_ms",
-            duration_buf, "request_bytes", request_buf, "response_bytes", response_buf, NULL);
 }

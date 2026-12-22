@@ -33,9 +33,78 @@ struct cbm_gitignore {
 
 /* ── Pattern parsing ─────────────────────────────────────────────── */
 
+typedef struct {
+    const char *text;
+    size_t length;
+    bool negated;
+    bool dir_only;
+    bool rooted;
+} gi_view_t;
+
+/* An odd number of backslashes before a character escapes it. */
+static bool gi_escaped(const char *line, size_t at) {
+    size_t first = at;
+    while (first > 0 && line[first - 1] == '\\') {
+        first--;
+    }
+    return (at - first) % 2 != 0;
+}
+
+static void gi_trim(const char *line, size_t *length) {
+    while (*length) {
+        char last = line[*length - 1];
+        if (last != ' ' && last != '\t' && last != '\r') {
+            break;
+        }
+        if (last == ' ' && gi_escaped(line, *length - 1)) {
+            break;
+        }
+        (*length)--;
+    }
+}
+
+/* Split one ignore line into its pattern text and flags. False when the line
+ * holds no pattern (blank or a comment). */
+static bool gi_normalize(const char *line, size_t length, gi_view_t *view) {
+    *view = (gi_view_t){0};
+    if (!length || line[0] == '#') {
+        return false;
+    }
+    gi_trim(line, &length);
+    if (!length) {
+        return false;
+    }
+    if (*line == '!') {
+        view->negated = true;
+        line++;
+        length--;
+    }
+    if (!length) {
+        return false;
+    }
+    if (line[length - 1] == '/') {
+        view->dir_only = true;
+        length--;
+    }
+    if (!length) {
+        return false;
+    }
+    if (*line == '/') {
+        view->rooted = true;
+        line++;
+        length--;
+    }
+    for (size_t i = 0; !view->rooted && i < length; i++) {
+        view->rooted = line[i] == '/';
+    }
+    view->text = line;
+    view->length = length;
+    return true;
+}
+
 static void gi_add_pattern(cbm_gitignore_t *gi, const char *line, int len) {
     gi_view_t view;
-    if (!gi_normalize(line, (size_t)len, &view, NULL) || !view.length) {
+    if (!gi_normalize(line, (size_t)len, &view) || !view.length) {
         return;
     }
     gi_pattern_t p = {.negated = view.negated, .dir_only = view.dir_only, .rooted = view.rooted};
@@ -136,7 +205,7 @@ int cbm_gitignore_match_result(const cbm_gitignore_t *gi, const char *rel_path, 
     if (!gi || !rel_path) {
         return 0;
     }
-    return gi_core_match(gi->patterns, (size_t)gi->count, rel_path, is_dir, NULL);
+    return gi_core_match(gi->patterns, (size_t)gi->count, rel_path, is_dir);
 }
 
 bool cbm_gitignore_matches(const cbm_gitignore_t *gi, const char *rel_path, bool is_dir) {

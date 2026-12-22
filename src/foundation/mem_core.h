@@ -13,29 +13,17 @@
  * succeeded, and the only available response was to nap. A thermostat wired to
  * a thermometer with no cooler attached.
  *
- * Worse, we could not even say WHERE the memory was. Two independent reasons:
- *
- *   1. cbm_mem_map_collect()'s live_bytes walks mi_theap_get_default() — THIS
- *      thread's mimalloc heap only. Walking the process-wide mi_heap_main() is
- *      a data race that TSan caught on macOS, so it is deliberately not done.
- *      An 18-worker index therefore attributes almost nothing; the rest lands
- *      in `residual`.
- *   2. The mimalloc global override is ON for Linux/MinGW and permanently OFF
- *      for macOS (the two-level namespace turns this binary's free into mi_free
- *      while system libraries keep allocating from the system zone, and a
- *      pointer crossing that boundary aborts). On macOS ordinary malloc is
- *      served by the SYSTEM allocator: the startup audit reports
- *      owned_classes=0/6. Any accounting that assumes mimalloc owns the pointer
- *      is blind on an entire platform.
+ * Worse, we could not even say WHERE the memory was: walking the allocator
+ * safely covers this thread's heap only.
  *
  * So the core keeps its OWN counters. Atomic, per class, incremented at
- * allocation and decremented at free. Thread-safe by construction, identical on
- * every platform, and independent of which allocator actually serves malloc.
+ * allocation and decremented at free. Thread-safe by construction and
+ * independent of which allocator actually serves malloc.
  *
  * NO PER-ALLOCATION HEADER. The obvious design — a {class,size} prefix — costs
  * 16 bytes on every block, and the graph buffer makes ~100M of them at kernel
  * scale: ~1.6 GB of pure overhead to measure a memory problem. Sizes come from
- * the platform's usable-size query instead, which is exact-to-the-bucket, free,
+ * the allocator's usable-size query instead, which is exact-to-the-bucket, free,
  * and correct under either allocator.
  */
 #ifndef CBM_MEM_CORE_H
@@ -51,7 +39,7 @@
  * kernel index (2026-09-13), where the peak was 35.20 GB and the two consumers
  * behaved differently — extraction transients scale with worker count, the
  * semantic plateau does not. Attribution that cannot separate those two cannot
- * choose between "park workers" and "stream the vectors". */
+ * choose between them. */
 typedef enum {
     CBM_MEM_CLASS_OTHER = 0,   /* unclassified; the residual to drive down */
     CBM_MEM_CLASS_GBUF_NODE,   /* node records (~64 B each) */
@@ -61,13 +49,13 @@ typedef enum {
     CBM_MEM_CLASS_EXTRACT,     /* per-file working set: source text, extraction scratch */
     CBM_MEM_CLASS_ARENA,       /* CBMArena blocks -- every arena, whoever owns it */
     CBM_MEM_CLASS_TS_TREE,     /* tree-sitter: parse trees + parser state (bound allocator) */
-    CBM_MEM_CLASS_SEMANTIC,    /* semantic pass: vectors, token pools, LSH (87 MB on Go) */
+    CBM_MEM_CLASS_SEMANTIC,    /* semantic pass (inheritance / implements) transients */
     CBM_MEM_CLASS_DUMP,        /* dump-time transients */
     CBM_MEM_CLASS_STORE,       /* SQLite (bound mem methods) + store batches and row buffers */
     CBM_MEM_CLASS_HASH_TABLE,  /* CBMHashTable buckets/entries not claimed by an owner class */
     CBM_MEM_CLASS_DYN_ARRAY,   /* CBM_DYN_ARRAY item storage (every cbm_da_* user) */
     CBM_MEM_CLASS_RESOLVE,     /* call resolution evidence and coverage capture */
-    /* The daemon's in-memory adjacency layers (store/graph_mem.h): resident
+    /* The server's in-memory adjacency layers (store/graph_mem.h): resident
      * across requests, so they are subtracted from index-worker budgets and
      * must read apart from SQLite's request-scoped memory (STORE). */
     CBM_MEM_CLASS_GRAPH_CACHE,
@@ -141,12 +129,6 @@ int cbm_mem_class_report_json(char *out, size_t size);
 /* Log the class table at info level under `tag`. For phase boundaries in the
  * index pipeline, where the interesting question is which class grew. */
 void cbm_mem_class_log(const char *tag);
-
-/* Usable size of a block obtained from this core, or 0 when the platform
- * cannot answer. Exposed because the same query is what makes header-free
- * accounting possible, and callers doing their own bulk accounting (arenas)
- * need the identical definition to stay consistent with these counters. */
-size_t cbm_mem_usable_size(const void *block);
 
 /* ── Bulk accounting, for allocators that are not this one ─────────────
  *

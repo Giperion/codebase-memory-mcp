@@ -1,8 +1,8 @@
 /*
  * platform.h — OS abstractions.
  *
- * Provides cross-platform wrappers for:
- *   - Memory-mapped files (mmap / VirtualAlloc)
+ * Provides wrappers for:
+ *   - Memory-mapped files
  *   - High-resolution monotonic clock
  *   - CPU core count
  *   - File existence check
@@ -50,42 +50,6 @@ static inline void safe_str_free(const char **sp) {
     }
 }
 
-/* Safe buffer free: frees a heap array and zeros its element count.
- * Use for dynamic arrays paired with a size_t count. */
-static inline void safe_buf_free_impl(void **buf, size_t *count) {
-    if (buf && *buf) {
-        free(*buf);
-        *buf = NULL;
-    }
-    if (count) {
-        *count = 0;
-    }
-}
-#define safe_buf_free(buf, countp) safe_buf_free_impl((void **)(void *)&(buf), (countp))
-
-/* Safe grow: doubles capacity and reallocs when count reaches cap.
- * Note: uses safe_realloc which frees the old buffer on failure, so this is
- * only appropriate for arrays whose elements don't own additional heap memory.
- * For arrays of heap-allocated pointers, prefer a manual realloc+cleanup pattern.
- * Usage: safe_grow(arr, count, cap, growth_factor)
- * After the call, arr is the new buffer (NULL on OOM). */
-#define safe_grow(arr, n, cap, factor)                                   \
-    do {                                                                 \
-        if ((size_t)(n) >= (size_t)(cap)) {                              \
-            (cap) *= (factor);                                           \
-            (arr) = safe_realloc((arr), (size_t)(cap) * sizeof(*(arr))); \
-        }                                                                \
-    } while (0)
-
-/* ── Memory mapping ────────────────────────────────────────────── */
-
-/* Map a file read-only into memory. Returns NULL on error.
- * *out_size is set to the file size. */
-void *cbm_mmap_read(const char *path, size_t *out_size);
-
-/* Unmap a previously mapped region. */
-void cbm_munmap(void *addr, size_t size);
-
 /* ── Timing ────────────────────────────────────────────────────── */
 
 /* Monotonic nanosecond timestamp (for elapsed time measurement). */
@@ -94,22 +58,12 @@ uint64_t cbm_now_ns(void);
 /* Monotonic millisecond timestamp. */
 uint64_t cbm_now_ms(void);
 
-/* Symbolic name for an errno value ("ENOSPC"), or the decimal number when the
- * value is not in the portable table. The fallback lives in thread-local
- * storage; copy it before the next call on the same thread. Diagnostics only:
- * a log line that says `errno=ENOSPC path=...` is a one-line diagnosis where
- * `stage=pending_publication` alone cost a reporter hours (#1828). */
-const char *cbm_errno_name(int error);
-
 /* ── System info ───────────────────────────────────────────────── */
-
-/* Number of available CPU cores. */
-int cbm_nprocs(void);
 
 /* System topology: core types and RAM (only fields with production consumers). */
 typedef struct {
-    int total_cores;  /* hw.ncpu (all cores) */
-    int perf_cores;   /* P-cores (Apple) or total_cores (others) */
+    int total_cores;  /* all logical cores */
+    int perf_cores;   /* same as total_cores */
     size_t total_ram; /* total physical RAM in bytes */
 } cbm_system_info_t;
 
@@ -138,15 +92,9 @@ int cbm_default_worker_count(bool initial);
  * Returns NULL when the variable is unset and fallback is NULL. */
 const char *cbm_safe_getenv(const char *name, char *buf, size_t buf_sz, const char *fallback);
 
-/* Startup-only installation of an immutable settings resolver. A true return
- * means handled, including a NULL value that deliberately masks a presence
- * flag. This does not mutate the process environment or child inheritance. */
-typedef bool (*cbm_environment_resolver_t)(const char *name, const char **value);
-void cbm_set_environment_resolver(cbm_environment_resolver_t resolver);
+/* Read an environment variable into per-thread storage that stays valid for the
+ * next three calls on the same thread. NULL when unset. */
 const char *cbm_runtime_getenv(const char *name);
-/* Explicit inherited environment access for bootstrap/settings provenance. */
-const char *cbm_native_getenv(const char *name, char *buf, size_t buf_sz, const char *fallback);
-
 /* Allocating sibling of cbm_safe_getenv, for a value that must not be capped at
  * a caller-chosen size. A Windows PATH routinely runs past the 4096-byte buffer
  * cbm_safe_getenv's callers pass, and the copy helper REPORTS that as failure
@@ -156,10 +104,8 @@ const char *cbm_native_getenv(const char *name, char *buf, size_t buf_sz, const 
  * Returns a UTF-8 copy owned by the memory core: release it with
  * cbm_free(CBM_MEM_CLASS_OTHER, ptr), never free(). NULL when the variable is
  * unset or cannot be read; a variable that exists but is empty yields "".
- * On Windows the value is read with the wide API and converted, the same route
- * cbm_safe_getenv takes, so a non-ASCII value survives intact. Like
- * cbm_safe_getenv, an installed settings resolver answers before the process
- * environment does. */
+ * The value is read with the wide API and converted, the same route
+ * cbm_safe_getenv takes, so a non-ASCII value survives intact. */
 char *cbm_env_dup(const char *name);
 
 /* Read an environment variable as a whole number.
@@ -176,21 +122,14 @@ bool cbm_env_long(const char *name, long *out);
 
 /* ── Home directory ─────────────────────────────────────────────── */
 
-/* Cross-platform home directory: tries HOME first, then USERPROFILE (Windows).
+/* Home directory: tries HOME first, then USERPROFILE.
  * Returns NULL when neither is set. */
 const char *cbm_get_home_dir(void);
 
 /* ── App config directories ────────────────────────────────────── */
 
-/* Cross-platform app config directory (static buffer, not thread-safe).
- * Windows: %APPDATA% (e.g. C:/Users/.../AppData/Roaming)
- * macOS:   $HOME (callers append Library/Application Support/...)
- * Linux:   $XDG_CONFIG_HOME or ~/.config */
+/* %APPDATA% (e.g. C:/Users/.../AppData/Roaming), static per-thread buffer. */
 const char *cbm_app_config_dir(void);
-
-/* Windows: %LOCALAPPDATA% (e.g. C:/Users/.../AppData/Local)
- * macOS/Linux: same as cbm_app_config_dir(). */
-const char *cbm_app_local_dir(void);
 
 /* ── Cache directory ────────────────────────────────────────────── */
 
@@ -210,22 +149,15 @@ bool cbm_is_dir(const char *path);
 /* Get file size. Returns -1 on error. */
 int64_t cbm_file_size(const char *path);
 
-/* Normalize path separators to forward slashes (in-place).
- * On Windows, converts backslashes to forward slashes.
- * On POSIX, this is a no-op. Returns the input pointer. */
+/* Normalize path separators to forward slashes (in-place)
+ * and the drive letter to upper case. Returns the input pointer. */
 char *cbm_normalize_path_sep(char *path);
 
 /* ── CPU scheduling priority ───────────────────────────────────── */
 
-enum { CBM_LOW_CPU_PRIORITY_NICE = 10 };
-
-/* Lower this process's CPU scheduling priority so background work yields the
- * cores to interactive processes. POSIX: nice CBM_LOW_CPU_PRIORITY_NICE (never
- * raises an already-nicer process). Plain nice only, deliberately not macOS
- * background QoS: that pins work to efficiency cores and throttles I/O.
- * Windows: BELOW_NORMAL_PRIORITY_CLASS. On Linux nice is per thread, so call
- * this before creating threads; later threads inherit it.
- * Returns false when the priority could not be changed. */
+/* Lower this process's CPU scheduling priority (BELOW_NORMAL_PRIORITY_CLASS) so
+ * background work yields the cores to interactive processes. Never raises an
+ * already lower priority. Returns false when it could not be changed. */
 bool cbm_lower_cpu_priority(void);
 
 #endif /* CBM_PLATFORM_H */

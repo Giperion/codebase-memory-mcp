@@ -69,14 +69,9 @@ static int git_capture_into(const char *repo_path, const char *git_args, char *b
     }
 
     char cmd[GIT_CMD_MAX];
-#ifdef _WIN32
-    const char *null_dev = "NUL";
-#else
-    const char *null_dev = "/dev/null";
-#endif
-    /* Double quotes work for POSIX shells and cmd.exe. cbm_validate_shell_arg()
-     * rejects quote/backslash/substitution metacharacters before interpolation. */
-    int n = snprintf(cmd, sizeof(cmd), "git -C \"%s\" %s 2>%s", repo_path, git_args, null_dev);
+    /* cbm_validate_shell_path_arg() rejects the metacharacters double quotes do
+     * not neutralise. */
+    int n = snprintf(cmd, sizeof(cmd), "git -C \"%s\" %s 2>NUL", repo_path, git_args);
     if (n < 0 || n >= (int)sizeof(cmd)) {
         return CBM_NOT_FOUND;
     }
@@ -126,8 +121,7 @@ static int git_capture(const char *repo_path, const char *git_args, char **out) 
 }
 
 /* Regular file, not a directory and not a symlink. Uses the Unicode-safe
- * path probe: stat() follows links and rejects non-ASCII paths on Windows,
- * which upstream removed from this file in the Unicode repository-path fix. */
+ * path probe: stat() follows links and rejects non-ASCII paths. */
 static bool path_is_regular_file(const char *path) {
     cbm_path_info_t info;
     return cbm_path_info_utf8(path, &info) == CBM_PATH_INFO_OK && info.is_regular;
@@ -140,11 +134,7 @@ static bool path_is_absolute(const char *path) {
     if (path[0] == '/') {
         return true;
     }
-#ifdef _WIN32
     return isalpha((unsigned char)path[0]) && path[1] == ':';
-#else
-    return false;
-#endif
 }
 
 /* Read the "gitdir: <path>" pointer out of a gitlink FILE at <path>/.git.
@@ -224,12 +214,10 @@ static bool parent_directory(char *path) {
     while (n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\')) {
         path[--n] = '\0';
     }
-#ifdef _WIN32
     if ((n == 2 && path[1] == ':') ||
         (n == 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\'))) {
         return false;
     }
-#endif
     if (n <= 1) {
         return false;
     }
@@ -250,8 +238,7 @@ static bool parent_directory(char *path) {
     return true;
 }
 
-/* On a linked-worktree hit, optionally copy that anchor directory into root_out. */
-static bool walk_linked_worktree_root(const char *path, char *root_out, size_t root_out_size) {
+bool cbm_git_is_linked_worktree(const char *path) {
     if (!path || !path[0]) {
         return false;
     }
@@ -272,16 +259,7 @@ static bool walk_linked_worktree_root(const char *path, char *root_out, size_t r
     for (;;) {
         int kind = linked_worktree_anchor(current);
         if (kind >= 0) {
-            if (kind != 1) {
-                return false;
-            }
-            if (root_out && root_out_size > 0U) {
-                int written = snprintf(root_out, root_out_size, "%s", current);
-                if (written < 0 || (size_t)written >= root_out_size) {
-                    return false;
-                }
-            }
-            return true;
+            return kind == 1;
         }
         char previous[GIT_OUTPUT_MAX];
         snprintf(previous, sizeof(previous), "%s", current);
@@ -289,36 +267,6 @@ static bool walk_linked_worktree_root(const char *path, char *root_out, size_t r
             return false;
         }
     }
-}
-
-bool cbm_git_is_linked_worktree(const char *path) {
-    return walk_linked_worktree_root(path, NULL, 0U);
-}
-
-bool cbm_git_same_linked_worktree(const char *a, const char *b) {
-    char root_a[GIT_OUTPUT_MAX];
-    char root_b[GIT_OUTPUT_MAX];
-    if (!walk_linked_worktree_root(a, root_a, sizeof(root_a)) ||
-        !walk_linked_worktree_root(b, root_b, sizeof(root_b))) {
-        return false;
-    }
-    /* The gitdir file is unique per linked worktree. Comparing those pointers
-     * keeps a nested worktree from matching its parent even when both are
-     * linked checkouts. */
-    char git_a[GIT_OUTPUT_MAX];
-    char git_b[GIT_OUTPUT_MAX];
-    if (!read_gitlink_target(root_a, git_a, sizeof(git_a)) ||
-        !read_gitlink_target(root_b, git_b, sizeof(git_b))) {
-        return false;
-    }
-    /* A relative gitdir is joined onto the walked path. Canonicalize both so
-     * a symlink spelling of the cwd still matches the real project root.
-     * Fall back to the raw string when the gitdir does not exist. */
-    char norm_a[GIT_OUTPUT_MAX];
-    char norm_b[GIT_OUTPUT_MAX];
-    const char *left = cbm_canonical_path(git_a, norm_a, sizeof(norm_a)) ? norm_a : git_a;
-    const char *right = cbm_canonical_path(git_b, norm_b, sizeof(norm_b)) ? norm_b : git_b;
-    return strcmp(left, right) == 0;
 }
 
 static char *join_root_relative(const char *root, const char *rel) {
@@ -342,19 +290,14 @@ static char *join_root_relative(const char *root, const char *rel) {
  * Preferred (git 2.31+): abs_common_dir is `git rev-parse --path-format=absolute
  * --git-common-dir` — git's OWN absolute, canonical common-dir. Because a main
  * repo and its linked worktree both ask the same git binary, they resolve to the
- * IDENTICAL path, so canonical_root is consistent across worktrees AND platforms
- * with no manual join or realpath/_fullpath — which diverged under msys vs native
- * path representations (#659 root cause, and the worktree==main-root breakage in
- * test_pipeline.c git_context_linked_worktree). git also resolves the relative
- * ".." internally, so the subdirectory case (#659) is fixed here too.
+ * IDENTICAL path, so canonical_root is consistent across worktrees with no manual
+ * join or _fullpath — which diverged under msys vs native path representations
+ * (#659). git also resolves the relative ".." internally.
  *
  * Fallback (git < 2.31, no --path-format → abs_common_dir empty): the relative
- * --git-common-dir is relative to input_path (the -C dir), so join against it and
- * realpath-normalize the "..". Unix only — on Windows git emits an absolute
- * common-dir so this branch isn't reached in practice, and _fullpath there
- * reintroduces the msys divergence. */
-static char *derive_canonical_root(const char *input_path, const char *worktree_root,
-                                   const char *git_common_dir, const char *abs_common_dir) {
+ * --git-common-dir joined against the worktree root. */
+static char *derive_canonical_root(const char *worktree_root, const char *git_common_dir,
+                                   const char *abs_common_dir) {
     char *root = NULL;
     if (abs_common_dir && abs_common_dir[0] && path_is_absolute(abs_common_dir)) {
         root = git_strdup(abs_common_dir);
@@ -366,28 +309,10 @@ static char *derive_canonical_root(const char *input_path, const char *worktree_
         if (!src) {
             return git_strdup("");
         }
-#ifndef _WIN32
-        root = path_is_absolute(src) ? git_strdup(src) : join_root_relative(input_path, src);
-        if (!root) {
-            return NULL;
-        }
-        {
-            char resolved[4096];
-            if (realpath(root, resolved) != NULL) {
-                free(root);
-                root = git_strdup(resolved);
-                if (!root) {
-                    return NULL;
-                }
-            }
-        }
-#else
-        (void)input_path;
         root = path_is_absolute(src) ? git_strdup(src) : join_root_relative(worktree_root, src);
         if (!root) {
             return NULL;
         }
-#endif
     }
 
     size_t len = strlen(root);
@@ -395,14 +320,10 @@ static char *derive_canonical_root(const char *input_path, const char *worktree_
         root[--len] = '\0';
     }
 
-    if (len >= 5 && strcmp(root + len - 5, "/.git") == 0) {
+    if (len >= 5 &&
+        (strcmp(root + len - 5, "/.git") == 0 || strcmp(root + len - 5, "\\.git") == 0)) {
         root[len - 5] = '\0';
     }
-#ifdef _WIN32
-    else if (len >= 5 && strcmp(root + len - 5, "\\.git") == 0) {
-        root[len - 5] = '\0';
-    }
-#endif
 
     return root;
 }
@@ -508,7 +429,7 @@ int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
     char *abs_common_dir = NULL;
     (void)git_capture(path, "rev-parse --path-format=absolute --git-common-dir", &abs_common_dir);
     out->canonical_root =
-        derive_canonical_root(path, out->worktree_root, out->git_common_dir, abs_common_dir);
+        derive_canonical_root(out->worktree_root, out->git_common_dir, abs_common_dir);
     free(abs_common_dir);
     out->branch_slug = slug_from_branch(out->branch, out->is_detached);
     if (git_capture(path, "merge-base HEAD @{upstream}", &out->base_sha) != 0) {
@@ -799,14 +720,9 @@ int cbm_git_worktree_status(const char *validated_root, int max_samples,
     }
 
     char cmd[GIT_CMD_MAX];
-#ifdef _WIN32
-    const char *null_dev = "NUL";
-#else
-    const char *null_dev = "/dev/null";
-#endif
     int n = snprintf(cmd, sizeof(cmd),
-                     "git -C \"%s\" status --porcelain=v1 -z --untracked-files=all 2>%s",
-                     validated_root, null_dev);
+                     "git -C \"%s\" status --porcelain=v1 -z --untracked-files=all 2>NUL",
+                     validated_root);
     if (n < 0 || n >= (int)sizeof(cmd)) {
         return CBM_NOT_FOUND;
     }

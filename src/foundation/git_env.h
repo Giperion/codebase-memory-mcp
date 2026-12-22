@@ -9,7 +9,7 @@
  * the wrong repo). Every git spawn therefore gets a child environment with
  * the variables `git rev-parse --local-env-vars` prints removed. GIT_DIFF_OPTS
  * is also removed so it cannot override explicit unified-context flags.
- * The scrub is per spawn: cbm's own environment is never modified (unsetenv in the
+ * The scrub is per spawn: cbm's own environment is never modified (a change in the
  * parent would race every other thread reading the environment).
  */
 #ifndef CBM_GIT_ENV_H
@@ -17,38 +17,24 @@
 
 #include <stdbool.h>
 #include <stddef.h>
-
-#ifdef _WIN32
 #include <wchar.h>
-#endif
 
 /* `git rev-parse --local-env-vars` (git 2.50) — the single source of truth. */
 enum { CBM_GIT_REPO_ENV_VAR_COUNT = 15 };
 extern const char *const cbm_git_repo_env_vars[CBM_GIT_REPO_ENV_VAR_COUNT];
 
-/* True when a "NAME=value" environment entry names one of the variables above.
- * The name compare is case-insensitive on Windows (its environment is). */
-bool cbm_git_env_entry_is_repo_local(const char *entry);
-
-/* True when an entry must be omitted from a git child: repository-local variables
- * and GIT_DIFF_OPTS. The name compare is case-insensitive on Windows. */
-bool cbm_git_env_entry_should_strip(const char *entry);
-
-#ifdef _WIN32
 /* A CREATE_UNICODE_ENVIRONMENT block: the current environment minus the
  * repository-local git variables and GIT_DIFF_OPTS. One allocation; release with
  * cbm_git_child_env_free().
  * NULL on allocation/snapshot failure. */
 wchar_t *cbm_git_child_env_block(void);
-#else
-/* A NULL-terminated envp: the current environment minus the repository-local
- * git variables and GIT_DIFF_OPTS. Pointers and strings live in ONE allocation;
- * release with
- * cbm_git_child_env_free(). NULL on allocation failure. */
-char **cbm_git_child_envp(void);
-#endif
 
-/* Release a block from cbm_git_child_env_block / cbm_git_child_envp. NULL is a no-op. */
+/* Release a block from cbm_git_child_env_block. NULL is a no-op. */
 void cbm_git_child_env_free(void *env);
+
+/* Absolute UTF-8 path of the git.exe found on PATH: CreateProcessW does not search
+ * PATH when the application name is given. Only absolute PATH entries count. False
+ * when there is none. */
+bool cbm_git_find_executable(char *out, size_t out_len);
 
 #endif /* CBM_GIT_ENV_H */

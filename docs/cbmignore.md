@@ -40,7 +40,7 @@ Examples:
 
 ```gitignore
 # Generated protobuf output, anywhere in the tree
-*.pb.go
+*.pb.cc
 
 # A specific top-level directory (leading / anchors to the repo root)
 /third_party/
@@ -57,9 +57,9 @@ snapshots/
 # Character class: yearly log folders 2020-2029
 /logs/202[0-9]/
 
-# Ignore all YAML, but keep CI configs (negation — last match wins)
-*.yaml
-!ci.yaml
+# Ignore all C sources, but keep one (negation — last match wins)
+*.c
+!main.c
 ```
 
 ## Precedence
@@ -71,24 +71,9 @@ For directories:
 
 1. **Built-in skip list** — `.git`, `node_modules`, `dist`, `target`,
    `vendor`, tool caches, etc. (60+ names; the fast/moderate index modes add
-  more, e.g. `docs`, `examples`, `testdata`). Generated output whose
-  folder name alone is too common to skip everywhere is matched by path
-  suffix instead: Laravel's compiled Blade view cache
-  `storage/framework/views/` (at any depth) is skipped even without
-  Laravel's stock `.gitignore` there, while other `views/` folders stay
-  indexed. Two names need more than the name: a folder called `env` is
+  more, e.g. `docs`, `examples`, `testdata`). A folder called `env` is
   skipped only when it is a Python environment (it holds `pyvenv.cfg`,
-  `bin/activate`, `Scripts/activate` or `conda-meta/history`, matched by
-  exact name), and `deploy/` and `deployed/` are walked for their
-  deployment and configuration files only. Kept there: Makefile, CMake,
-  YAML, TOML, JSON, INI, Dockerfile, Properties, XML, JSON5, Jsonnet,
-  Jinja2, Kustomize, Go templates, HCL (Terraform, OpenTofu, Packer), Bicep,
-  Nix, Puppet, Pkl, `.env` files, and Bash, Zsh, Fish and PowerShell
-  scripts. Skipped there: program source of every other language, SQL,
-  Groovy, and package manifests (`package.json`, `go.mod`, `Cargo.toml`,
-  `pyproject.toml`, `pom.xml`, ...). A large generated folder under these
-  names costs what it costs under any other name; exclude one with a
-  `.cbmignore` line such as `deploy/generated/`. A `.cbmignore` negation
+  `bin/activate`, `Scripts/activate` or `conda-meta/history`). A `.cbmignore` negation
   (for example `!target/` or `!deploy/`) can un-skip these directories, except the
   non-negatable safety core: `.git`, `node_modules`, `.worktrees`, and
   `.claude-worktrees`.
@@ -121,15 +106,9 @@ always skipped.
   contents.
 - **Across layers**: a `.cbmignore` negation overrides the **git global
   excludes** layer and can also un-skip ordinary built-in skip directories.
-  Example: your `~/.config/git/ignore` ignores `*.sql`, but this project's
-  SQL should be indexed — add `!*.sql` to `.cbmignore`. Negation still cannot
+  Example: your `~/.config/git/ignore` ignores `*.inl`, but this project's
+  should be indexed — add `!*.inl` to `.cbmignore`. Negation still cannot
   override the safety core built-in dirs (`.git`, `node_modules`,
   `.worktrees`, `.claude-worktrees`), the repo `.gitignore`/`info/exclude`,
   nested `.gitignore` files, the built-in suffix/filename filters, or the
   size cap.
-
-### Planned follow-up
-
-- Auxiliary filesystem walkers will honor the same ignore predicate as
-  discovery, so every code path sees an identical ignore decision
-  (unification tracked in a follow-up issue).

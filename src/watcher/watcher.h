@@ -32,11 +32,10 @@ typedef struct cbm_watcher cbm_watcher_t;
  * root_path: absolute path to the repository root */
 typedef int (*cbm_index_fn)(const char *project_name, const char *root_path, void *user_data);
 
-/* Optional daemon coordination for destructive stale-root pruning. begin is
+/* Optional coordination for destructive stale-root pruning. begin is
  * non-blocking: a false result preserves the watch and retries on a later
  * poll. A successful begin is paired with end. pruned is called after the
- * physical watch and cached DB have been removed so the daemon can invalidate
- * its logical subscriptions. All callbacks use the same borrowed context. */
+ * watch and cached DB have been removed. All callbacks use the same borrowed context. */
 typedef bool (*cbm_watcher_project_mutation_begin_fn)(void *context, const char *project);
 typedef void (*cbm_watcher_project_mutation_end_fn)(void *context, const char *project);
 typedef void (*cbm_watcher_project_pruned_fn)(void *context, const char *project);
@@ -52,7 +51,7 @@ cbm_watcher_t *cbm_watcher_new(cbm_store_t *store, cbm_index_fn index_fn, void *
  * Precondition: cbm_watcher_stop() + thread join must have completed. */
 void cbm_watcher_free(cbm_watcher_t *w);
 
-/* Install or clear daemon-owned stale-root coordination. Passing NULL for
+/* Install or clear stale-root coordination. Passing NULL for
  * begin/end clears all callbacks. The setter waits for an in-flight prune
  * callback to finish before returning. */
 void cbm_watcher_set_project_mutation_guard(cbm_watcher_t *w,
@@ -66,8 +65,8 @@ void cbm_watcher_set_project_mutation_guard(cbm_watcher_t *w,
  * lists, .gitignore and .cbmignore rules), folded over each file's (relative
  * path, size, mtime). A changed signature triggers index_fn; the first poll
  * after baseline reindexes once, since nothing records which tree state the
- * index holds. Paths discovery skips — including cbm's own .codebase-memory
- * artifact directory and cache directory — never change the signature.
+ * index holds. Paths discovery skips — including cbm's own cache
+ * directory — never change the signature.
  * Read at each project's baseline, so set it before registering projects. */
 void cbm_watcher_set_poll_non_git(cbm_watcher_t *w, bool enabled);
 
@@ -76,7 +75,7 @@ void cbm_watcher_set_poll_non_git(cbm_watcher_t *w, bool enabled);
 /* Add a project to the watch list. root_path is copied. Returns true only when
  * the physical registration exists (including an identical existing watch).
  * Replacing an existing project with a different root_path retires the old
- * registration generation; if the retired registration still has an index_fn
+ * registration; if the retired registration still has an index_fn
  * callback in flight, its completion is rejected and the replacement root is
  * synchronized on its next poll. A stopped watcher rejects new registrations. */
 bool cbm_watcher_watch(cbm_watcher_t *w, const char *project_name, const char *root_path);
@@ -110,32 +109,8 @@ void cbm_watcher_stop(cbm_watcher_t *w);
 
 /* ── Introspection ─────────────────────────────────────────────── */
 
-typedef struct {
-    bool registered; /* this project's physical registration exists */
-    bool running;    /* run loop entered and stop has not been requested */
-} cbm_watcher_project_status_t;
-
-/* Thread-safe snapshot with a constant-time registry lookup. A NULL watcher
- * reports both fields false; a NULL project reports only the run-loop state.
- * Registrations can remain present after the watcher has stopped. */
-cbm_watcher_project_status_t cbm_watcher_project_status(cbm_watcher_t *w, const char *project_name);
-
 /* Return the number of projects in the watch list. */
 int cbm_watcher_watch_count(cbm_watcher_t *w);
-
-/* Return the current monotonic registration generation for project_name
- * (nonzero when physically watched, 0 otherwise). Re-watching the identical
- * root_path preserves the generation; unwatching or replacing with a different
- * root_path retires the old generation. Thread-safe. */
-uint64_t cbm_watcher_project_generation(cbm_watcher_t *w, const char *project_name);
-
-/* Return true only when project_name is still physically watched at root_path.
- * When called from inside an active index_fn callback on the current thread
- * for the same watcher and project, this also verifies that the callback's own
- * registration generation has not been retired (ABA-safe even if the project
- * was unwatched or switched to another root and back). Thread-safe. */
-bool cbm_watcher_registration_is_current(cbm_watcher_t *w, const char *project_name,
-                                         const char *root_path);
 
 /* Return a watched project's consecutive hard-index-failure count, or -1 when
  * it is not watched. Exposed so the failure state machine (increment on a
@@ -233,8 +208,8 @@ int cbm_watcher_success_delay_ms(int interval_ms, int64_t index_elapsed_ms);
 /* Classify a stat() errno observed on a watched project root: returns true
  * only for values that mean the root itself is gone (ENOENT, ENOTDIR) and
  * may count toward stale-root pruning (#286). Any other failure (EACCES,
- * EIO, transient mounts, macOS TCC revocation) must NOT count — the cached
- * DB holds user-authored data and is unrecoverable once pruned. Exposed
+ * EIO, transient mounts) must NOT count — the cached DB is unrecoverable once
+ * pruned. Exposed
  * for direct unit testing with injected errno values. */
 bool cbm_watcher_root_missing_errno(int err);
 

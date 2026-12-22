@@ -5,15 +5,14 @@
 #include "scope.h"
 #include "type_registry.h"
 #include "../cbm.h"
-#include "go_lsp.h" /* CBMLSPDef, CBMResolvedCall, CBMResolvedCallArray are reused */
+#include "lsp_def.h"
 
 /*
  * cs_lsp — C# Light Semantic Pass.
  *
  * Reverse-engineered from Roslyn's Binder pipeline (src/Compilers/CSharp/
- * Portable/Binder/Binder_*.cs). Mirrors the structure of go_lsp / c_lsp /
- * php_lsp / py_lsp so the shared pipeline (lsp_resolve.h) treats every
- * language identically.
+ * Portable/Binder/Binder_*.cs). Mirrors the structure of c_lsp so the shared
+ * pipeline (lsp_resolve.h) treats every language identically.
  *
  * Coverage targets (≥90% parity vs Roslyn for typical user code):
  *   - using / using static / using alias / global using
@@ -165,7 +164,7 @@ void cbm_cs_refine_ast_return_types(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
 void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
                     TSNode root);
 
-/* Cross-file entry. Like Go/C: caller supplies pre-resolved defs from siblings. */
+/* Cross-file entry. Like C: caller supplies pre-resolved defs from siblings. */
 void cbm_run_cs_lsp_cross(CBMArena *arena, const char *source, int source_len,
                            const char *module_qn, CBMLSPDef *defs, int def_count,
                            const char **using_targets, int using_count,
@@ -180,21 +179,6 @@ void cbm_run_cs_lsp_cross_with_registry(CBMArena *arena, const char *source, int
                                         const char *module_qn, CBMTypeRegistry *reg,
                                         const char **using_targets, int using_count,
                                         TSTree *cached_tree, CBMResolvedCallArray *out);
-
-/* Batch cross-file entry for one CGo call from the parallel pipeline. */
-typedef struct {
-    const char *source;
-    int source_len;
-    const char *module_qn;
-    TSTree *cached_tree;
-    CBMLSPDef *defs;
-    int def_count;
-    const char **using_targets;
-    int using_count;
-} CBMBatchCSLSPFile;
-
-void cbm_batch_cs_lsp_cross(CBMArena *arena, CBMBatchCSLSPFile *files, int file_count,
-                             CBMResolvedCallArray *out);
 
 /* Register .NET BCL stdlib types and functions. Generated. */
 void cbm_csharp_stdlib_register(CBMTypeRegistry *reg, CBMArena *arena);

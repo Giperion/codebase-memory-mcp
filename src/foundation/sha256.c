@@ -1,50 +1,19 @@
 /* SHA-256 per FIPS 180-4. Straightforward reference implementation; validated
  * against the NIST test vectors in tests/test_cli.c.
  *
- * Block compression runs on the CPU's SHA-256 instructions when it has them
- * (ARMv8 SHA2, x86 SHA-NI), chosen once at runtime; the portable transform
- * below stays the fallback and the reference the tests compare against.
- * #2441: every process start fingerprints its own ~300 MB executable, and the
- * portable transform made that ~1.2 s of CPU — past the hook deadline. */
+ * Block compression runs on the CPU's SHA-256 instructions (SHA-NI) when it
+ * has them, chosen once at runtime; the portable transform below stays the
+ * fallback and the reference the tests compare against. */
 
 #include "foundation/sha256.h"
-#include "foundation/secure_random.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
 
-/* The ARM path needs a way to ask the OS whether the CPU has SHA2; on any
- * other aarch64 OS the portable transform is used. */
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__)) && \
-    (defined(__APPLE__) || defined(__linux__) || defined(_WIN32))
-#define SHA256_HW_ARM 1
-#include <arm_neon.h>
-#if defined(__APPLE__)
-#include <sys/sysctl.h>
-#elif defined(__linux__)
-#include <sys/auxv.h>
-#ifndef HWCAP_SHA2
-#define HWCAP_SHA2 (1UL << 6)
-#endif
-#else
-#include <windows.h>
-#endif
-#if defined(__clang__)
-#define SHA256_ARM_TARGET __attribute__((target("sha2")))
-#else
-/* "+crypto", not "+sha2": GCC 11's arm_neon.h declares the SHA2 intrinsics
- * under "+nothing+crypto", so a "+sha2" function cannot inline them ("target
- * specific option mismatch"). "+crypto" implies "+sha2" on every GCC; the
- * function uses only SHA2 instructions and the runtime HWCAP check gates it. */
-#define SHA256_ARM_TARGET __attribute__((target("+crypto")))
-#endif
-#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
-#define SHA256_HW_X86 1
 #include <cpuid.h>
 #include <immintrin.h>
 #define SHA256_X86_TARGET __attribute__((target("sha,sse4.1,ssse3")))
-#endif
 
 enum { SHA256_BLOCK_BYTES = 64 };
 
@@ -67,10 +36,6 @@ static const uint32_t K[64] = {
 #define SIG1(x) (ROTR(x, 17) ^ ROTR(x, 19) ^ ((x) >> 10))
 
 static void sha256_transform(cbm_sha256_ctx *c, const uint8_t *data) {
-    /* Scratch comes from the context, not this frame: a 256-byte local here
-     * is fake-stacked by ASan's use-after-return mode on every 64-byte block
-     * (see the note on cbm_sha256_ctx::sched). Identical values, allocated
-     * once per hash instead of once per block. */
     uint32_t *m = c->sched;
     for (int i = 0, j = 0; i < 16; i++, j += 4) {
         m[i] = ((uint32_t)data[j] << 24) | ((uint32_t)data[j + 1] << 16) |
@@ -112,52 +77,6 @@ static void sha256_blocks_portable(cbm_sha256_ctx *c, const uint8_t *data, size_
     }
 }
 
-#if defined(SHA256_HW_ARM)
-/* ARMv8 SHA2: the state stays {a,b,c,d} / {e,f,g,h}; each SHA256H/H2 pair runs
- * four rounds, and SU0/SU1 extend the schedule four words at a time. */
-SHA256_ARM_TARGET static void sha256_blocks_arm(cbm_sha256_ctx *c, const uint8_t *data,
-                                                size_t blocks) {
-    uint32x4_t abcd = vld1q_u32(&c->state[0]);
-    uint32x4_t efgh = vld1q_u32(&c->state[4]);
-    for (; blocks > 0; blocks--, data += SHA256_BLOCK_BYTES) {
-        uint32x4_t abcd_in = abcd;
-        uint32x4_t efgh_in = efgh;
-        uint32x4_t w[4];
-        for (int i = 0; i < 4; i++) {
-            w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + i * 16)));
-        }
-        for (int i = 0; i < 16; i++) {
-            uint32x4_t wk = vaddq_u32(w[i & 3], vld1q_u32(&K[i * 4]));
-            uint32x4_t abcd_prev = abcd;
-            abcd = vsha256hq_u32(abcd, efgh, wk);
-            efgh = vsha256h2q_u32(efgh, abcd_prev, wk);
-            if (i < 12) {
-                w[i & 3] = vsha256su1q_u32(vsha256su0q_u32(w[i & 3], w[(i + 1) & 3]),
-                                           w[(i + 2) & 3], w[(i + 3) & 3]);
-            }
-        }
-        abcd = vaddq_u32(abcd, abcd_in);
-        efgh = vaddq_u32(efgh, efgh_in);
-    }
-    vst1q_u32(&c->state[0], abcd);
-    vst1q_u32(&c->state[4], efgh);
-}
-
-static bool sha256_cpu_has_arm(void) {
-#if defined(__APPLE__)
-    /* Present on every Apple arm64 CPU; the key itself exists since macOS 12. */
-    int has = 0;
-    size_t size = sizeof(has);
-    return sysctlbyname("hw.optional.arm.FEAT_SHA256", &has, &size, NULL, 0) == 0 && has != 0;
-#elif defined(__linux__)
-    return (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
-#else
-    return IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) != 0;
-#endif
-}
-#endif
-
-#if defined(SHA256_HW_X86)
 /* x86 SHA-NI: SHA256RNDS2 wants the state as {a,b,e,f} / {c,d,g,h}, so it is
  * shuffled in once per call and back out at the end. */
 SHA256_X86_TARGET static void sha256_blocks_x86(cbm_sha256_ctx *c, const uint8_t *data,
@@ -208,12 +127,10 @@ static bool sha256_cpu_has_x86(void) {
     }
     return (ebx & (1U << 29)) != 0; /* CPUID.(7,0):EBX.SHA */
 }
-#endif
 
 typedef enum {
     SHA256_BACKEND_UNPROBED = 0,
     SHA256_BACKEND_PORTABLE,
-    SHA256_BACKEND_ARM,
     SHA256_BACKEND_X86,
 } sha256_backend_t;
 
@@ -222,15 +139,9 @@ static _Atomic int g_sha256_backend = SHA256_BACKEND_UNPROBED;
 static _Atomic bool g_sha256_force_portable = false;
 
 static sha256_backend_t sha256_probe_backend(void) {
-#if defined(SHA256_HW_ARM)
-    if (sha256_cpu_has_arm()) {
-        return SHA256_BACKEND_ARM;
-    }
-#elif defined(SHA256_HW_X86)
     if (sha256_cpu_has_x86()) {
         return SHA256_BACKEND_X86;
     }
-#endif
     return SHA256_BACKEND_PORTABLE;
 }
 
@@ -248,16 +159,9 @@ static sha256_backend_t sha256_backend(void) {
 
 static void sha256_blocks(cbm_sha256_ctx *c, const uint8_t *data, size_t blocks) {
     switch (sha256_backend()) {
-#if defined(SHA256_HW_ARM)
-    case SHA256_BACKEND_ARM:
-        sha256_blocks_arm(c, data, blocks);
-        return;
-#endif
-#if defined(SHA256_HW_X86)
     case SHA256_BACKEND_X86:
         sha256_blocks_x86(c, data, blocks);
         return;
-#endif
     default:
         sha256_blocks_portable(c, data, blocks);
         return;
@@ -267,8 +171,6 @@ static void sha256_blocks(cbm_sha256_ctx *c, const uint8_t *data, size_t blocks)
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
 const char *cbm_sha256_backend_name_for_testing(void) {
     switch (sha256_backend()) {
-    case SHA256_BACKEND_ARM:
-        return "arm-sha2";
     case SHA256_BACKEND_X86:
         return "x86-sha-ni";
     default:
@@ -371,52 +273,4 @@ void cbm_sha256_hex(const void *data, size_t len, char out[CBM_SHA256_HEX_LEN + 
         out[i * 2 + 1] = hex[digest[i] & 0x0f];
     }
     out[CBM_SHA256_HEX_LEN] = '\0';
-    cbm_secure_zero(&c, sizeof(c));
-    cbm_secure_zero(digest, sizeof(digest));
-}
-
-void cbm_hmac_sha256(const void *key, size_t key_len, const void *data, size_t data_len,
-                     uint8_t out[CBM_SHA256_DIGEST_LEN]) {
-    enum { SHA256_BLOCK_LEN = 64 };
-    const uint8_t *key_bytes = (const uint8_t *)key;
-    uint8_t normalized_key[CBM_SHA256_DIGEST_LEN];
-    uint8_t inner_pad[SHA256_BLOCK_LEN];
-    uint8_t outer_pad[SHA256_BLOCK_LEN];
-    uint8_t inner_digest[CBM_SHA256_DIGEST_LEN];
-
-    if (key_len > SHA256_BLOCK_LEN) {
-        cbm_sha256_ctx key_hash;
-        cbm_sha256_init(&key_hash);
-        cbm_sha256_update(&key_hash, key, key_len);
-        cbm_sha256_final(&key_hash, normalized_key);
-        cbm_secure_zero(&key_hash, sizeof(key_hash));
-        key_bytes = normalized_key;
-        key_len = sizeof(normalized_key);
-    }
-
-    memset(inner_pad, 0x36, sizeof(inner_pad));
-    memset(outer_pad, 0x5c, sizeof(outer_pad));
-    for (size_t i = 0; i < key_len; i++) {
-        inner_pad[i] ^= key_bytes[i];
-        outer_pad[i] ^= key_bytes[i];
-    }
-
-    cbm_sha256_ctx inner;
-    cbm_sha256_init(&inner);
-    cbm_sha256_update(&inner, inner_pad, sizeof(inner_pad));
-    cbm_sha256_update(&inner, data, data_len);
-    cbm_sha256_final(&inner, inner_digest);
-
-    cbm_sha256_ctx outer;
-    cbm_sha256_init(&outer);
-    cbm_sha256_update(&outer, outer_pad, sizeof(outer_pad));
-    cbm_sha256_update(&outer, inner_digest, sizeof(inner_digest));
-    cbm_sha256_final(&outer, out);
-
-    cbm_secure_zero(&inner, sizeof(inner));
-    cbm_secure_zero(&outer, sizeof(outer));
-    cbm_secure_zero(normalized_key, sizeof(normalized_key));
-    cbm_secure_zero(inner_pad, sizeof(inner_pad));
-    cbm_secure_zero(outer_pad, sizeof(outer_pad));
-    cbm_secure_zero(inner_digest, sizeof(inner_digest));
 }

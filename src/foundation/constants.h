@@ -12,7 +12,6 @@ enum { CBM_ALLOC_ONE = 1 }; /* calloc(CBM_ALLOC_ONE, sizeof(T)) */
 
 /* ── Byte / character constants ──────────────────────────────── */
 enum {
-    CBM_BYTE_RANGE = 256, /* full byte range 0x00–0xFF */
     CBM_QUOTE_PAIR = 2,   /* two quote characters (open + close) */
     CBM_QUOTE_OFFSET = 1, /* skip opening quote */
 };
@@ -44,7 +43,6 @@ enum {
 /* ── Numeric bases and common factors ────────────────────────── */
 enum {
     CBM_DECIMAL_BASE = 10,
-    CBM_HEX_BASE = 16,
     CBM_PERCENT = 100,
 };
 
@@ -57,10 +55,6 @@ enum {
 /* ── Tree-sitter line offset ─────────────────────────────────── */
 /* ts_node row is 0-based; source lines are 1-based. */
 enum { TS_LINE_OFFSET = 1 };
-
-/* Common offset constants. */
-
-/* Common offset constants. */
 
 /* ── Sentinel values ─────────────────────────────────────────── */
 enum {
@@ -80,15 +74,10 @@ enum { CBM_DEFAULT_SEARCH_LIMIT = 50 };
 #define CBM_NSEC_PER_SEC 1000000000ULL
 #define CBM_USEC_PER_SEC 1000000ULL
 #define CBM_MSEC_PER_SEC 1000ULL
-#define CBM_NSEC_PER_USEC 1000ULL
-#define CBM_NSEC_PER_MSEC 1000000ULL
 
 /* ── Common string/buffer sizes ──────────────────────────────── */
 enum {
-    CBM_SMALL_BUF = 3,   /* small scratch buffers */
-    CBM_NAME_BUF = 4,    /* name buffer slots */
     CBM_PATH_MAX = 1024, /* path buffer size */
-    CBM_LINE_BUF = 512,  /* line read buffer */
 };
 
 /* Common offset constants (used across many files). */
@@ -108,16 +97,4 @@ enum { SKIP_ONE = 1, PAIR_LEN = 2 };
 #define CBM_SQL_TYPE_LIKE_LABELS "'Class','Struct','Interface','Enum','Type','Trait'"
 #define CBM_SQL_CALLABLE_LABELS "'Function','Method'"
 #define CBM_SQL_CALLABLE_OR_TYPE_LABELS CBM_SQL_CALLABLE_LABELS "," CBM_SQL_TYPE_LIKE_LABELS
-/* Labels a reader can jump to as a definition: the callables and type-like
- * declarations above, plus Route (an HTTP route node names a handler or a
- * URL path a reader can jump to as well). search_graph's opt-in
- * prefer_definitions order puts callables and types first, Route second,
- * and these labels as a whole above the Variable/Module/Section/File tier.
- * Callers counting callables or types (metrics, layout, vector search) must
- * still exclude routes. */
-#define CBM_SQL_DEFINITION_LABELS CBM_SQL_CALLABLE_OR_TYPE_LABELS ",'Route'"
-/* SQL mirror of cbm_label_is_relation() (Table/View/Model — data-lineage
- * nodes), pinned by tests/test_store_nodes.c the same way as the sets above. */
-#define CBM_SQL_RELATION_LABELS "'Table','View','Model'"
-
 #endif /* CBM_CONSTANTS_H */

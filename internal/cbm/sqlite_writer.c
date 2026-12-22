@@ -5,7 +5,7 @@
 // SQLite file format reference: https://www.sqlite.org/fileformat2.html
 //
 // Key invariants:
-//   - Page size: 4096 bytes
+//   - Page size: 65536 bytes
 //   - Page 1 has a 100-byte database header before the B-tree header
 //   - Leaf table B-tree pages: flag 0x0D
 //   - Interior table B-tree pages: flag 0x05
@@ -30,20 +30,13 @@
 #include <stdbool.h>
 #include <errno.h>
 
-#ifdef _WIN32
 #include <io.h>
 #include <process.h>
 #include <windows.h>
 #define cbm_writer_getpid _getpid
-/* long is 32 bits on Windows, so fseek/ftell cannot address past 2 GiB there. */
+/* long is 32 bits, so fseek/ftell cannot address past 2 GiB. */
 #define cbm_writer_seek(fp, off, whence) _fseeki64((fp), (long long)(off), (whence))
 #define cbm_writer_tell(fp) ((int64_t)_ftelli64(fp))
-#else
-#include <unistd.h>
-#define cbm_writer_getpid getpid
-#define cbm_writer_seek(fp, off, whence) fseeko((fp), (off_t)(off), (whence))
-#define cbm_writer_tell(fp) ((int64_t)ftello(fp))
-#endif
 
 #define CBM_PAGE_SIZE 65536
 
@@ -108,10 +101,6 @@ enum {
     GROWTH_FACTOR = 2,
     VARINT_MAX_BYTES = 9,
     INT64_BYTES = 8,
-    SORT_THRESHOLD = 20,
-    MAX_NAME_LEN = 64,
-    HASH_INIT = 5381,
-    HASH_MULT = 33,
     HDR_FREEBLOCK_OFF = 1,
     HDR_CELLCOUNT_OFF = 3,
     HDR_CONTENT_OFF = 5,
@@ -121,8 +110,8 @@ enum {
     INTERIOR_INDEX_FLAG = 0x02,
     NEWLINE_BYTE = 0x0A,
     NODE_SORT_THREADS = 4,
-    EDGE_SORT_THREADS = 7,
-    TOTAL_SORT_THREADS = 11,
+    EDGE_SORT_THREADS = 6,
+    TOTAL_SORT_THREADS = 10,
     ERR_SORT_FAILED = -4,
     ERR_WRITE_FAILED = -3,
     ERR_MASTER_OVERFLOW = -2,
@@ -139,8 +128,7 @@ enum {
     ESORT_TYPE = 2,
     ESORT_PROJ_TGT_TYPE = 3,
     ESORT_PROJ_SRC_TYPE = 4,
-    ESORT_URL_PATH = 5,
-    ESORT_SRC_TGT_TYPE = 6,
+    ESORT_SRC_TGT_TYPE = 5,
     SQLITE_HEADER_SIZE = 100,
     SHIFT_8 = 8,
     SHIFT_16 = 16,
@@ -150,10 +138,6 @@ enum {
 
 // SQLite text serial type offset: serial_type = len*2 + TEXT_SERIAL_BASE.
 #define TEXT_SERIAL_BASE 13
-
-// SQLite blob serial type offset: serial_type = len*2 + BLOB_SERIAL_BASE.
-#define BLOB_SERIAL_BASE 12
-#define BLOB_SERIAL_MUL 2 /* serial_type = len * BLOB_SERIAL_MUL + BLOB_SERIAL_BASE */
 
 // SQLite integer storage range limits.
 #define INT8_MAX_VAL 127
@@ -426,16 +410,6 @@ static void rec_add_text(RecordBuilder *r, const char *s) {
     dynbuf_append(&r->header, vbuf, vlen);
     if (slen > 0) {
         dynbuf_append(&r->body, s, slen);
-    }
-}
-
-static void rec_add_blob(RecordBuilder *r, const uint8_t *data, int len) {
-    int64_t st = len > 0 ? ((int64_t)len * BLOB_SERIAL_MUL) + BLOB_SERIAL_BASE : 0;
-    uint8_t vbuf[VARINT_MAX_BYTES];
-    int vlen = put_varint(vbuf, st);
-    dynbuf_append(&r->header, vbuf, vlen);
-    if (len > 0 && data) {
-        dynbuf_append(&r->body, data, len);
     }
 }
 
@@ -881,7 +855,7 @@ static void fill_node_record(RecordBuilder *r, const CBMDumpNode *n) {
 }
 
 // Build an edges table record: (id, project, source_id, target_id, type, properties)
-// url_path_gen and local_name_gen are VIRTUAL generated columns — NOT stored in the record.
+// local_name_gen is a VIRTUAL generated column — NOT stored in the record.
 static void fill_edge_record(RecordBuilder *r, const CBMDumpEdge *e) {
     rec_add_int(r, e->id);
     rec_add_text(r, e->project);
@@ -889,25 +863,6 @@ static void fill_edge_record(RecordBuilder *r, const CBMDumpEdge *e) {
     rec_add_int(r, e->target_id);
     rec_add_text(r, e->type);
     rec_add_text(r, e->properties ? e->properties : "{}");
-}
-
-// Build a node_vectors table record: (node_id, project, vector)
-// Includes node_id in the record body (same pattern as the node record).
-static void fill_vector_record(RecordBuilder *r, const CBMDumpVector *v) {
-    rec_add_int(r, v->node_id);
-    rec_add_text(r, v->project);
-    rec_add_blob(r, v->vector, v->vector_len);
-}
-
-// Build a token_vectors table record: (id, project, token, vector, idf)
-static void fill_token_vec_record(RecordBuilder *r, const CBMDumpTokenVec *tv) {
-    rec_add_int(r, tv->id);
-    rec_add_text(r, tv->project);
-    rec_add_text(r, tv->token);
-    rec_add_blob(r, tv->vector, tv->vector_len);
-    /* Store IDF as integer × 1000 for fixed-point (avoid float in record) */
-    enum { IDF_FIXED_POINT_SCALE = 1000 };
-    rec_add_int(r, (int64_t)(tv->idf * IDF_FIXED_POINT_SCALE));
 }
 
 // Build a projects table record: (name, indexed_at, root_path)
@@ -1577,30 +1532,6 @@ static int cmp_edge_by_proj_source_type(const void *a, const void *b) {
     return cmp_i64(g_sort_edges[ia].id, g_sort_edges[ib].id);
 }
 
-// idx_edges_url_path: (project, url_path_gen) + rowid — NULL sorts first
-static int cmp_edge_by_url_path(const void *a, const void *b) {
-    int ia = *(const int *)a;
-    int ib = *(const int *)b;
-    const char *ua = g_sort_edges[ia].url_path;
-    const char *ub = g_sort_edges[ib].url_path;
-    bool na = (!ua || ua[0] == '\0');
-    bool nb = (!ub || ub[0] == '\0');
-    if (na && nb) {
-        return cmp_i64(g_sort_edges[ia].id, g_sort_edges[ib].id);
-    }
-    if (na) {
-        return CBM_NOT_FOUND;
-    }
-    if (nb) {
-        return SERIAL_SIZE_INT8;
-    }
-    int c = strcmp(ua, ub);
-    if (c) {
-        return c;
-    }
-    return cmp_i64(g_sort_edges[ia].id, g_sort_edges[ib].id);
-}
-
 // autoindex_edges_1: UNIQUE(source_id, target_id, type, local_name_gen) + rowid (#768)
 static int cmp_edge_by_src_tgt_type(const void *a, const void *b) {
     int ia = *(const int *)a;
@@ -1659,21 +1590,6 @@ static uint8_t *ecell_proj_source_type(const CBMDumpEdge *e, int *out_len) {
 static uint8_t *ecell_src_tgt_type(const CBMDumpEdge *e, int *out_len) {
     return build_index_entry_unique_2int_2text_rowid(e->source_id, e->target_id, e->type,
                                                      safe_str(e->local_name), e->id, out_len);
-}
-static uint8_t *ecell_url_path(const CBMDumpEdge *e, int *out_len) {
-    const char *url = (e->url_path && e->url_path[0] != '\0') ? e->url_path : NULL;
-    RecordBuilder r;
-    rec_init(&r);
-    rec_add_text(&r, e->project);
-    if (url) {
-        rec_add_text(&r, url);
-    } else {
-        rec_add_null(&r);
-    }
-    rec_add_int(&r, e->id);
-    uint8_t *cell = rec_finalize_index_cell(&r, out_len);
-    rec_free(&r);
-    return cell;
 }
 
 /* Build an edge index from a pre-sorted permutation using a cell builder callback. */
@@ -1789,10 +1705,6 @@ typedef struct {
     int node_count;
     CBMDumpEdge *edges;
     int edge_count;
-    CBMDumpVector *vectors;
-    int vector_count;
-    CBMDumpTokenVec *token_vecs;
-    int token_vec_count;
 } write_db_ctx_t;
 
 static int make_writer_temp_path(const char *path, const void *token, char *out, size_t out_size) {
@@ -1804,11 +1716,7 @@ static int sync_writer_output(FILE *fp) {
     if (fflush(fp) != 0) {
         return ERR_WRITE_FAILED;
     }
-#ifdef _WIN32
     return _commit(_fileno(fp)) == 0 ? 0 : ERR_WRITE_FAILED;
-#else
-    return fsync(fileno(fp)) == 0 ? 0 : ERR_WRITE_FAILED;
-#endif
 }
 
 static int discard_writer_output(write_db_ctx_t *w, int rc) {
@@ -1853,10 +1761,9 @@ static int publish_writer_output(write_db_ctx_t *w) {
         errno = rename_errno;
         return ERR_WRITE_FAILED;
     }
-    /* Sidecars are removed only after the replacement succeeds. On POSIX,
-     * readers of the old generation retain their unlinked handles. On
-     * Windows, an incompatible open handle makes MoveFileExW fail before
-     * this cleanup, preserving the old DB and its sidecars. */
+    /* Sidecars are removed only after the replacement succeeds: an
+     * incompatible open handle makes MoveFileExW fail before this cleanup,
+     * preserving the old DB and its sidecars. */
     cbm_remove_db_sidecars(w->final_path);
     return 0;
 }
@@ -1899,23 +1806,10 @@ static void adapt_fill_edge(RecordBuilder *r, const void *items, int i) {
 static int64_t adapt_edge_id(const void *items, int i) {
     return ((const CBMDumpEdge *)items)[i].id;
 }
-static void adapt_fill_vector(RecordBuilder *r, const void *items, int i) {
-    fill_vector_record(r, &((const CBMDumpVector *)items)[i]);
-}
-static int64_t adapt_vector_id(const void *items, int i) {
-    return ((const CBMDumpVector *)items)[i].node_id;
-}
-static void adapt_fill_token_vec(RecordBuilder *r, const void *items, int i) {
-    fill_token_vec_record(r, &((const CBMDumpTokenVec *)items)[i]);
-}
-static int64_t adapt_token_vec_id(const void *items, int i) {
-    return ((const CBMDumpTokenVec *)items)[i].id;
-}
 
-/* Phase 2: Write metadata tables (projects, file_hashes, summaries, sqlite_sequence). */
+/* Phase 2: Write metadata tables (projects, file_hashes, sqlite_sequence). */
 static void write_metadata_tables(write_db_ctx_t *w, uint32_t *projects_root,
-                                  uint32_t *file_hashes_root, uint32_t *summaries_root,
-                                  uint32_t *sqlite_seq_root) {
+                                  uint32_t *file_hashes_root, uint32_t *sqlite_seq_root) {
     int proj_rec_len;
     uint8_t *proj_rec =
         build_project_record(w->project, w->indexed_at, w->root_path, &proj_rec_len);
@@ -1927,7 +1821,6 @@ static void write_metadata_tables(write_db_ctx_t *w, uint32_t *projects_root,
     free(proj_rec);
 
     *file_hashes_root = write_table_btree(w->fp, &w->next_page, NULL, NULL, NULL, 0, false);
-    *summaries_root = write_table_btree(w->fp, &w->next_page, NULL, NULL, NULL, 0, false);
 
     RecordBuilder r1;
     RecordBuilder r2;
@@ -2071,11 +1964,11 @@ static int build_node_indexes(FILE *fp, uint32_t *next_page, CBMDumpNode *nodes,
     return 0;
 }
 
-/* Build all 7 edge index B-trees. Returns 0 on success, ERR_SORT_FAILED on failure. */
+/* Build all 6 edge index B-trees. Returns 0 on success, ERR_SORT_FAILED on failure. */
 static int build_edge_indexes(FILE *fp, uint32_t *next_page, CBMDumpEdge *edges, int edge_count,
                               SortJob *esorts, uint32_t *source_root, uint32_t *target_root,
                               uint32_t *type_root, uint32_t *tgt_type_root, uint32_t *src_type_root,
-                              uint32_t *url_path_root, uint32_t *auto_root) {
+                              uint32_t *auto_root) {
     *source_root =
         build_edge_index_sorted(fp, next_page, edges, edge_count, esorts[0].perm, ecell_source);
     *target_root = build_edge_index_sorted(fp, next_page, edges, edge_count,
@@ -2086,12 +1979,10 @@ static int build_edge_indexes(FILE *fp, uint32_t *next_page, CBMDumpEdge *edges,
         fp, next_page, edges, edge_count, esorts[ESORT_PROJ_TGT_TYPE].perm, ecell_proj_target_type);
     *src_type_root = build_edge_index_sorted(
         fp, next_page, edges, edge_count, esorts[ESORT_PROJ_SRC_TYPE].perm, ecell_proj_source_type);
-    *url_path_root = build_edge_index_sorted(fp, next_page, edges, edge_count,
-                                             esorts[ESORT_URL_PATH].perm, ecell_url_path);
     *auto_root = build_edge_index_sorted(fp, next_page, edges, edge_count,
                                          esorts[ESORT_SRC_TGT_TYPE].perm, ecell_src_tgt_type);
     if (edge_count > 0 && (!*source_root || !*target_root || !*type_root || !*tgt_type_root ||
-                           !*src_type_root || !*url_path_root || !*auto_root)) {
+                           !*src_type_root || !*auto_root)) {
         return ERR_SORT_FAILED;
     }
     return 0;
@@ -2116,10 +2007,10 @@ static void parallel_sort_indexes(SortJob *nsorts, int n_node, SortJob *esorts, 
     }
 }
 
-/* Write everything after the nodes table: the edges/vectors/token_vectors data
- * tables, metadata tables, all indexes, and the sqlite_master page-1 + file
- * header. `nodes_root` is the root of the already-written nodes table. Closes
- * w->fp before returning (success or error). */
+/* Write everything after the nodes table: the edges data table, metadata
+ * tables, all indexes, and the sqlite_master page-1 + file header.
+ * `nodes_root` is the root of the already-written nodes table. Closes w->fp
+ * before returning (success or error). */
 static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
     FILE *fp = w->fp;
     CBMDumpNode *nodes = w->nodes;
@@ -2127,35 +2018,22 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
     CBMDumpEdge *edges = w->edges;
     int edge_count = w->edge_count;
 
-    // Phase 1 (cont.): remaining data tables (edge + vector + token_vector records)
+    // Phase 1 (cont.): the edges data table
     CBM_PROF_START(t_data);
     uint32_t edges_root;
-    uint32_t vectors_root;
-    uint32_t token_vecs_root;
     int rc =
         write_one_table(w, &edges_root, w->edges, w->edge_count, adapt_fill_edge, adapt_edge_id);
     if (rc != 0) {
         return discard_writer_output(w, rc);
     }
-    rc = write_one_table(w, &vectors_root, w->vectors, w->vector_count, adapt_fill_vector,
-                         adapt_vector_id);
-    if (rc != 0) {
-        return discard_writer_output(w, rc);
-    }
-    rc = write_one_table(w, &token_vecs_root, w->token_vecs, w->token_vec_count,
-                         adapt_fill_token_vec, adapt_token_vec_id);
-    if (rc != 0) {
-        return discard_writer_output(w, rc);
-    }
     CBM_PROF_END_N("write_db", "1_data_tables", t_data, node_count + edge_count);
 
-    // Phase 2: Metadata tables (projects, file_hashes, summaries, sqlite_sequence)
+    // Phase 2: Metadata tables (projects, file_hashes, sqlite_sequence)
     CBM_PROF_START(t_meta);
     uint32_t projects_root;
     uint32_t file_hashes_root;
-    uint32_t summaries_root;
     uint32_t sqlite_seq_root;
-    write_metadata_tables(w, &projects_root, &file_hashes_root, &summaries_root, &sqlite_seq_root);
+    write_metadata_tables(w, &projects_root, &file_hashes_root, &sqlite_seq_root);
     uint32_t next_page = w->next_page;
     CBM_PROF_END("write_db", "2_metadata_tables", t_meta);
 
@@ -2165,7 +2043,7 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
     g_sort_nodes = nodes;
     g_sort_edges = edges;
 
-    // Parallel sort: all 11 index permutations sorted simultaneously.
+    // Parallel sort: all 10 index permutations sorted simultaneously.
     // Sorting is O(N log N) per index — the dominant CPU cost in index building.
     // Cell building + B-tree writing remains serial (sequential page allocation).
     SortJob nsorts[] = {
@@ -2180,7 +2058,6 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
         {edge_count, cmp_edge_by_type, NULL},
         {edge_count, cmp_edge_by_proj_target_type, NULL},
         {edge_count, cmp_edge_by_proj_source_type, NULL},
-        {edge_count, cmp_edge_by_url_path, NULL},
         {edge_count, cmp_edge_by_src_tgt_type, NULL},
     };
 
@@ -2207,12 +2084,11 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
     uint32_t idx_edges_type_root;
     uint32_t idx_edges_target_type_root;
     uint32_t idx_edges_source_type_root;
-    uint32_t idx_edges_url_path_root;
     uint32_t autoindex_edges_root;
     int erc = build_edge_indexes(fp, &next_page, edges, edge_count, esorts, &idx_edges_source_root,
                                  &idx_edges_target_root, &idx_edges_type_root,
                                  &idx_edges_target_type_root, &idx_edges_source_type_root,
-                                 &idx_edges_url_path_root, &autoindex_edges_root);
+                                 &autoindex_edges_root);
     CBM_PROF_END_N("write_db", "5_edge_indexes_seq", t_edge_idx, edge_count * EDGE_SORT_THREADS);
     if (erc != 0) {
         return discard_writer_output(w, erc);
@@ -2243,9 +2119,6 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
 
     // Autoindex for file_hashes(project, rel_path PK) — empty (0 rows)
     uint32_t autoindex_file_hashes_root = write_index_btree(fp, &next_page, NULL, NULL, 0);
-
-    // Autoindex for project_summaries(project TEXT PK) — empty (0 rows)
-    uint32_t autoindex_summaries_root = write_index_btree(fp, &next_page, NULL, NULL, 0);
 
     // --- sqlite_master table (page 1) ---
     // This must be written last because it references root pages of all other tables/indexes.
@@ -2289,8 +2162,7 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
          "NULL REFERENCES projects(name) ON DELETE CASCADE,\n\t\tsource_id INTEGER NOT NULL "
          "REFERENCES nodes(id) ON DELETE CASCADE,\n\t\ttarget_id INTEGER NOT NULL REFERENCES "
          "nodes(id) ON DELETE CASCADE,\n\t\ttype TEXT NOT NULL,\n\t\tproperties TEXT DEFAULT "
-         "'{}',\n\t\turl_path_gen TEXT GENERATED ALWAYS AS "
-         "(json_extract(properties,'$.url_path')),\n\t\tlocal_name_gen TEXT GENERATED ALWAYS AS "
+         "'{}',\n\t\tlocal_name_gen TEXT GENERATED ALWAYS AS "
          "(CASE WHEN type='IMPORTS' THEN coalesce(json_extract(properties,'$.local_name'),'') "
          "ELSE '' END),\n\t\tUNIQUE(source_id, target_id, type, local_name_gen)\n\t)"},
         {"index", "sqlite_autoindex_edges_1", "edges", autoindex_edges_root, NULL},
@@ -2304,21 +2176,6 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
          "CREATE INDEX idx_edges_target_type ON edges(project, target_id, type)"},
         {"index", "idx_edges_source_type", "edges", idx_edges_source_type_root,
          "CREATE INDEX idx_edges_source_type ON edges(project, source_id, type)"},
-        {"index", "idx_edges_url_path", "edges", idx_edges_url_path_root,
-         "CREATE INDEX idx_edges_url_path ON edges(project, url_path_gen)"},
-        {"table", "project_summaries", "project_summaries", summaries_root,
-         "CREATE TABLE project_summaries (\n\t\t\tproject TEXT PRIMARY KEY,\n\t\t\tsummary TEXT "
-         "NOT NULL,\n\t\t\tsource_hash TEXT NOT NULL,\n\t\t\tcreated_at TEXT NOT "
-         "NULL,\n\t\t\tupdated_at TEXT NOT NULL\n\t\t)"},
-        {"index", "sqlite_autoindex_project_summaries_1", "project_summaries",
-         autoindex_summaries_root, NULL},
-        {"table", "node_vectors", "node_vectors", vectors_root,
-         "CREATE TABLE node_vectors (\n\t\tnode_id INTEGER PRIMARY KEY,\n\t\tproject TEXT NOT "
-         "NULL,\n\t\tvector BLOB NOT NULL\n\t)"},
-        {"table", "token_vectors", "token_vectors", token_vecs_root,
-         "CREATE TABLE token_vectors (\n\t\tid INTEGER PRIMARY KEY,\n\t\tproject "
-         "TEXT NOT NULL,\n\t\ttoken TEXT NOT NULL,\n\t\tvector BLOB NOT NULL,\n\t\tidf INTEGER "
-         "NOT NULL\n\t)"},
         {"table", "sqlite_sequence", "sqlite_sequence", sqlite_seq_root,
          "CREATE TABLE sqlite_sequence(name,seq)"},
     };
@@ -2403,8 +2260,7 @@ int cbm_writer_append_nodes(cbm_db_writer_t *w, const CBMDumpNode *nodes, int co
 
 int cbm_writer_finalize(cbm_db_writer_t *w, const char *project, const char *root_path,
                         const char *indexed_at, CBMDumpNode *nodes, int node_count,
-                        CBMDumpEdge *edges, int edge_count, CBMDumpVector *vectors,
-                        int vector_count, CBMDumpTokenVec *token_vecs, int token_vec_count) {
+                        CBMDumpEdge *edges, int edge_count) {
     if (!w) {
         return CBM_NOT_FOUND;
     }
@@ -2425,10 +2281,6 @@ int cbm_writer_finalize(cbm_db_writer_t *w, const char *project, const char *roo
     w->wc.node_count = node_count;
     w->wc.edges = edges;
     w->wc.edge_count = edge_count;
-    w->wc.vectors = vectors;
-    w->wc.vector_count = vector_count;
-    w->wc.token_vecs = token_vecs;
-    w->wc.token_vec_count = token_vec_count;
 
     write_db_ctx_t wc = w->wc; /* value copy survives free(w) */
     free(w);
@@ -2444,8 +2296,7 @@ int cbm_writer_finalize(cbm_db_writer_t *w, const char *project, const char *roo
 
 int cbm_write_db(const char *path, const char *project, const char *root_path,
                  const char *indexed_at, CBMDumpNode *nodes, int node_count, CBMDumpEdge *edges,
-                 int edge_count, CBMDumpVector *vectors, int vector_count,
-                 CBMDumpTokenVec *token_vecs, int token_vec_count) {
+                 int edge_count) {
     /* One-shot = open + append all nodes in a single batch + finalize.
      * Produces byte-identical output to the former monolithic writer. */
     cbm_db_writer_t *w = cbm_writer_open(path);
@@ -2455,5 +2306,5 @@ int cbm_write_db(const char *path, const char *project, const char *root_path,
     (void)cbm_writer_append_nodes(w, nodes,
                                   node_count); /* error recorded in w, handled by finalize */
     return cbm_writer_finalize(w, project, root_path, indexed_at, nodes, node_count, edges,
-                               edge_count, vectors, vector_count, token_vecs, token_vec_count);
+                               edge_count);
 }

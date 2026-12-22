@@ -70,12 +70,8 @@ static sqlite3_mutex *gm_registry_mutex(void) {
 
 #ifdef CBM_ENABLE_TEST_SEAMS
 static uint64_t (*g_clock_seam)(void);
-static size_t g_cached_bytes_seam;
 void cbm_graph_mem_set_clock_for_testing(uint64_t (*now_ms)(void)) {
     g_clock_seam = now_ms;
-}
-void cbm_graph_mem_set_cached_bytes_for_testing(size_t bytes) {
-    g_cached_bytes_seam = bytes;
 }
 static uint64_t gm_now_ms(void) {
     return g_clock_seam ? g_clock_seam() : cbm_now_ms();
@@ -600,10 +596,6 @@ int cbm_graph_mem_degree(const cbm_graph_mem_t *g, int64_t id, bool inbound,
     return n;
 }
 
-size_t cbm_graph_mem_bytes(const cbm_graph_mem_t *g) {
-    return g ? g->bytes : 0;
-}
-
 /* Visited set for one BFS: open addressing over id + 1 (0 marks a free slot). */
 typedef struct {
     uint32_t *slots;
@@ -802,11 +794,6 @@ int cbm_graph_mem_cached_count(void) {
 }
 
 size_t cbm_graph_mem_cached_bytes(void) {
-#ifdef CBM_ENABLE_TEST_SEAMS
-    if (g_cached_bytes_seam) {
-        return g_cached_bytes_seam;
-    }
-#endif
     sqlite3_mutex *mu = gm_registry_mutex();
     sqlite3_mutex_enter(mu);
     size_t bytes = g_total_bytes;

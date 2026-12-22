@@ -5,7 +5,7 @@
  * imports x identifiers: a generated module with thousands of imports took seconds in
  * each pass. These chains answer with the same rows in the same order.
  *
- * cbm_name_rows_first/next index a table of names on the first question, and only a
+ * cbm_name_rows_first indexes a table of names on the first question, and only a
  * table long enough for that to matter; a short one, which is nearly all of them, is
  * still scanned and allocates nothing. Rows appended later join on the next question.
  * A caller that shrinks or rewrites its table zeroes the CBMNameRows.
@@ -145,15 +145,6 @@ static inline int cbm_name_rows_first(CBMNameRows *rows, CBMArena *arena, const 
         return cbm_name_rows_scan(names, 0, count, name);
     CBM_LSP_WORK(1);
     return cbm_name_rows_lookup(rows, NULL, name);
-}
-
-/* The next such row after row, or -1. */
-static inline int cbm_name_rows_next(const CBMNameRows *rows, const char *const *names, int count,
-                                     const char *name, int row) {
-    if (!cbm_name_rows_chained(rows, count))
-        return cbm_name_rows_scan(names, row + 1, count, name);
-    CBM_LSP_WORK(1);
-    return rows->next[row];
 }
 
 #endif /* CBM_LSP_NAME_ROWS_H */

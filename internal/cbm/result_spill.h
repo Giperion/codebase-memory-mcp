@@ -6,8 +6,8 @@
  * pointers all point into that block (cbm_result_compact guarantees it). That
  * makes a result a relocatable blob: written as header + block, read back at
  * any address by shifting every pointer by the base delta. The store is one
- * append-only file per writer thread under the cache directory; loads use
- * pread and are safe from any thread. Nothing here decides WHEN to spill --
+ * append-only file per writer thread under the cache directory; loads take the
+ * file's lock and are safe from any thread. Nothing here decides WHEN to spill --
  * the pipeline does, on the budget signal (see cbm_pipeline_ctx_t.spill).
  */
 #ifndef CBM_RESULT_SPILL_H
@@ -30,7 +30,7 @@ cbm_result_spill_t *cbm_result_spill_open(const char *dir, int writers, int slot
 /* Park a compacted result in slot `slot` via writer `writer`, then free the
  * in-memory result (a retained parse tree goes with it; a loaded result has
  * none). Returns false (and leaves the result untouched) when the result is
- * not a single-block compaction, owns sub-results, or the write fails. */
+ * not a single-block compaction or the write fails. */
 bool cbm_result_spill_park(cbm_result_spill_t *sp, int writer, int slot, CBMFileResult *result);
 
 /* True when slot `slot` holds a parked result. */
@@ -43,10 +43,7 @@ CBMFileResult *cbm_result_spill_load(const cbm_result_spill_t *sp, int slot);
 
 /* Read only the parked header of slot `slot` into *out: every count in it
  * is valid, every pointer meaningless. False when the slot is empty or the
- * read fails. Lets a consumer skip the load when there is nothing to read.
- * Python namespace version/language/status/count are scalar evidence only:
- * zero facts with NOT_CAPTURED/INCOMPLETE is not a known-empty namespace, and
- * event pointers require load. Failed peek/load provides no namespace evidence. */
+ * read fails. Lets a consumer skip the load when there is nothing to read. */
 bool cbm_result_spill_peek_header(const cbm_result_spill_t *sp, int slot, CBMFileResult *out);
 
 /* Read only the parked header of slot `slot`: how many defs and impl
@@ -57,8 +54,7 @@ void cbm_result_spill_peek_counts(const cbm_result_spill_t *sp, int slot, int *d
  * the result itself is on disk, because import resolution builds its namespace
  * map from EVERY file before any parked one is read back. Without it a spilled
  * file contributed nothing to that map, so imports resolved differently
- * depending on memory pressure -- php measured 57,182 edges in memory against
- * 59,379 while spilling, the same binary, 2026-09-18. */
+ * depending on memory pressure. */
 const char *cbm_result_spill_namespace(const cbm_result_spill_t *sp, int slot);
 
 /* Counters for the log: results parked, bytes on disk, loads served. */

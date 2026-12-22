@@ -5,7 +5,7 @@
 #include "scope.h"
 #include "type_registry.h"
 #include "../cbm.h"
-#include "go_lsp.h" // for CBMLSPDef, CBMResolvedCallArray
+#include "lsp_def.h"
 
 // CLSPContext holds state for C/C++ expression type evaluation within a file.
 typedef struct {
@@ -82,12 +82,9 @@ typedef struct {
     // Output
     CBMResolvedCallArray *resolved_calls;
     CBMSourceOrigin source_origin; // source buffer represented by emitted occurrence spans
-    const CBMFileResult *test_definition_owners; /* borrowed, prevalidated raw source identity */
     /* The preprocessed per-file run only: the raw view's GoogleTest spans and
      * the line map (cbm_test_span_owner_qn). Borrowed; NULL otherwise. */
     const CBMTestSpanMap *pp_test_spans;
-    int test_owner_seen_count;
-    bool test_owner_error;
 
     // Function pointer targets: lexical binding -> exact target function QN.
     // A NULL target is an explicitly unknown/ambiguous binding and must shadow
@@ -116,8 +113,6 @@ typedef struct {
 
     // Flags
     bool cpp_mode;        // C++ features enabled
-    bool test_macro_names; // GoogleTest heads are named as the def walk names them
-                           // (CBMFileResult.cpp_test_macro_names, cbm_cpp_test_macro_name)
     bool in_template;     // currently inside template declaration
     bool registry_shared; // ctx->registry is the Tier-2 cross registry, shared
                           // READ-ONLY across resolve workers — never mutate it
@@ -199,15 +194,13 @@ uint32_t cbm_c_lsp_test_walks_take(void);
 
 // Cross-file LSP: build registry from defs + stdlib, re-parse and resolve.
 // Status variants distinguish memo/depth failure. Bool wrappers report success.
-// Completed output before a failed walk is kept. test_macro_names: the file's
-// CBMFileResult.cpp_test_macro_names (the bool wrappers pass cpp_mode, the
-// extraction default without configuration).
+// Completed output before a failed walk is kept.
 CBMLSPStatus cbm_run_c_lsp_cross_status(CBMArena *arena, const char *source, int source_len,
                                         const char *module_qn, bool cpp_mode, CBMLSPDef *defs,
                                         int def_count, const char **include_paths,
                                         const char **include_ns_qns, int include_count,
                                         TSTree *cached_tree, // NULL = parse internally
-                                        CBMResolvedCallArray *out, bool test_macro_names);
+                                        CBMResolvedCallArray *out);
 
 bool cbm_run_c_lsp_cross(CBMArena *arena, const char *source, int source_len, const char *module_qn,
                          bool cpp_mode, CBMLSPDef *defs, int def_count, const char **include_paths,
@@ -215,7 +208,7 @@ bool cbm_run_c_lsp_cross(CBMArena *arena, const char *source, int source_len, co
                          TSTree *cached_tree, // NULL = parse internally
                          CBMResolvedCallArray *out);
 
-// Tier 2: build a project-wide C/C++/CUDA registry ONCE from all defs
+// Tier 2: build a project-wide C/C++ registry ONCE from all defs
 // (filters by lang). Shared READ-ONLY across resolve workers. Def-driven
 // (no AST field collection) → identical entries to the per-file build.
 CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);
@@ -227,7 +220,7 @@ CBMLSPStatus cbm_run_c_lsp_cross_with_registry_status(
     CBMTypeRegistry *reg, // pre-built, finalized, READ-ONLY
     const char **include_paths, const char **include_ns_qns, int include_count,
     TSTree *cached_tree, // NULL = parse internally
-    CBMResolvedCallArray *out, bool test_macro_names);
+    CBMResolvedCallArray *out);
 
 bool cbm_run_c_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
                                        const char *module_qn, bool cpp_mode,
@@ -236,31 +229,6 @@ bool cbm_run_c_lsp_cross_with_registry(CBMArena *arena, const char *source, int 
                                        int include_count,
                                        TSTree *cached_tree, // NULL = parse internally
                                        CBMResolvedCallArray *out);
-
-/* Additive configured-owner entrypoints. Owners must outlive the call. With
- * owners, RAW origin, exact source identity and module identity are required.
- * Configured owners fresh-parse verified source: supplied roots/cached trees
- * have no source provenance and are not trusted. NULL owners retain caching.
- * False leaves output untouched when identity validation fails. A later
- * mapping/OOM failure may leave partial output that callers must discard. QNs
- * in successful output belong to the supplied output arena. Callers must
- * abort publication on false. Legacy wrappers pass NULL and retain previous behavior. */
-bool cbm_run_c_lsp_with_test_owners(
-    CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
-    TSNode root, bool cpp_mode, CBMSourceOrigin source_origin,
-    const CBMFileResult *test_owners);
-bool cbm_run_c_lsp_cross_with_test_owners(CBMArena *arena, const char *source, int source_len,
-                                          const char *module_qn, bool cpp_mode, CBMLSPDef *defs,
-                                          int def_count, const char **include_paths,
-                                          const char **include_ns_qns, int include_count,
-                                          TSTree *cached_tree, CBMResolvedCallArray *out,
-                                          CBMSourceOrigin source_origin,
-                                          const CBMFileResult *test_owners, bool test_macro_names);
-bool cbm_run_c_lsp_cross_with_registry_with_test_owners(
-    CBMArena *arena, const char *source, int source_len, const char *module_qn, bool cpp_mode,
-    CBMTypeRegistry *reg, const char **include_paths, const char **include_ns_qns,
-    int include_count, TSTree *cached_tree, CBMResolvedCallArray *out,
-    CBMSourceOrigin source_origin, const CBMFileResult *test_owners, bool test_macro_names);
 
 // Register C stdlib types and functions into a registry.
 void cbm_c_stdlib_register(CBMTypeRegistry *reg, CBMArena *arena);
@@ -284,7 +252,7 @@ typedef struct {
     int include_count;
 } CBMBatchCLSPFile;
 
-// Process multiple C/C++ files' cross-file LSP in one CGo call.
+// Process multiple C/C++ files' cross-file LSP in one call.
 // out must point to file_count pre-zeroed CBMResolvedCallArray structs.
 bool cbm_batch_c_lsp_cross(CBMArena *arena, CBMBatchCLSPFile *files, int file_count,
                            CBMResolvedCallArray *out);

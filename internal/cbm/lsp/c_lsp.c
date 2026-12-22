@@ -9,12 +9,6 @@
 #include <ctype.h>
 #include <limits.h>
 
-/* Safe kind accessor — returns CBM_TYPE_UNKNOWN for NULL types.
- * Prevents SEGV in c_eval_expr_type_inner on unusual C++ AST shapes. */
-static inline CBMTypeKind safe_kind(const CBMType *t) {
-    return t ? t->kind : CBM_TYPE_UNKNOWN;
-}
-
 #ifdef CBM_ENABLE_TEST_SEAMS
 static _Thread_local int c_test_memo_allocations_left = -1;
 static _Thread_local bool c_test_depth_failure;
@@ -65,7 +59,6 @@ static const CBMType *c_lookup_field_type(CLSPContext *ctx, const char *type_qn,
                                           const char *field_name, int depth);
 static const CBMRegisteredType *c_resolve_field_owner_type(CLSPContext *ctx, const char *type_qn);
 static void c_process_function(CLSPContext *ctx, TSNode func_node);
-static bool c_process_configured_test_body(CLSPContext *ctx, TSNode scope);
 static void c_process_namespace(CLSPContext *ctx, TSNode ns_node);
 static void c_process_class(CLSPContext *ctx, TSNode class_node);
 static void c_process_body_child(CLSPContext *ctx, TSNode child);
@@ -4426,26 +4419,6 @@ static bool c_is_compound_assignment_operator(const char *operator_token) {
             strcmp(operator_token, "|=") == 0 || strcmp(operator_token, "^=") == 0);
 }
 
-/* The additive owner APIs publish rows that outlive their input owner,
- * definition and registry arenas. A registry entry may borrow a caller's QN,
- * so copy the published strings at the common emission boundary. NULL-owner
- * legacy calls retain their existing allocation and borrowing behavior. */
-static void c_publish_resolved_call(CLSPContext *ctx, CBMResolvedCall call) {
-    if (ctx->test_definition_owners) {
-        const char **strings[] = {&call.caller_qn, &call.callee_qn, &call.strategy, &call.reason};
-        for (size_t i = 0; i < sizeof(strings) / sizeof(strings[0]); i++) {
-            if (!*strings[i])
-                continue;
-            *strings[i] = cbm_arena_strdup(ctx->arena, *strings[i]);
-            if (!*strings[i]) {
-                ctx->test_owner_error = true;
-                return; /* No row containing a borrowed or failed string escapes. */
-            }
-        }
-    }
-    cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, call);
-}
-
 static void c_emit_resolved_call_orig_at(CLSPContext *ctx, const char *callee_qn, const char *orig,
                                          const char *strategy, float confidence, TSNode site) {
     if (!ctx->resolved_calls || !callee_qn || !ctx->enclosing_func_qn)
@@ -4467,7 +4440,7 @@ static void c_emit_resolved_call_orig_at(CLSPContext *ctx, const char *callee_qn
         rc.site_start_byte = ts_node_start_byte(site);
         rc.site_end_byte = ts_node_end_byte(site);
     }
-    c_publish_resolved_call(ctx, rc);
+    cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
 }
 
 static void c_emit_resolved_call_orig(CLSPContext *ctx, const char *callee_qn, const char *orig,
@@ -4503,7 +4476,7 @@ static void c_emit_resolved_reference_at(CLSPContext *ctx, const char *callee_qn
     resolved.site_start_byte = ts_node_start_byte(site);
     resolved.site_end_byte = ts_node_end_byte(site);
     resolved.source_origin = ctx->source_origin;
-    c_publish_resolved_call(ctx, resolved);
+    cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, resolved);
 }
 
 // FNV-1a over (caller, type, field) with 0xff separators; 0 is remapped to 1
@@ -4593,7 +4566,7 @@ static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const c
     resolved.kind = CBM_RESOLVED_FIELD_REFERENCE;
     resolved.source_origin = ctx->source_origin;
     if (resolved.callee_qn)
-        c_publish_resolved_call(ctx, resolved);
+        cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, resolved);
 }
 
 /* ── Designated initializers ─────────────────────────────────────────
@@ -4765,7 +4738,7 @@ static void c_emit_unresolved_call(CLSPContext *ctx, const char *expr_text, cons
     rc.confidence = 0.0f;
     rc.reason = reason;
     rc.source_origin = ctx->source_origin;
-    c_publish_resolved_call(ctx, rc);
+    cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
 }
 
 // ============================================================================
@@ -4795,20 +4768,6 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node))
         return;
     const char *kind = ts_node_type(node);
-
-    if (ctx->test_definition_owners && ctx->test_definition_owners->has_test_definition_owners &&
-        (ctx->test_definition_owners->test_owner_language == CBM_LANG_C ||
-         (ctx->test_definition_owners->test_owner_language == CBM_LANG_CPP &&
-          strcmp(kind, "compound_statement") == 0))) {
-        if (c_process_configured_test_body(ctx, node))
-            return;
-        /* Nested native functions are independent owners even when they occur
-         * inside the raw body of a configured C definition. */
-        if (strcmp(kind, "function_definition") == 0) {
-            c_process_function(ctx, node);
-            return;
-        }
-    }
 
     // Process statements for scope building
     c_process_statement(ctx, node);
@@ -5690,61 +5649,6 @@ recurse:;
 // Process function: set enclosing QN, bind params, walk body
 // ============================================================================
 
-/* The source digest and RAW origin have already been checked by the entry
- * point, which reparses the source. The shared candidate then proves exact
- * name/body spans against an owner row in that fresh tree. Macro arguments are
- * not native function parameters: enter the proved body directly. */
-static bool c_process_configured_test_body(CLSPContext *ctx, TSNode scope) {
-    const char *kind = ts_node_type(scope);
-    if (!ctx->test_definition_owners ||
-        (ctx->test_definition_owners->test_owner_language != CBM_LANG_C &&
-         (ctx->test_definition_owners->test_owner_language != CBM_LANG_CPP ||
-          strcmp(kind, "compound_statement") != 0)))
-        return false;
-    if (strcmp(kind, "function_definition") != 0 && strcmp(kind, "compound_statement") != 0)
-        return false;
-    const char *qn = cbm_test_definition_owner_qn(ctx->test_definition_owners, scope);
-    if (!qn)
-        return false;
-    TSNode name, body;
-    if (!cbm_test_definition_candidate(scope, ctx->test_definition_owners->test_owner_language,
-                                       &name, &body) ||
-        ts_node_is_null(body)) {
-        ctx->test_owner_error = true;
-        return true;
-    }
-    ctx->test_owner_seen_count++;
-    if (ctx->arena != &ctx->test_definition_owners->arena) {
-        qn = cbm_arena_strdup(ctx->arena, qn);
-        if (!qn) {
-            ctx->test_owner_error = true;
-            return true;
-        }
-    }
-    const char *saved_func = ctx->enclosing_func_qn;
-    CBMScope *saved_scope = ctx->current_scope;
-    int saved_fp_count = ctx->fp_count;
-    ctx->enclosing_func_qn = qn;
-    ctx->current_scope = cbm_scope_push(ctx->arena, saved_scope);
-    if (!ctx->current_scope) {
-        ctx->test_owner_error = true;
-    } else {
-        /* The compound node itself may be the owner scope. Walk its children
-         * once so entering it cannot recursively re-enter the same owner. */
-        TSTreeCursor cursor = ts_tree_cursor_new(body);
-        if (ts_tree_cursor_goto_first_child(&cursor)) {
-            do {
-                c_resolve_calls_in_node(ctx, ts_tree_cursor_current_node(&cursor));
-            } while (ts_tree_cursor_goto_next_sibling(&cursor));
-        }
-        ts_tree_cursor_delete(&cursor);
-    }
-    ctx->fp_count = saved_fp_count;
-    ctx->current_scope = saved_scope;
-    ctx->enclosing_func_qn = saved_func;
-    return true;
-}
-
 // #946: a macro-wrapped definition (`Cls::__API_HOOK(Spawn)`, `FNAME(first)`) is
 // named by the macro's argument, keeping any class qualifier: replace the last
 // `::` segment of the walked name (or the whole unqualified name) with it, the
@@ -5763,8 +5667,6 @@ static char *c_macro_wrapped_func_name(CLSPContext *ctx, char *func_name, TSNode
 
 static void c_process_function(CLSPContext *ctx, TSNode func_node) {
     if (ctx->eval_failure)
-        return;
-    if (c_process_configured_test_body(ctx, func_node))
         return;
     TSNode decl = ts_node_child_by_field_name(func_node, "declarator", 10);
     if (ts_node_is_null(decl))
@@ -5880,19 +5782,8 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
     if (!func_name || !func_name[0] || cbm_c_reserved_func_name(func_name))
         return;
 
-    const char *func_qn = cbm_test_definition_owner_qn(ctx->test_definition_owners, func_node);
-    if (func_qn) {
-        ctx->test_owner_seen_count++;
-        if (ctx->arena != &ctx->test_definition_owners->arena) {
-            func_qn = cbm_arena_strdup(ctx->arena, func_qn);
-            if (!func_qn) {
-                ctx->test_owner_error = true;
-                ctx->enclosing_class_qn = saved_class_qn;
-                return;
-            }
-        }
-    }
-    if (!func_qn && ctx->pp_test_spans) {
+    const char *func_qn = NULL;
+    if (ctx->pp_test_spans) {
         /* The preprocessed view: a raw GoogleTest definition's body is that
          * test, whatever its expanded head reads (cbm_test_span_owner_qn). */
         func_qn = cbm_test_span_owner_qn(ctx->pp_test_spans, func_node);
@@ -5901,8 +5792,8 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
         /* GoogleTest `TEST(Suite, Case)`: the definition is TEST_Suite_Case
          * (#1266), named by the same helper as the def walk and the call
          * scope; the pipeline joins this caller with theirs by exact QN. */
-        const char *test_name = cbm_cpp_test_macro_name(ctx->arena, ctx->test_macro_names,
-                                                        func_name, func_node, ctx->source);
+        const char *test_name = cbm_cpp_test_macro_name(ctx->arena, ctx->cpp_mode, func_name,
+                                                        func_node, ctx->source);
         // Build enclosing function QN
         func_qn = c_build_qn(ctx, test_name ? test_name : func_name);
         // For a method defined INLINE inside its class body, func_name is a bare
@@ -5913,7 +5804,7 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
         // call's caller_qn disagree with the textual call's enclosing_func_qn and
         // cbm_pipeline_find_lsp_resolution never joined them — every in-method call
         // (e.g. lsp_implicit_this) silently lost its type-aware strategy. Prepend
-        // the enclosing class, mirroring the Go receiver-QN fix. Out-of-line
+        // the enclosing class. Out-of-line
         // definitions (Widget::compute) already carry the class in func_name (a
         // qualified_identifier), so c_build_qn produces module.Class.method and the
         // enclosing_class_qn was set HERE (saved_class_qn != enclosing_class_qn);
@@ -6042,8 +5933,6 @@ static void c_process_body_child(CLSPContext *ctx, TSNode child) {
         return;
     const char *ck = ts_node_type(child);
 
-    if (c_process_configured_test_body(ctx, child))
-        return;
     if (strcmp(ck, "function_definition") == 0) {
         c_process_function(ctx, child);
     } else if (strcmp(ck, "namespace_definition") == 0) {
@@ -6845,18 +6734,6 @@ static void c_rewrite_proved_destructor_candidates(CBMFileResult *result) {
     }
 }
 
-/* Every configured owner must have been visited in this exact raw tree.
- * A stale/mismatched cached tree cannot quietly fall back to bare macro QNs. */
-static bool c_test_owners_complete(const CLSPContext *ctx) {
-    if (ctx->test_owner_error) return false;
-    if (!ctx->test_definition_owners ||
-        !ctx->test_definition_owners->has_test_definition_owners) return true;
-    int expected = 0;
-    for (int i = 0; i < ctx->test_definition_owners->defs.count; i++)
-        if (ctx->test_definition_owners->defs.items[i].test_role != CBM_TEST_ROLE_NONE) expected++;
-    return expected == ctx->test_owner_seen_count;
-}
-
 /* QN -> index of its FIRST registration in reg->types, for the single-file
  * registration loop below (#1527). That loop asked "is this type registered
  * yet, and where?" by scanning every registered type per Field and per
@@ -6963,59 +6840,13 @@ static void c_add_type_indexed(CBMTypeRegistry *reg, CTypeFirstIndex *ix, CBMAre
     }
 }
 
-static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *source,
-                           int source_len, TSNode root, bool cpp_mode,
-                           CBMSourceOrigin source_origin, const CBMFileResult *test_owners,
-                           const CBMTestSpanMap *pp_test_spans);
-
 void cbm_run_c_lsp(CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
                    TSNode root, bool cpp_mode, CBMSourceOrigin source_origin,
                    const CBMTestSpanMap *pp_test_spans) {
-    (void)c_lsp_file_run(arena, result, source, source_len, root, cpp_mode, source_origin, NULL,
-                         pp_test_spans);
-}
-
-bool cbm_run_c_lsp_with_test_owners(CBMArena *arena, CBMFileResult *result, const char *source,
-                                    int source_len, TSNode root, bool cpp_mode,
-                                    CBMSourceOrigin source_origin,
-                                    const CBMFileResult *test_owners) {
-    return c_lsp_file_run(arena, result, source, source_len, root, cpp_mode, source_origin,
-                          test_owners, NULL);
-}
-
-static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *source,
-                           int source_len, TSNode root, bool cpp_mode,
-                           CBMSourceOrigin source_origin, const CBMFileResult *test_owners,
-                           const CBMTestSpanMap *pp_test_spans) {
-    if ((test_owners && test_owners->has_test_definition_owners &&
-         source_origin != CBM_SOURCE_ORIGIN_RAW) ||
-        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode,
-                                          result->module_qn)) return false;
-
     /* An earlier walk of this file stopped on a memo or depth failure
-     * (#1527) and is not repeated. The failure is already reported through
-     * lsp_skipped, which the pipeline treats as unverifiable owners for a
-     * file with configured owners. */
+     * (#1527) and is not repeated. */
     if (result->lsp_skipped)
-        return true;
-
-    /* TSNode carries no authenticated source-byte provenance. For configured
-     * owners, parse the verified buffer here rather than trusting a supplied
-     * root whose numeric spans could coincide with a different expression. */
-    TSTree *owner_tree = NULL;
-    if (test_owners && test_owners->has_test_definition_owners) {
-        TSParser *parser = ts_parser_new();
-        if (!parser) return false;
-        const TSLanguage *ts_lang = cpp_mode ? tree_sitter_cpp() : tree_sitter_c();
-        if (!ts_parser_set_language(parser, ts_lang)) {
-            ts_parser_delete(parser);
-            return false;
-        }
-        owner_tree = ts_parser_parse_string(parser, NULL, source, (uint32_t)source_len);
-        ts_parser_delete(parser);
-        if (!owner_tree) return false;
-        root = ts_tree_root_node(owner_tree);
-    }
+        return;
 
     CBMTypeRegistry reg;
     cbm_registry_init(&reg, arena);
@@ -7176,29 +7007,18 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
     CLSPContext ctx;
     c_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, cpp_mode, &result->resolved_calls);
     ctx.source_origin = source_origin;
-    ctx.test_definition_owners = test_owners;
-    ctx.test_macro_names = cpp_mode && result->cpp_test_macro_names;
     ctx.pp_test_spans = pp_test_spans;
     c_memo_test_stage(&ctx,
                       source_origin == CBM_SOURCE_ORIGIN_PREPROCESSED ? "preprocessed" : "raw");
 
     c_lsp_process_file(&ctx, root);
-    bool owners_complete;
     if (ctx.eval_failure) {
-        /* The walk stopped early and dropped its output (#1527). The failure
-         * is reported through lsp_skipped, which the pipeline already treats
-         * as unverifiable owners for a file with configured owners; an
-         * owner error found before the stop is still returned. */
+        /* The walk stopped early and dropped its output (#1527). */
         cbm_c_lsp_record_failure(result, ctx.eval_failure);
-        owners_complete = !ctx.test_owner_error;
     } else {
         c_rewrite_proved_destructor_candidates(result);
-        owners_complete = c_test_owners_complete(&ctx);
     }
     cbm_arena_destroy(&idx_arena);
-    if (owner_tree)
-        ts_tree_delete(owner_tree);
-    return owners_complete;
 }
 
 // ============================================================================
@@ -7347,7 +7167,7 @@ static void c_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const cha
     }
 }
 
-/* Tier 2: build a project-wide C/C++/CUDA registry ONCE from all defs.
+/* Tier 2: build a project-wide C/C++ registry ONCE from all defs.
  * Registers both C and C++ stdlibs (C is a subset; harmless overlap)
  * and all C-family defs. Shared READ-ONLY across resolve workers.
  * Def-driven (no AST field collection) so produces identical entries
@@ -7363,7 +7183,7 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
     cbm_cpp_stdlib_register(reg, arena);
     for (int i = 0; i < def_count; i++) {
         CBMLSPDef *d = &defs[i];
-        if (d->lang != CBM_LANG_C && d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) {
+        if (d->lang != CBM_LANG_C && d->lang != CBM_LANG_CPP) {
             continue;
         }
         c_register_lsp_defs(arena, reg, "", d, 1);
@@ -7374,54 +7194,36 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
     return reg;
 }
 
-/* Shared body of the Tier-2 cross entry points. Returns false when the
- * configured owner proof cannot be applied (see c_lsp.h); *status reports a
- * memo or depth failure of the walk (#1527), which dropped the walk's output. */
-static bool c_lsp_cross_with_registry_run(CBMArena *arena, const char *source, int source_len,
-                                          const char *module_qn, bool cpp_mode,
-                                          CBMTypeRegistry *reg, const char **include_paths,
-                                          const char **include_ns_qns, int include_count,
-                                          TSTree *cached_tree, CBMResolvedCallArray *out,
-                                          CBMSourceOrigin source_origin,
-                                          const CBMFileResult *test_owners, bool test_macro_names,
-                                          CBMLSPStatus *status) {
-    *status = CBM_LSP_COMPLETE;
+CBMLSPStatus cbm_run_c_lsp_cross_with_registry_status(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn, bool cpp_mode,
+    CBMTypeRegistry *reg, const char **include_paths, const char **include_ns_qns,
+    int include_count, TSTree *cached_tree, CBMResolvedCallArray *out) {
     /* The retained or re-read source is the file on disk; read it the way the
-     * per-file extract did (#1546), so the owner digest, the cached tree and
-     * node text agree. */
+     * per-file extract did (#1546), so the cached tree and node text agree. */
     source = cbm_c_mask_crlf_splices(arena, source, source_len);
-    if ((test_owners && test_owners->has_test_definition_owners &&
-         source_origin != CBM_SOURCE_ORIGIN_RAW) ||
-        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode,
-                                          module_qn)) return false;
-
     if (!source || source_len == 0 || !out || !reg)
-        return false;
+        return CBM_LSP_COMPLETE;
 
     TSParser *parser = NULL;
-    /* No source provenance is carried by cached_tree. Preserve the legacy
-     * cache fast path only when no configured owner proof is being used. */
-    TSTree *tree = test_owners && test_owners->has_test_definition_owners ? NULL : cached_tree;
+    TSTree *tree = cached_tree;
     bool owns_tree = false;
     if (!tree) {
         parser = ts_parser_new();
         if (!parser)
-            return false;
+            return CBM_LSP_COMPLETE;
         const TSLanguage *ts_lang = cpp_mode ? tree_sitter_cpp() : tree_sitter_c();
         ts_parser_set_language(parser, ts_lang);
         tree = cbm_parse_source(parser, source, (uint32_t)source_len, (TSParseOptions){0});
         ts_parser_delete(parser);
         owns_tree = true;
         if (!tree)
-            return false;
+            return CBM_LSP_COMPLETE;
     }
     TSNode root = ts_tree_root_node(tree);
 
     CLSPContext ctx;
     c_lsp_init(&ctx, arena, source, source_len, reg, module_qn, cpp_mode, out);
-    ctx.source_origin = source_origin;
-    ctx.test_definition_owners = test_owners;
-    ctx.test_macro_names = cpp_mode && test_macro_names;
+    ctx.source_origin = CBM_SOURCE_ORIGIN_RAW;
     ctx.registry_shared = true; /* Tier-2 shared registry: read-only, see flag doc */
     for (int i = 0; i < include_count; i++) {
         c_lsp_add_include(&ctx, include_paths[i], include_ns_qns[i]);
@@ -7432,12 +7234,9 @@ static bool c_lsp_cross_with_registry_run(CBMArena *arena, const char *source, i
     if (owns_tree) {
         ts_tree_delete(tree);
     }
-    *status = ctx.eval_failure;
-    return c_test_owners_complete(&ctx);
+    return ctx.eval_failure;
 }
 
-/* Without a file result the extraction default holds: no configuration, so a
- * C++ file's GoogleTest heads are named (cbm_cpp_test_macro_names_on). */
 bool cbm_run_c_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
                                        const char *module_qn, bool cpp_mode, CBMTypeRegistry *reg,
                                        const char **include_paths, const char **include_ns_qns,
@@ -7445,54 +7244,19 @@ bool cbm_run_c_lsp_cross_with_registry(CBMArena *arena, const char *source, int 
                                        CBMResolvedCallArray *out) {
     return cbm_run_c_lsp_cross_with_registry_status(
                arena, source, source_len, module_qn, cpp_mode, reg, include_paths, include_ns_qns,
-               include_count, cached_tree, out, cpp_mode) == CBM_LSP_COMPLETE;
+               include_count, cached_tree, out) == CBM_LSP_COMPLETE;
 }
 
-CBMLSPStatus cbm_run_c_lsp_cross_with_registry_status(
-    CBMArena *arena, const char *source, int source_len, const char *module_qn, bool cpp_mode,
-    CBMTypeRegistry *reg, const char **include_paths, const char **include_ns_qns,
-    int include_count, TSTree *cached_tree, CBMResolvedCallArray *out, bool test_macro_names) {
-    CBMLSPStatus status;
-    (void)c_lsp_cross_with_registry_run(
-        arena, source, source_len, module_qn, cpp_mode, reg, include_paths, include_ns_qns,
-        include_count, cached_tree, out, CBM_SOURCE_ORIGIN_RAW, NULL, test_macro_names, &status);
-    return status;
-}
-
-/* A walk stopped by a memo or depth failure (#1527) cannot have proved every
- * configured owner, so it returns false: the caller discards the output and
- * reports the owners as unverified. */
-bool cbm_run_c_lsp_cross_with_registry_with_test_owners(
-    CBMArena *arena, const char *source, int source_len, const char *module_qn, bool cpp_mode,
-    CBMTypeRegistry *reg, const char **include_paths, const char **include_ns_qns,
-    int include_count, TSTree *cached_tree, CBMResolvedCallArray *out,
-    CBMSourceOrigin source_origin, const CBMFileResult *test_owners, bool test_macro_names) {
-    CBMLSPStatus status;
-    bool owners_ok = c_lsp_cross_with_registry_run(
-        arena, source, source_len, module_qn, cpp_mode, reg, include_paths, include_ns_qns,
-        include_count, cached_tree, out, source_origin, test_owners, test_macro_names, &status);
-    return owners_ok && status == CBM_LSP_COMPLETE;
-}
-
-/* Shared body of the per-file-registry cross entry points; same contract as
- * c_lsp_cross_with_registry_run. */
-static bool c_lsp_cross_run(CBMArena *arena, const char *source, int source_len,
-                            const char *module_qn, bool cpp_mode, CBMLSPDef *defs, int def_count,
-                            const char **include_paths, const char **include_ns_qns,
-                            int include_count, TSTree *cached_tree, CBMResolvedCallArray *out,
-                            CBMSourceOrigin source_origin, const CBMFileResult *test_owners,
-                            bool test_macro_names, CBMLSPStatus *status) {
-    *status = CBM_LSP_COMPLETE;
+CBMLSPStatus cbm_run_c_lsp_cross_status(CBMArena *arena, const char *source, int source_len,
+                                        const char *module_qn, bool cpp_mode, CBMLSPDef *defs,
+                                        int def_count, const char **include_paths,
+                                        const char **include_ns_qns, int include_count,
+                                        TSTree *cached_tree, CBMResolvedCallArray *out) {
     /* Same bytes as the per-file extract (#1546); see
-     * c_lsp_cross_with_registry_run. */
+     * cbm_run_c_lsp_cross_with_registry_status. */
     source = cbm_c_mask_crlf_splices(arena, source, source_len);
-    if ((test_owners && test_owners->has_test_definition_owners &&
-         source_origin != CBM_SOURCE_ORIGIN_RAW) ||
-        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode,
-                                          module_qn)) return false;
-
     if (!source || source_len == 0 || !out)
-        return false;
+        return CBM_LSP_COMPLETE;
 
     CBMTypeRegistry reg;
     cbm_registry_init(&reg, arena);
@@ -7507,36 +7271,31 @@ static bool c_lsp_cross_run(CBMArena *arena, const char *source, int source_len,
 
     // Use cached tree if available, otherwise parse fresh
     TSParser *parser = NULL;
-    /* No source provenance is carried by cached_tree. Preserve the legacy
-     * cache fast path only when no configured owner proof is being used. */
-    TSTree *tree = test_owners && test_owners->has_test_definition_owners ? NULL : cached_tree;
+    TSTree *tree = cached_tree;
     bool owns_tree = false;
     if (!tree) {
         parser = ts_parser_new();
         if (!parser)
-            return false;
+            return CBM_LSP_COMPLETE;
         const TSLanguage *ts_lang = cpp_mode ? tree_sitter_cpp() : tree_sitter_c();
         ts_parser_set_language(parser, ts_lang);
         tree = cbm_parse_source(parser, source, (uint32_t)source_len, (TSParseOptions){0});
         ts_parser_delete(parser);
         owns_tree = true;
         if (!tree)
-            return false;
+            return CBM_LSP_COMPLETE;
     }
 
     TSNode root = ts_tree_root_node(tree);
 
-    // Finalize registry — O(1) lookups. See go_lsp.c "3c. Finalize"
-    // comment for the rationale (linear-scan fallback otherwise).
+    // Finalize registry — O(1) lookups (linear-scan fallback otherwise).
     cbm_registry_finalize(&reg);
     cbm_registry_build_type_short_index(&reg);
 
     // Initialize context and run
     CLSPContext ctx;
     c_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, cpp_mode, out);
-    ctx.source_origin = source_origin;
-    ctx.test_definition_owners = test_owners;
-    ctx.test_macro_names = cpp_mode && test_macro_names;
+    ctx.source_origin = CBM_SOURCE_ORIGIN_RAW;
 
     // Add include mappings
     for (int i = 0; i < include_count; i++) {
@@ -7549,48 +7308,16 @@ static bool c_lsp_cross_run(CBMArena *arena, const char *source, int source_len,
     if (owns_tree) {
         ts_tree_delete(tree);
     }
-    *status = ctx.eval_failure;
-    return c_test_owners_complete(&ctx);
+    return ctx.eval_failure;
 }
 
-/* No file result: the extraction default without configuration, as for
- * cbm_run_c_lsp_cross_with_registry. */
 bool cbm_run_c_lsp_cross(CBMArena *arena, const char *source, int source_len, const char *module_qn,
                          bool cpp_mode, CBMLSPDef *defs, int def_count, const char **include_paths,
                          const char **include_ns_qns, int include_count, TSTree *cached_tree,
                          CBMResolvedCallArray *out) {
     return cbm_run_c_lsp_cross_status(arena, source, source_len, module_qn, cpp_mode, defs,
                                       def_count, include_paths, include_ns_qns, include_count,
-                                      cached_tree, out, cpp_mode) == CBM_LSP_COMPLETE;
-}
-
-CBMLSPStatus cbm_run_c_lsp_cross_status(CBMArena *arena, const char *source, int source_len,
-                                        const char *module_qn, bool cpp_mode, CBMLSPDef *defs,
-                                        int def_count, const char **include_paths,
-                                        const char **include_ns_qns, int include_count,
-                                        TSTree *cached_tree, CBMResolvedCallArray *out,
-                                        bool test_macro_names) {
-    CBMLSPStatus status;
-    (void)c_lsp_cross_run(arena, source, source_len, module_qn, cpp_mode, defs, def_count,
-                          include_paths, include_ns_qns, include_count, cached_tree, out,
-                          CBM_SOURCE_ORIGIN_RAW, NULL, test_macro_names, &status);
-    return status;
-}
-
-/* Same owner contract as cbm_run_c_lsp_cross_with_registry_with_test_owners. */
-bool cbm_run_c_lsp_cross_with_test_owners(CBMArena *arena, const char *source, int source_len,
-                                          const char *module_qn, bool cpp_mode, CBMLSPDef *defs,
-                                          int def_count, const char **include_paths,
-                                          const char **include_ns_qns, int include_count,
-                                          TSTree *cached_tree, CBMResolvedCallArray *out,
-                                          CBMSourceOrigin source_origin,
-                                          const CBMFileResult *test_owners, bool test_macro_names) {
-    CBMLSPStatus status;
-    bool owners_ok =
-        c_lsp_cross_run(arena, source, source_len, module_qn, cpp_mode, defs, def_count,
-                        include_paths, include_ns_qns, include_count, cached_tree, out,
-                        source_origin, test_owners, test_macro_names, &status);
-    return owners_ok && status == CBM_LSP_COMPLETE;
+                                      cached_tree, out) == CBM_LSP_COMPLETE;
 }
 
 // --- Batch cross-file LSP ---

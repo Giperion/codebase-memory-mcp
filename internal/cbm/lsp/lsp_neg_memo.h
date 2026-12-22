@@ -15,7 +15,7 @@
  * query strings (no per-function scope state in the memoized rungs).
  *
  * Shape: open-addressing set of 64-bit keys, arena-backed (dies with the
- * per-file arena — no explicit free, mirroring the py field overlay). A memo
+ * per-file arena — no explicit free). A memo
  * HIT means "this exact query already ran the full cascade and returned
  * nothing" → the caller returns its miss result immediately. To make a hash
  * collision harmless, callers keep their cheap DIRECT lookup before the memo
@@ -24,9 +24,8 @@
  *
  * Per-language wiring is a few lines: add a CBMNegMemo to the language ctx,
  * key each cascade entry with cbm_negmemo_key (site tag + query strings),
- * check at entry, insert on the miss return. Wired: rust. Candidates per the
- * 2026-07 resolve audit: php, c# (extension methods), java, kotlin; the C
- * resolver's bespoke memo in c_lsp.c predates this header and can migrate.
+ * check at entry, insert on the miss return. Wired: rust. Candidate: c#
+ * (extension methods); the C resolver's bespoke memo in c_lsp.c predates this header and can migrate.
  */
 #ifndef CBM_LSP_NEG_MEMO_H
 #define CBM_LSP_NEG_MEMO_H

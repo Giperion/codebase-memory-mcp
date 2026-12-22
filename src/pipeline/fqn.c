@@ -2,7 +2,7 @@
  * fqn.c — Fully Qualified Name computation for graph nodes.
  *
  * Implements the FQN scheme: project.dir.parts.name
- * Handles Python __init__.py, JS/TS index.{js,ts}, path separators.
+ * Handles path separators and the package files `__init__` / `index`.
  */
 #include "pipeline/pipeline.h"
 #include "foundation/compat_fs.h"
@@ -15,10 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h> // strdup
-#ifdef _WIN32
-#include <direct.h>
-#include <io.h>
-#endif
 
 /* Maximum path segments in a FQN (CBM_SZ_256 slots total, -2 for project + name) */
 #define FQN_MAX_PATH_SEGS 254
@@ -63,21 +59,9 @@ static char *join_segments(const char **segments, int count) {
 }
 
 /* Strip file extension from the last path component. */
-/* A container build file named for its variant ("Dockerfile.debug") keeps
- * the suffix: it is no language extension, and dropping it would give the
- * variant the QN of the plain Dockerfile beside it. Mirrors strip_ext_len in
- * internal/cbm/helpers.c -- both must agree. */
-static bool fqn_build_file_variant(const char *base) {
-    return strncmp(base, "Dockerfile.", strlen("Dockerfile.")) == 0 ||
-           strncmp(base, "Containerfile.", strlen("Containerfile.")) == 0;
-}
-
 static void strip_file_extension(char *path) {
     char *last_slash = strrchr(path, '/');
     char *start = last_slash ? last_slash + SKIP_ONE : path;
-    if (fqn_build_file_variant(start)) {
-        return;
-    }
     char *ext = strrchr(start, '.');
     if (ext) {
         *ext = '\0';
@@ -104,7 +88,7 @@ static int tokenize_path(char *path, const char **segments, int max_segs) {
     return count;
 }
 
-/* Strip __init__ (Python) / index (JS/TS) from the last segment when a
+/* Strip __init__ / index from the last segment when a
  * symbol name is provided. Keeps it when no name is given to avoid QN
  * collision with Folder nodes for the same directory. */
 static void strip_init_or_index(const char **segments, int *seg_count, const char *name) {
@@ -131,9 +115,7 @@ char *cbm_pipeline_fqn_compute(const char *project, const char *rel_path, const 
     cbm_normalize_path_sep(path);
     /* #1077/#964: File-node QNs (name=="__file__") must preserve the full
      * filename so sibling files sharing a stem get DISTINCT nodes — e.g.
-     * .env / .env.local / .env.production (which all strip to ".env" and
-     * collide, so only one survives per directory), and a C/C++ header vs
-     * its same-stem .cpp. Extension stripping stays for MODULE/symbol QNs
+     * a C/C++ header vs its same-stem .cpp. Extension stripping stays for MODULE/symbol QNs
      * (name==NULL or a symbol): that stem unification is load-bearing for
      * C/C++ declaration↔definition cross-file resolution. All 26 __file__
      * QN sites route through here, so creation and every lookup stay
@@ -163,47 +145,11 @@ char *cbm_pipeline_fqn_module(const char *project, const char *rel_path) {
     return cbm_pipeline_fqn_compute(project, rel_path, NULL);
 }
 
-char *cbm_pipeline_fqn_module_dir(const char *project, const char *rel_path, bool module_is_dir) {
-    if (!module_is_dir) {
-        /* Filename-stem module (default for all but Java/Go). */
-        return cbm_pipeline_fqn_module(project, rel_path);
-    }
-    /* Directory-module languages (Java package, Go package): the module is the
-     * CONTAINING DIRECTORY — strip the basename so a sibling file in the same
-     * dir shares the module QN. This MUST agree with the extraction-side
-     * cbm_fqn_module_source_lang() (internal/cbm/helpers.c) so the cross-file
-     * LSP caller_qn matches the def-node QN. */
-    const char *src = rel_path ? rel_path : "";
-    /* Strip the last path segment using either separator (the extraction side
-     * normalizes too); look for the rightmost '/' or '\\'. */
-    const char *last_fwd = strrchr(src, '/');
-    const char *last_bwd = strrchr(src, '\\');
-    const char *last_sep = last_fwd > last_bwd ? last_fwd : last_bwd;
-    if (!last_sep) {
-        /* Root file: empty directory → module is just the project. */
-        return cbm_pipeline_fqn_folder(project, "");
-    }
-    size_t dir_len = (size_t)(last_sep - src);
-    char *dir = (char *)malloc(dir_len + 1); /* +1 for NUL */
-    if (!dir) {
-        return NULL;
-    }
-    memcpy(dir, src, dir_len);
-    dir[dir_len] = '\0';
-    char *res = cbm_pipeline_fqn_folder(project, dir);
-    free(dir);
-    return res;
-}
-
 enum {
     FQN_PATH_BUF = 1024,
     FQN_SEP_LEN = 1, /* one byte for the '/' separator */
     FQN_NUL_LEN = 1, /* one byte for the terminating NUL */
     FQN_DOTDOT_LEN = 2,
-    FQN_MIN_PY_DOTS = 1, /* first leading dot is "current package", not a pop */
-    FQN_REL_KIND_NONE = 0,
-    FQN_REL_KIND_PYTHON = 1,
-    FQN_REL_KIND_JS = 2,
 };
 
 /* Append a single path segment to a mutable buffer that already holds a
@@ -250,68 +196,12 @@ static void seed_source_dir(char *buf, size_t buf_size, const char *source_rel) 
     }
 }
 
-/* Detect the flavor of relative import based on the leading characters.
- * Returns 1 for Python dotted form (e.g. ".foo" or "..bar.baz"),
- *         2 for JS/TS slash form (e.g. "./foo" or "../bar/baz"),
- *         0 for anything not relative (caller should skip). */
-static int classify_relative_import(const char *module_path) {
-    if (!module_path || module_path[0] != '.') {
-        return FQN_REL_KIND_NONE;
+char *cbm_pipeline_resolve_relative_import(const char *source_rel, const char *module_path) {
+    if (!module_path || module_path[0] != '.' || !strchr(module_path, '/')) {
+        return NULL;
     }
-    bool has_slash = strchr(module_path, '/') != NULL;
-    bool js_like = module_path[FQN_SEP_LEN] == '/' ||
-                   (module_path[FQN_SEP_LEN] == '.' && module_path[FQN_DOTDOT_LEN] == '/');
-    if (has_slash || js_like) {
-        return FQN_REL_KIND_JS;
-    }
-    return FQN_REL_KIND_PYTHON;
-}
-
-/* Python relative import: ".foo", "..bar.baz" → resolve against source dir. */
-static char *resolve_python_relative(char *buf, size_t buf_size, const char *module_path) {
-    const char *p = module_path;
-    int dot_count = 0;
-    while (*p == '.') {
-        dot_count++;
-        p++;
-    }
-    for (int i = FQN_MIN_PY_DOTS; i < dot_count; i++) {
-        path_pop_segment(buf);
-    }
-    while (*p) {
-        const char *seg_start = p;
-        while (*p && *p != '.') {
-            p++;
-        }
-        size_t seg_len = (size_t)(p - seg_start);
-        if (seg_len > 0 && !path_append_segment(buf, buf_size, seg_start, seg_len)) {
-            return NULL;
-        }
-        if (*p == '.') {
-            p++;
-        }
-    }
-    return strdup(buf);
-}
-
-/* Strip an explicit JS/TS module file extension while preserving dots that are
- * part of an extensionless basename (e.g. "featureX.engine"). */
-static size_t strip_js_module_ext(const char *seg_start, size_t seg_len) {
-    static const char *const extensions[] = {
-        ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".json",
-    };
-    for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); i++) {
-        size_t ext_len = strlen(extensions[i]);
-        if (seg_len > ext_len &&
-            memcmp(seg_start + seg_len - ext_len, extensions[i], ext_len) == 0) {
-            return seg_len - ext_len;
-        }
-    }
-    return seg_len;
-}
-
-/* JS/TS relative import: "./foo", "../bar/baz" → resolve against source dir. */
-static char *resolve_js_relative(char *buf, size_t buf_size, const char *module_path) {
+    char buf[FQN_PATH_BUF];
+    seed_source_dir(buf, sizeof(buf), source_rel);
     const char *p = module_path;
     while (*p) {
         while (*p == '/') {
@@ -335,27 +225,11 @@ static char *resolve_js_relative(char *buf, size_t buf_size, const char *module_
             path_pop_segment(buf);
             continue;
         }
-        if (*p == '\0') {
-            seg_len = strip_js_module_ext(seg_start, seg_len);
-        }
-        if (seg_len > 0 && !path_append_segment(buf, buf_size, seg_start, seg_len)) {
+        if (seg_len > 0 && !path_append_segment(buf, sizeof(buf), seg_start, seg_len)) {
             return NULL;
         }
     }
     return strdup(buf);
-}
-
-char *cbm_pipeline_resolve_relative_import(const char *source_rel, const char *module_path) {
-    int kind = classify_relative_import(module_path);
-    if (kind == FQN_REL_KIND_NONE) {
-        return NULL;
-    }
-    char buf[FQN_PATH_BUF];
-    seed_source_dir(buf, sizeof(buf), source_rel);
-    if (kind == FQN_REL_KIND_PYTHON) {
-        return resolve_python_relative(buf, sizeof(buf), module_path);
-    }
-    return resolve_js_relative(buf, sizeof(buf), module_path);
 }
 
 size_t cbm_pipeline_fqn_symbol_prefix_len(const char *project, const char *rel_path) {

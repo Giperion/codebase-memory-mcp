@@ -22,35 +22,13 @@
 #include "foundation/mem_core.h"
 #include "foundation/platform.h" /* cbm_fs_free_bytes: the disk ceiling below */
 
-/* The park writes a result as an opaque image: the record header (a struct
- * copy) and the compacted arena block. Both carry padding bytes no code ever
- * wrote -- inside structs, between objects -- and MemorySanitizer tracks
- * that mark through the compaction's memcpy, so it refuses the fwrite of an
- * image that is read back whole and never interpreted byte by byte (CI MSan
- * lane on #2202: offset 4087, then 6714, of a 6,952-byte block). Under MSan
- * the image is declared defined right before the write; every other build
- * compiles this to nothing. */
-#include "foundation/sanitized.h" /* __has_feature exists everywhere, cppcheck included */
-#if __has_feature(memory_sanitizer)
-#include <sanitizer/msan_interface.h>
-#define SPILL_IMAGE_DEFINED(p, n) __msan_unpoison((p), (n))
-#else
-#define SPILL_IMAGE_DEFINED(p, n) ((void)0)
-#endif
-
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
 #include <process.h>
 #define SPILL_PID() ((long)_getpid())
 #define SPILL_SEEK(fp, off) _fseeki64((fp), (long long)(off), SEEK_SET)
-#else
-#include <unistd.h>
-#define SPILL_PID() ((long)getpid())
-#define SPILL_SEEK(fp, off) fseeko((fp), (off_t)(off), SEEK_SET)
-#endif
 
 static const uint64_t SPILL_MAGIC = 0x5350494C4C524553ULL; /* "SPILLRES" */
 
@@ -65,14 +43,12 @@ typedef struct {
     FILE *fp;
     cbm_mutex_t mu; /* reads seek; writes append -- one lock per file */
     char path[CBM_SZ_1K];
-    uint64_t end;  /* bytes written so far (append offset) */
-    bool unlinked; /* already removed while open (POSIX); close must not retry */
+    uint64_t end; /* bytes written so far (append offset) */
 } spill_file_t;
 
 typedef struct {
-    int writer;       /* -1 = empty */
-    uint64_t offset;  /* record start in that writer's file */
-    uint64_t rec_len; /* header + block */
+    int writer;      /* -1 = empty */
+    uint64_t offset; /* record start in that writer's file */
     /* The file's namespace/package, kept in MEMORY while the result itself is
      * on disk. The namespace map that import resolution is built on is
      * assembled from every file at once, before any of them is reloaded: a
@@ -132,10 +108,9 @@ static size_t spill_free_bytes(const char *spill_dir) {
 }
 
 /* Remove spill files left by runs that are no longer here. Only files this
- * module names (spill-<pid>-<writer>.bin) are touched, and on Windows an open
- * file refuses deletion, which is exactly the liveness check we want: a running
- * index keeps its own spill. POSIX runs unlink at open, so this only ever finds
- * files from before that behaviour, or from another platform's cache. */
+ * module names (spill-<pid>-<writer>.bin) are touched, and an open file refuses
+ * deletion, which is exactly the liveness check we want: a running index keeps
+ * its own spill. */
 static void spill_sweep_orphans(const char *spill_dir) {
     cbm_dir_t *dir = cbm_opendir(spill_dir);
     if (!dir) {
@@ -179,11 +154,10 @@ cbm_result_spill_t *cbm_result_spill_open(const char *dir, int writers, int slot
         cbm_log_warn("mem.spill.open_failed", "dir", spill_dir, "reason", "mkdir");
         return NULL;
     }
-    /* Reclaim what earlier runs could not. A run killed outright (OOM killer,
-     * SIGKILL, power loss) runs no cleanup, and on Windows its spill files
-     * survive; POSIX runs unlink-at-open below and leaves nothing. Deleting is
-     * the liveness test: an open file cannot be removed on Windows, so a
-     * concurrent run's spill refuses and is left alone. */
+    /* Reclaim what earlier runs could not. A run killed outright (process kill,
+     * power loss) runs no cleanup, and its spill files survive. Deleting is the
+     * liveness test: an open file cannot be removed, so a concurrent run's spill
+     * refuses and is left alone. */
     spill_sweep_orphans(spill_dir);
     /* Ask the disk BEFORE trading memory for it. Refusing here leaves the
      * caller in the memory path it was already in (back-pressure, then its own
@@ -229,17 +203,6 @@ cbm_result_spill_t *cbm_result_spill_open(const char *dir, int writers, int slot
             return NULL;
         }
         cbm_mutex_init(&f->mu);
-#ifndef _WIN32
-        /* Unlink while we hold it open: the data stays reachable through this
-         * handle, and the space comes back the moment the process ends — a
-         * clean exit, an abort, or a SIGKILL from the OOM killer alike. A
-         * killed run cannot leave gigabytes of spill behind because there is no
-         * name left to leave it under. Windows refuses to unlink an open file,
-         * so it keeps the close-path unlink and the sweep below. */
-        if (cbm_unlink(f->path) == 0) {
-            f->unlinked = true;
-        }
-#endif
     }
     cbm_log_info("mem.spill.open", "dir", spill_dir, "writers", writers > 0 ? "yes" : "no");
     return sp;
@@ -254,12 +217,10 @@ bool cbm_result_spill_park(cbm_result_spill_t *sp, int writer, int slot, CBMFile
         slot >= sp->slot_count || sp->slots[slot].writer >= 0) {
         return false;
     }
-    /* Only a compacted result is one block with every pointer inside it; a
-     * result that owns sub-results (embedded languages) has more arenas than
-     * that and stays in memory. A retained parse tree is a re-parse cache,
+    /* Only a compacted result is one block with every pointer inside it; any
+     * other stays in memory. A retained parse tree is a re-parse cache,
      * not data: it is dropped with the in-memory result below. */
-    if (result->arena.nblocks != 1 || result->owned_result_count != 0 ||
-        !cbm_py_namespace_facts_valid(&result->py_namespace)) {
+    if (result->arena.nblocks != 1) {
         return false;
     }
     /* The disk ceiling. Refusing a park leaves the result in memory, which is
@@ -287,8 +248,6 @@ bool cbm_result_spill_park(cbm_result_spill_t *sp, int writer, int slot, CBMFile
     hdr.old_base = (uint64_t)(uintptr_t)result->arena.blocks[0];
     hdr.header = *result;
     hdr.header.cached_tree = NULL; /* never on disk: the loader gets no tree */
-    SPILL_IMAGE_DEFINED(&hdr, sizeof(hdr));
-    SPILL_IMAGE_DEFINED(result->arena.blocks[0], hdr.block_len);
     cbm_mutex_lock(&f->mu);
     uint64_t offset = f->end;
     bool ok = SPILL_SEEK(f->fp, offset) == 0 && fwrite(&hdr, sizeof(hdr), 1, f->fp) == 1 &&
@@ -303,7 +262,6 @@ bool cbm_result_spill_park(cbm_result_spill_t *sp, int writer, int slot, CBMFile
     }
     sp->slots[slot].writer = writer;
     sp->slots[slot].offset = offset;
-    sp->slots[slot].rec_len = sizeof(hdr) + hdr.block_len;
     /* Copied BEFORE the result is freed below: the namespace map is built from
      * all files at once, long before this slot is loaded back. */
     if (result->namespace_name && result->namespace_name[0]) {
@@ -357,10 +315,6 @@ CBMFileResult *cbm_result_spill_load(const cbm_result_spill_t *sp, int slot) {
     }
     cbm_result_relocate(r, (const char *)(uintptr_t)hdr.old_base, (size_t)hdr.block_len,
                         r->arena.blocks[0]);
-    if (!cbm_py_namespace_facts_valid(&r->py_namespace)) {
-        cbm_free_result(r);
-        return NULL;
-    }
     atomic_fetch_add_explicit((_Atomic int64_t *)&sp->loads, 1, memory_order_relaxed);
     return r;
 }
@@ -422,9 +376,7 @@ void cbm_result_spill_close(cbm_result_spill_t *sp) {
             spill_file_t *f = &sp->files[w];
             if (f->fp) {
                 (void)fclose(f->fp);
-                if (!f->unlinked) { /* POSIX already removed it at open */
-                    (void)cbm_unlink(f->path);
-                }
+                (void)cbm_unlink(f->path);
                 cbm_mutex_destroy(&f->mu);
             }
         }

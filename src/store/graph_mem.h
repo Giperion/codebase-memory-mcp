@@ -17,7 +17,7 @@
  * writers that mutate a published DB in place without a new generation), and
  * admits only read-only query stores of a sealed, non-legacy DB.
  *
- * Lifetime: the daemon closes its query stores after every request, so layers
+ * Lifetime: the MCP server closes its query stores after every request, so layers
  * live in a process-wide registry, shared by refcount across request threads.
  * Every byte is allocated through the memory core (CBM_MEM_CLASS_GRAPH_CACHE)
  * and the registry is bounded: the layers together stay under a quarter of
@@ -26,8 +26,7 @@
  * budget) is not built — the caller keeps the SQL path. A build is
  * all-or-nothing: a failed or refused build leaves no partial layer behind.
  * A layer nobody held for CBM_GRAPH_MEM_IDLE_EVICT_MS is evicted on the next
- * request (no timer thread), and the daemon subtracts the resident bytes from
- * what it hands index workers (cbm_graph_mem_cached_bytes).
+ * request (no timer thread).
  */
 #ifndef CBM_GRAPH_MEM_H
 #define CBM_GRAPH_MEM_H
@@ -81,9 +80,6 @@ void cbm_graph_mem_hops_free(cbm_graph_mem_hop_t *hops);
 int cbm_graph_mem_degree(const cbm_graph_mem_t *g, int64_t id, bool inbound,
                          cbm_graph_mem_types_t mask);
 
-/* Bytes this layer holds (all through the memory core). */
-size_t cbm_graph_mem_bytes(const cbm_graph_mem_t *g);
-
 /* ── Idle eviction ──────────────────────────────────────────────── */
 
 /* How long a layer may sit unheld before it goes. Ten minutes outlasts the
@@ -94,15 +90,15 @@ size_t cbm_graph_mem_bytes(const cbm_graph_mem_t *g);
  * against ten minutes of held memory. */
 enum { CBM_GRAPH_MEM_IDLE_EVICT_MS = 10 * 60 * 1000 };
 
-/* Evict every layer unheld for CBM_GRAPH_MEM_IDLE_EVICT_MS. The daemon calls
- * it at the end of every request and acquire runs it too: a daemon that stops
- * asking stops paying, with no timer thread. */
+/* Evict every layer unheld for CBM_GRAPH_MEM_IDLE_EVICT_MS. The server calls
+ * it at the end of every request and acquire runs it too, so there is no timer
+ * thread. */
 void cbm_graph_mem_evict_expired(void);
 
 /* ── Registry introspection (tests, diagnostics) ─────────────────── */
 
 /* Layers currently held by the registry, and their total bytes — every
- * resident layer, held or not, which is what index-worker budgets give up. */
+ * resident layer, held or not. */
 int cbm_graph_mem_cached_count(void);
 size_t cbm_graph_mem_cached_bytes(void);
 /* Builds completed since process start: a test's proof that a call hit the
@@ -115,8 +111,6 @@ void cbm_graph_mem_drop_idle(void);
 /* The clock idle eviction reads; NULL restores cbm_now_ms. Tests move time
  * instead of waiting for it. */
 void cbm_graph_mem_set_clock_for_testing(uint64_t (*now_ms)(void));
-/* Pin cbm_graph_mem_cached_bytes to `bytes`; 0 restores the live reading. */
-void cbm_graph_mem_set_cached_bytes_for_testing(size_t bytes);
 #endif
 
 #endif /* CBM_GRAPH_MEM_H */

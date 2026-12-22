@@ -284,14 +284,10 @@ typedef struct {
 } phase_t;
 
 static const phase_t phases[] = {
-    {"parallel_extract", "[2/9] Extracting definitions"},
-    {"registry_build", "[3/9] Building registry"},
-    {"parallel_resolve", "[4/9] Resolving calls & edges"},
-    {"tests", "[5/9] Detecting tests"},
-    {"httplinks", "[6/9] Scanning HTTP links"},
-    {"githistory_compute", "[7/9] Analyzing git history"},
-    {"configlink", "[8/9] Linking config files"},
-    {"dump", "[9/9] Writing database"},
+    {"parallel_extract", "[2/5] Extracting definitions"},
+    {"registry_build", "[3/5] Building registry"},
+    {"parallel_resolve", "[4/5] Resolving calls & edges"},
+    {"dump_and_persist", "[5/5] Writing database"},
 };
 
 enum { PHASE_COUNT = sizeof(phases) / sizeof(phases[0]) };
@@ -332,7 +328,7 @@ static void on_pass_start(const char *line) {
     char val[CBM_SZ_64] = {0};
     const char *pass = extract_kv(line, "pass", val, (int)sizeof(val));
     if (pass && strcmp(pass, "structure") == 0) {
-        (void)fprintf(s_out, "[1/9] Building file structure\n");
+        (void)fprintf(s_out, "[1/5] Building file structure\n");
         (void)fflush(s_out);
     }
 }

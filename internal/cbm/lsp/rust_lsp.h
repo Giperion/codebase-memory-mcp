@@ -1,6 +1,6 @@
 /* rust_lsp.h — Type-aware call resolution for Rust source files.
  *
- * Architecture mirrors go_lsp / py_lsp: build a `CBMTypeRegistry` from the
+ * Build a `CBMTypeRegistry` from the
  * file's own definitions plus a small hand-rolled stdlib seed, then walk
  * each function body with scope-tracked variable bindings, evaluating the
  * type of each receiver expression and dispatching method calls through
@@ -19,7 +19,7 @@
  *   - `cbm_run_rust_lsp_cross` — cross-file resolution given a list of
  *     `CBMLSPDef`s gathered by the pipeline.
  *   - `cbm_batch_rust_lsp_cross` — batch wrapper that processes several
- *     files in one CGo call (per-file arenas + result copy).
+ *     files in one call (per-file arenas + result copy).
  */
 #ifndef CBM_LSP_RUST_LSP_H
 #define CBM_LSP_RUST_LSP_H
@@ -30,7 +30,7 @@
 #include "type_registry.h"
 #include "lsp_neg_memo.h"
 #include "../cbm.h"
-#include "go_lsp.h" // for CBMLSPDef (pipeline def), used by the Tier-2 builder
+#include "lsp_def.h" // CBMLSPDef (pipeline def), used by the Tier-2 builder
 
 /* Forward declaration — defined in rust_cargo.h. We keep it forward
  * here to avoid pulling rust_cargo.h into every consumer that only
@@ -39,8 +39,7 @@ struct CBMCargoManifest;
 
 /* Global confidence assigned to LSP-resolved call edges. The pipeline's
  * shared override resolver (`pipeline/lsp_resolve.h`) only admits entries
- * scoring >= CBM_LSP_CONFIDENCE_FLOOR (0.6). Numbers here mirror the Go
- * LSP so the call-edge mix from a polyglot project stays comparable. */
+ * scoring >= CBM_LSP_CONFIDENCE_FLOOR (0.6). */
 #define CBM_RUST_CONF_DIRECT 0.95f      /* path::to::func or alias hit  */
 #define CBM_RUST_CONF_METHOD 0.95f      /* inherent method dispatch     */
 #define CBM_RUST_CONF_TRAIT_SOLE 0.92f  /* trait method, single impl    */
@@ -162,12 +161,6 @@ typedef struct {
         const char *trait_qn;   /* "core.clone.Clone" */
     } *type_param_bounds;
     int type_param_bound_count;
-
-    struct {
-        const char *alias_name; /* "U" */
-        const char *aliased_to; /* "T.Item" (representational) */
-    } *type_param_aliases;
-    int type_param_alias_count;
 
     /* Output: resolved (and unresolved-with-reason) calls accumulate here. */
     CBMResolvedCallArray *resolved_calls;
@@ -295,8 +288,7 @@ void cbm_run_rust_lsp_with_manifest(CBMArena *arena, CBMFileResult *result, cons
  * given registry. The seed is intentionally compact (~150 types, ~600
  * methods) and covers Option/Result/Vec/String/HashMap/BTreeMap/Iterator
  * plus the prelude trait method names (`clone`, `to_string`, `into`, …).
- * Generated from `scripts/gen-rust-stdlib.py` if present, otherwise the
- * hand-written `rust_stdlib_data.c` module is used. */
+ * See generated/rust_stdlib_data.c. */
 void cbm_rust_stdlib_register(CBMTypeRegistry *reg, CBMArena *arena);
 
 /* Register seeds for commonly-used external crates (serde, tokio,
@@ -307,10 +299,8 @@ void cbm_rust_crates_register(CBMTypeRegistry *reg, CBMArena *arena);
 
 /* --- Cross-file LSP resolution --- */
 
-/* Cross-file definition record. The Rust LSP reuses the same shape as
- * `CBMLSPDef` in `go_lsp.h` for compatibility with the pipeline plumbing
- * — see that header for field semantics. We declare a separate typedef
- * to allow Rust-specific fields without touching the Go ABI. */
+/* Cross-file definition record: the Rust subset of `CBMLSPDef` (lsp_def.h),
+ * see that header for field semantics. */
 typedef struct {
     const char *qualified_name;
     const char *short_name;
@@ -320,7 +310,6 @@ typedef struct {
     const char *return_types;     /* "|"-separated return type texts          */
     const char *embedded_types;   /* "|"-separated embedded type QNs          */
     const char *field_defs;       /* "|"-separated "name:type" pairs          */
-    const char *method_names_str; /* "|"-separated method names for traits   */
     const char **signature_param_types; /* borrowed ordered parameter texts    */
     int signature_param_count;          /* positional entries; "?" is unknown */
     const char *trait_qn;               /* raw impl-trait spelling; uniquely canonicalized */
@@ -349,16 +338,14 @@ void cbm_run_rust_lsp_cross_with_manifest(CBMArena *arena, const char *source, i
                                           CBMResolvedCallArray *out, CBMCallArray *synthetic_calls);
 
 /* Tier-2: build the project-wide Rust cross registry ONCE from all defs, finalize,
- * and seal read-only. Shared across every Rust file's resolve (mirrors C/py/cs/ts).
+ * and seal read-only. Shared across every Rust file's resolve (mirrors C and C#).
  * Def-driven → byte-identical entries to the per-file build. */
 CBMTypeRegistry *cbm_rust_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);
 
 /* Cross-file Rust resolve using a pre-built shared registry (Tier-2). Skips the
  * per-file registry build; just parse + resolve. `manifest` = the same Cargo manifest
  * the per-file path uses (cross-crate #56). `synthetic_calls` is an optional,
- * arena-owned output for exact carriers recovered from non-call syntax. Attribute
- * proc-macros are handled by the graph's DECORATES + USAGE semantic passes, not
- * by this resolver. */
+ * arena-owned output for exact carriers recovered from non-call syntax. */
 void cbm_run_rust_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
                                           const char *module_qn, const CBMTypeRegistry *reg,
                                           const char **import_names, const char **import_qns,
@@ -379,7 +366,7 @@ typedef struct {
     int import_count;
 } CBMBatchRustLSPFile;
 
-/* Process several files in one CGo call (per-file arenas, result copy). */
+/* Process several files in one call (per-file arenas, result copy). */
 void cbm_batch_rust_lsp_cross(CBMArena *arena, CBMBatchRustLSPFile *files, int file_count,
                               CBMResolvedCallArray *out);
 

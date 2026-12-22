@@ -1,17 +1,14 @@
 /*
  * slab_alloc.c — Slab allocator for tree-sitter.
  *
- * Replaces malloc/calloc/realloc/free for ALL tree-sitter allocations,
- * eliminating ptmalloc2's per-thread arena fragmentation (the root cause
- * of 321GB VSZ when indexing large codebases with 12 workers).
+ * Replaces malloc/calloc/realloc/free for ALL tree-sitter allocations.
  *
  * Tier 1 (≤64B): Fixed-size slab free list.
  *   Matches tree-sitter SubtreeHeapData (64 bytes). O(1) alloc/free.
  *   Backed by 64KB slab pages (malloc = mimalloc in production).
  *
  * All allocations >64B go directly to malloc() which is mimalloc
- * in production builds (MI_OVERRIDE=1). This eliminates the complex
- * tier2 bump allocator and its O(n) ownership checks.
+ * in production builds.
  *
  * Cross-thread frees (tree-sitter's allocator callbacks are process-global,
  * so a chunk allocated on parser thread A can be freed on thread B):
@@ -91,7 +88,6 @@ _Static_assert(SLAB_DATA_OFFSET % SLAB_CHUNK_SIZE == 0, "SLAB_DATA_OFFSET must b
 struct slab_state {
     slab_page_t *pages;         /* linked list of pages owned by this thread */
     slab_free_node_t *freelist; /* singly-linked free list (thread-local) */
-    bool installed;
 };
 
 static CBM_TLS slab_state_t tls_slab;
@@ -99,8 +95,7 @@ static CBM_TLS slab_state_t tls_slab;
 /* ── Page map: safe O(1) "is this a slab page?" lookup ───────────────
  *
  * A 3-level radix trie keyed by page number (base >> SLAB_PAGE_SHIFT) covering
- * the low 32 bits of the page number — i.e. all 48-bit addresses that malloc/
- * posix_memalign/_aligned_malloc return on every supported platform. Reads are
+ * the low 32 bits of the page number — i.e. all 48-bit addresses. Reads are
  * lock-free (atomic-acquire loads only, never dereferencing the queried
  * pointer). Writes (page create / free / retire — all cold paths) take a
  * dedicated spinlock that is NEVER touched on the alloc/free hot path.
@@ -264,7 +259,7 @@ static void slab_refill(slab_state_t *s) {
  * A page with no live chunks is freed immediately; a page still holding
  * foreign-live chunks is retired (owner=NULL, left registered) and freed by
  * whichever thread returns its last chunk. */
-static void slab_reclaim_pages(slab_state_t *s, bool clear_installed) {
+static void slab_reclaim_pages(slab_state_t *s) {
     slab_page_t *p = s->pages;
     while (p) {
         slab_page_t *next = p->next;
@@ -279,9 +274,6 @@ static void slab_reclaim_pages(slab_state_t *s, bool clear_installed) {
     }
     s->pages = NULL;
     s->freelist = NULL;
-    if (clear_installed) {
-        s->installed = false;
-    }
 }
 
 /* ── Allocator functions (installed as tree-sitter callbacks) ───── */
@@ -419,7 +411,7 @@ void cbm_slab_reset_thread(void) {
 }
 
 void cbm_slab_destroy_thread(void) {
-    slab_reclaim_pages(&tls_slab, true);
+    slab_reclaim_pages(&tls_slab);
 }
 
 /* Reclaim slab memory owned by the current thread.
@@ -431,7 +423,7 @@ void cbm_slab_destroy_thread(void) {
  * This keeps peak memory bounded per-file without handing foreign slab chunks
  * to plain free(). */
 void cbm_slab_reclaim(void) {
-    slab_reclaim_pages(&tls_slab, false);
+    slab_reclaim_pages(&tls_slab);
 }
 
 /* ── Test API (thin wrappers for unit testing) ──────────────────── */

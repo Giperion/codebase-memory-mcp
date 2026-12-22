@@ -34,7 +34,7 @@ static inline const yyjson_alc *cbm_json_writer_allocator(void) {
 /* yyjson's strict writer refuses a whole document over one byte that is not
  * UTF-8, and text read from a source file can be in any encoding. A valid
  * document is written exactly as the strict writer writes it. A refused one is
- * written again with the layout writer's flags (#2907): each such byte becomes
+ * written again leniently (#2907): each such byte becomes
  * an escaped U+FFFD, and valid non-ASCII text is escaped too. The result is
  * always strict JSON; NULL only for another failure the strict writer reports,
  * such as a failed allocation or a missing root. alc and len mean what they do

@@ -14,199 +14,6 @@ enum {
     JSON_CTRL_LIMIT = 0x20, /* ASCII control character upper bound */
 };
 
-char *cbm_path_join(CBMArena *a, const char *base, const char *name) {
-    if (!base || !name) {
-        return NULL;
-    }
-    size_t blen = strlen(base);
-    size_t nlen = strlen(name);
-
-    /* Handle empty components */
-    if (blen == 0) {
-        return cbm_arena_strdup(a, name);
-    }
-    if (nlen == 0) {
-        return cbm_arena_strdup(a, base);
-    }
-
-    /* Strip trailing slash from base */
-    while (blen > 0 && base[blen - SKIP_ONE] == '/') {
-        blen--;
-    }
-    /* Strip leading slash from name */
-    while (nlen > 0 && *name == '/') {
-        name++;
-        nlen--;
-    }
-
-    if (blen == 0) {
-        return cbm_arena_strndup(a, name, nlen);
-    }
-    if (nlen == 0) {
-        return cbm_arena_strndup(a, base, blen);
-    }
-
-    char *result = (char *)cbm_arena_alloc(a, blen + SKIP_ONE + nlen + SKIP_ONE);
-    if (!result) {
-        return NULL;
-    }
-    memcpy(result, base, blen);
-    result[blen] = '/';
-    memcpy(result + blen + SKIP_ONE, name, nlen);
-    result[blen + SKIP_ONE + nlen] = '\0';
-    return result;
-}
-
-char *cbm_path_join_n(CBMArena *a, const char **parts, int n) {
-    if (n <= 0 || !parts) {
-        return cbm_arena_strdup(a, "");
-    }
-    if (n == SKIP_ONE) {
-        return cbm_arena_strdup(a, parts[0]);
-    }
-
-    char *result = cbm_arena_strdup(a, parts[0]);
-    for (int i = SKIP_ONE; i < n; i++) {
-        result = cbm_path_join(a, result, parts[i]);
-    }
-    return result;
-}
-
-const char *cbm_path_ext(const char *path) {
-    if (!path) {
-        return "";
-    }
-    const char *dot = NULL;
-    const char *slash = NULL;
-    for (const char *p = path; *p; p++) {
-        if (*p == '.') {
-            dot = p;
-        }
-        if (*p == '/') {
-            slash = p;
-        }
-    }
-    /* dot must be after last slash and not at start of basename */
-    if (!dot) {
-        return "";
-    }
-    if (slash && dot < slash) {
-        return "";
-    }
-    return dot + SKIP_ONE;
-}
-
-const char *cbm_path_base(const char *path) {
-    if (!path) {
-        return "";
-    }
-    const char *last_slash = NULL;
-    for (const char *p = path; *p; p++) {
-        if (*p == '/') {
-            last_slash = p;
-        }
-    }
-    return last_slash ? last_slash + SKIP_ONE : path;
-}
-
-char *cbm_path_dir(CBMArena *a, const char *path) {
-    if (!path) {
-        return cbm_arena_strdup(a, ".");
-    }
-    const char *last_slash = NULL;
-    for (const char *p = path; *p; p++) {
-        if (*p == '/') {
-            last_slash = p;
-        }
-    }
-    if (!last_slash) {
-        return cbm_arena_strdup(a, ".");
-    }
-    return cbm_arena_strndup(a, path, (size_t)(last_slash - path));
-}
-
-bool cbm_str_starts_with(const char *s, const char *prefix) {
-    if (!s || !prefix) {
-        return false;
-    }
-    size_t plen = strlen(prefix);
-    return strncmp(s, prefix, plen) == 0;
-}
-
-bool cbm_str_ends_with(const char *s, const char *suffix) {
-    if (!s || !suffix) {
-        return false;
-    }
-    size_t slen = strlen(s);
-    size_t xlen = strlen(suffix);
-    if (xlen > slen) {
-        return false;
-    }
-    return strcmp(s + slen - xlen, suffix) == 0;
-}
-
-bool cbm_str_contains(const char *s, const char *sub) {
-    if (!s || !sub) {
-        return false;
-    }
-    if (sub[0] == '\0') {
-        return true;
-    }
-    return strstr(s, sub) != NULL;
-}
-
-char *cbm_str_tolower(CBMArena *a, const char *s) {
-    if (!s) {
-        return NULL;
-    }
-    size_t len = strlen(s);
-    char *result = (char *)cbm_arena_alloc(a, len + SKIP_ONE);
-    if (!result) {
-        return NULL;
-    }
-    for (size_t i = 0; i < len; i++) {
-        result[i] = (char)tolower((unsigned char)s[i]);
-    }
-    result[len] = '\0';
-    return result;
-}
-
-char *cbm_str_replace_char(CBMArena *a, const char *s, char from, char to) {
-    if (!s) {
-        return NULL;
-    }
-    size_t len = strlen(s);
-    char *result = (char *)cbm_arena_alloc(a, len + SKIP_ONE);
-    if (!result) {
-        return NULL;
-    }
-    for (size_t i = 0; i < len; i++) {
-        result[i] = (s[i] == from) ? to : s[i];
-    }
-    result[len] = '\0';
-    return result;
-}
-
-char *cbm_str_strip_ext(CBMArena *a, const char *path) {
-    if (!path) {
-        return NULL;
-    }
-    const char *dot = NULL;
-    const char *slash = NULL;
-    for (const char *p = path; *p; p++) {
-        if (*p == '.') {
-            dot = p;
-        }
-        if (*p == '/') {
-            slash = p;
-        }
-    }
-    if (!dot || (slash && dot < slash)) {
-        return cbm_arena_strdup(a, path);
-    }
-    return cbm_arena_strndup(a, path, (size_t)(dot - path));
-}
-
 char **cbm_str_split(CBMArena *a, const char *s, char delim, int *out_count) {
     if (!s || !out_count) {
         return NULL;
@@ -260,9 +67,6 @@ bool cbm_validate_shell_arg(const char *s) {
         case '>':
         case '\n':
         case '\r':
-#ifndef _WIN32
-        case '\\':
-#endif
             return false;
         default:
             break;
@@ -275,7 +79,6 @@ bool cbm_validate_shell_path_arg(const char *path) {
     if (!cbm_validate_shell_arg(path)) {
         return false;
     }
-#ifdef _WIN32
     /* cmd.exe expands %VAR% and, with delayed expansion, !VAR! inside the
      * double quotes these commands use; ^ is its escape character. None of the
      * three can be neutralised by quoting, so reject them outright. */
@@ -284,7 +87,6 @@ bool cbm_validate_shell_path_arg(const char *path) {
             return false;
         }
     }
-#endif
     return true;
 }
 
@@ -310,16 +112,9 @@ bool cbm_validate_project_name(const char *name) {
     return true;
 }
 
-bool cbm_is_internal_cache_db(const char *filename) {
-    return filename && (strcmp(filename, CBM_CONFIG_DB_FILENAME) == 0 ||
-                        strcmp(filename, CBM_CROSS_REPO_DB_FILENAME) == 0);
-}
-
 bool cbm_is_project_index_db(const char *filename) {
     static const char db_ext[] = ".db";
-    static const char adr_ext[] = ".adr.db";
     const size_t ext_len = sizeof(db_ext) - 1;
-    const size_t adr_len = sizeof(adr_ext) - 1;
     if (!filename) {
         return false;
     }
@@ -327,13 +122,7 @@ bool cbm_is_project_index_db(const char *filename) {
     if (len <= ext_len || strcmp(filename + len - ext_len, db_ext) != 0) {
         return false;
     }
-    /* A per-project ADR sidecar ("<db>.adr.db") ends in ".db" but is not itself
-     * an index — exclude it from every index scan/count (MCP loops + the CLI's
-     * cbm_list_indexes / count_db_indexes all gate on this helper). */
-    if (len >= adr_len && strcmp(filename + len - adr_len, adr_ext) == 0) {
-        return false;
-    }
-    return !cbm_is_internal_cache_db(filename);
+    return strcmp(filename, CBM_CONFIG_DB_FILENAME) != 0;
 }
 
 int cbm_utf8_trim_partial(char *buf) {

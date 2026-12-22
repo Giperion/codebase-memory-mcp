@@ -24,6 +24,9 @@ still a valid parse, never a wrong one — mirroring the existing
 `MAX_LINK_COUNT` bail-out. The change is clearly marked `// CBM patch:` inline.
 **On re-vendor (e.g. ts_runtime → 0.26.x): re-apply this bound.**
 
+The headers in `src/unicode/` come from ICU (Unicode, Inc. and others) under the Unicode License v3; its text is in
+`internal/cbm/vendored/ts_runtime/src/unicode/LICENSE`.
+
 ## Tree-sitter Grammars
 
 Four pre-generated parsers (C, C++, C#, Rust) are vendored in

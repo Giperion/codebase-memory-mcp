@@ -1,4 +1,5 @@
-/* The first stage of an index: list the files, scan each of them once, write the name index. */
+/* The first stage of an index: list the files, scan each of them once, write the name index. Scanning starts while the
+ * listing still runs. */
 #ifndef CBM_NAME_STAGE_H
 #define CBM_NAME_STAGE_H
 
@@ -15,10 +16,10 @@ typedef struct {
     const char *uproject;   /* these three as in cbm_file_list_opts_t */
     bool find_uproject;
     cbm_third_party_t third_party;
-    bool reuse;                  /* take over unchanged files from the index that is at index_path now, */
-    const char *reuse_uproject;  /* unless it was built for another project than this one */
+    bool reuse;                  /* take over unchanged files from the index that is at index_path now */
     int threads;                 /* 0 = automatic */
-    int file_limit_ms;           /* time for one file, 0 = automatic; longer means that the scanner hangs */
+    int file_limit_ms;           /* time for one file, 0 = automatic; longer means that the scanner hangs. Negative: no
+                                  * time at all, to test what happens to files that are given up */
     const atomic_int *cancelled; /* or NULL */
 } cbm_name_stage_opts_t;
 
@@ -31,10 +32,10 @@ typedef struct {
     size_t files, symbols, scanned, reused;
     size_t unused_plugin_files, unused_third_party_files;
     uint64_t source_bytes, index_bytes;
-    int list_ms, scan_ms, write_ms;
-    char *uproject;    /* the project that was used, absolute; NULL if none */
-    char *warnings;    /* of the file listing, for the user; NULL if none */
-    const char *error; /* why the stage failed */
+    int list_ms, scan_ms, write_ms; /* scan_ms: what is left of it after the listing */
+    char *uproject;                 /* the project that was used, absolute; NULL if none */
+    char *warnings;                 /* of the file listing, for the user; NULL if none */
+    const char *error;              /* why the stage failed */
     bool cancelled;
     cbm_name_failure_t *failures; /* files that could not be read or that broke the scanner */
     size_t failure_count;

@@ -311,6 +311,36 @@ static const cpp_macro_t macros[] = {
 
     BLOCK("FRHICOMMAND_MACRO*", CLASS_BRACE, STRUCT, 0),
 
+    /* --- Unreal: lists that a class or an enumeration includes, and macros that make single members --- */
+    NAME("FORTNITE_*_VERSION", ENUM_MEMBER, 0, DEFINED),
+    NAME("UE5_*_VERSION", ENUM_MEMBER, 0, DEFINED),
+    NAME("REGISTER_UNICODE_BLOCK_RANGE", ENUM_MEMBER, 2, DEFINED),
+    NAME("HTTP_RESPONSE_CODE", ENUM_MEMBER, 0, DEFINED),
+    MADE("SHADER_COMPILER_FLAGS_ENTRY*", ENUM_MEMBER, "CFLAG_$0", 0, DEFINED),
+    NAME("PRESHADER2_*OP*", ENUM_MEMBER, 0, DEFINED),
+    NAME("DECL_TILE*", ENUM_MEMBER, 0, DEFINED),
+    NAME("CHAOS_PROPERTY", ENUM_MEMBER, 0, DEFINED),
+    NAME("CHAOS_INNER_JOINT_PROPERTY", FIELD, 1, DEFINED),
+    NAME("SHOWFLAG_ALWAYS_ACCESSIBLE", FIELD, 0, DEFINED),
+    NAME("SHOWFLAG_FIXED_IN_SHIPPING", FIELD, 1, DEFINED),
+    NAME("UE_DEFINE_INPUT_KEY", VARIABLE, 0, DEFINED),
+    MADE("FASTVRAM_CVAR", VARIABLE, "CVarFastVRam_$0", 0, DEFINED),
+    NAME("NETSIM_DEVCVAR*", VARIABLE, 0, DEFINED),
+    MADE("PV_DEFINE_*ATTRIBUTE", ALIAS, "F$0Attribute", 0, DEFINED),
+    MADE("DEFINE_CONTROL_CHANNEL_MESSAGE*", ENUM_MEMBER, "NMT_$0", 0, DEFINED),
+    MADE("DECLARE_EVENT_PROCESSING_FUNC", METHOD, "Process$0", 0, 0),
+    MADE("PROPERTY_BINDING_IMPLEMENTATION", METHOD, "K2_Gate_$1", 1, DEFINED),
+    MADE("GAME_SAFE_BINDING_IMPLEMENTATION", METHOD, "K2_Gate_$1", 1, DEFINED),
+    MADE("DECLARE_GEOMETRYFLOW_DATA_TYPE_IDENTIFIER", FIELD, "DataTypeIdentifier", 0, DEFINED | CBM_SYMF_STATIC),
+    NAME("PRIMITIVE_UNIFORM_BUILDER_*METHOD", METHOD, 1, DEFINED),
+    NAME("STEAM_CALLBACK", METHOD, 1, 0),
+    NAME("STEAM_CALLBACK_MANUAL", METHOD, 1, 0),
+    NAME("UE_DECLARE_MASS_SUBSYSTEM_WRAPPER", STRUCT, 1, DEFINED),
+    NAME("DEFINE_EXPRESSION_OPERATOR_NODE", STRUCT, 1, DEFINED),
+    NAME("DEFINE_EDIT_CONDITION_NODE", STRUCT, 0, DEFINED),
+    MADE("ColorConstant", FUNCTION, "$03f", 0, DEFINED),
+    MADE("ColorConstant", FUNCTION, "$03b", 0, DEFINED),
+
     /* --- Unreal: Slate --- */
     {"SLATE_BEGIN_ARGS", "FArguments", MA_OPEN_ARGS, CBM_SYM_STRUCT, 0, ARG_NONE, DEFINED},
     {"SLATE_USER_ARGS", "FArguments", MA_OPEN_ARGS, CBM_SYM_STRUCT, 0, ARG_NONE, DEFINED},
@@ -411,6 +441,7 @@ static const cpp_macro_t macros[] = {
     NAME("CURLOPT*", ENUM_MEMBER, 0, DEFINED),
     NAME("JMESSAGE", ENUM_MEMBER, 0, DEFINED),
     NAME("ORT_API2_STATUS", FIELD, 0, DEFINED),
+    NAME("TF_DEBUG_CODES", ENUM_MEMBER, ARG_EACH, DEFINED),
     NAME("PNG_FUNCTION", FUNCTION, 1, DEFINED),
     BLOCK("FT_DEFINE_SERVICE", CLASS_BRACE, STRUCT, 0),
     NAME("STEAM_DEFINE_*INTERFACE_ACCESSOR", FUNCTION, 1, DEFINED),
@@ -427,6 +458,8 @@ static const cpp_macro_t macros[] = {
     BLOCK("*_NAMESPACE_END", CLOSE, NAMESPACE, 0),
     BLOCK("*NAMESPACE*", NAMESPACE, NAMESPACE, 0),
 };
+
+const char cpp_compiled_macro[] = "CPP"; /* Unreal Header Tool */
 
 enum { MACRO_COUNT = sizeof macros / sizeof macros[0], MACRO_SLOTS = 512, NO_ROW = 0xFFFF };
 
@@ -448,6 +481,36 @@ static uint32_t macro_hash(const char *text, uint32_t len) {
 
 static bool same_text(const char *pattern, const char *text, uint32_t len) {
     return strncmp(pattern, text, len) == 0 && pattern[len] == 0;
+}
+
+bool cpp_macro_uses_names(const char *text, uint32_t len) {
+    static const char *const words[] = {"ASSERT",   "BIND",     "CHECK",    "DECLARE", "ENABLE",   "EXPORT", "FORWARD",
+                                        "FRIEND",   "IMPL",     "IMPORT",   "INIT",    "INSTANTI", "INVOKE", "MOCK",
+                                        "OPERATOR", "REGISTER", "SPECIALI", "STUB",    "TEST",     "TRAIT",  "TRAVERSE",
+                                        "UNDEF",    "USE_",     "VERIFY",   "VISIT",   "WARN"};
+    for (uint32_t i = 0; i < len; i++) {
+        for (uint32_t w = 0; (!i || text[i - 1] == '_') && w < sizeof words / sizeof words[0]; w++) {
+            size_t n = strlen(words[w]);
+            if (i + n <= len && _strnicmp(text + i, words[w], n) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The few macros of the table that look like functions: ColorConstant(Red, 1, 0, 0) */
+enum { MAX_MIXED = 8 };
+static const char *mixed_case[MAX_MIXED];
+static uint32_t mixed_case_count;
+
+bool cpp_macro_is_mixed_case(const char *text, uint32_t len) {
+    for (uint32_t i = 0; i < mixed_case_count; i++) {
+        if (*text == *mixed_case[i] && same_text(mixed_case[i], text, len)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* '*' matches any run of characters. Greedy with one restart point: linear for the short names of macros. */
@@ -519,6 +582,9 @@ static BOOL CALLBACK build_tables(PINIT_ONCE once, PVOID param, PVOID *context) 
     for (uint32_t m = 0; m < MACRO_COUNT; m++) {
         if (m && strcmp(macros[m].pattern, macros[m - 1].pattern) == 0) {
             continue;
+        }
+        if (macros[m].pattern[1] >= 'a' && mixed_case_count < MAX_MIXED) {
+            mixed_case[mixed_case_count++] = macros[m].pattern;
         }
         if (strchr(macros[m].pattern, '*')) {
             macro_patterns[macro_pattern_count].first = macros[m].pattern[0];

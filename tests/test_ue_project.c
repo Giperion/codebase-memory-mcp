@@ -279,6 +279,8 @@ TEST(ue_project_found_by_itself) {
     ASSERT_TRUE(cbm_file_list_build(&opts, &list));
     ASSERT_NOT_NULL(list.uproject);
     ASSERT_NOT_NULL(strstr(list.uproject, "/Game/Game.uproject"));
+    ASSERT_STR_EQ(list.project_dir, "Game");
+    ASSERT_EQ(listed(&list, "Game/Source/Game.h")->flags, CBM_FILEF_PROJECT);
     ASSERT_NULL(listed(&list, "Engine/Plugins/A/a.h"));
     cbm_file_list_free(&list);
 
@@ -306,6 +308,7 @@ TEST(ue_project_outside_the_root) {
     ASSERT_STR_EQ(plugins_of(&list), "A Mine");
     ASSERT_NOT_NULL(listed(&list, "Plugins/A/a.h"));
     ASSERT_NULL(listed(&list, "Plugins/B/a.h"));
+    ASSERT_NULL(list.project_dir);
     ASSERT_NOT_NULL(strstr(list.warnings, "not below the indexed folder"));
     end(&list);
     PASS();

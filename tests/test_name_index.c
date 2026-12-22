@@ -100,12 +100,16 @@ static cbm_symbol_t to_symbol(const row_t *row) {
                           .kind = row->kind};
 }
 
+static cbm_listed_file_t listed(const row_t *rows, uint32_t count) {
+    return (cbm_listed_file_t){rows[0].path, 1000 + count, 5000 + rows[0].line, rows[0].flags, .changed = 7000};
+}
+
 static bool add_rows(cbm_name_builder_t *b, int shard, const row_t *rows, uint32_t count) {
     cbm_symbol_t symbols[MAX_FILE_ROWS];
     for (uint32_t i = 0; i < count; i++) {
         symbols[i] = to_symbol(&rows[i]);
     }
-    cbm_listed_file_t file = {rows[0].path, 1000 + count, 5000 + rows[0].line, rows[0].flags};
+    cbm_listed_file_t file = listed(rows, count);
     return cbm_name_builder_add(b, shard, &file, &cpp, symbols, count);
 }
 
@@ -177,6 +181,8 @@ static uint8_t match(const char *text, const char *name, bool slow) {
     return penalty;
 }
 
+#define CYR_K "\xD0\x9A"
+
 TEST(name_match_kinds) {
     static const struct {
         const char *text, *name;
@@ -205,6 +211,17 @@ TEST(name_match_kinds) {
         {"etwrld", "GetWorld", CBM_NM_NONE, CBM_NM_NONE},
         {"worldx", "GetWorld", CBM_NM_NONE, CBM_NM_NONE},
         {"tarrayy", "TArray", CBM_NM_NONE, CBM_NM_NONE},
+        {"gtwrld", "FGetWorld", CBM_NM_ABBREVIATION + 5, CBM_NM_ABBREVIATION + 5}, /* one more than GetWorld */
+        {"gtwrld", "GetWorld", CBM_NM_ABBREVIATION + 4, CBM_NM_ABBREVIATION + 4},
+        {CYR_K "ирил", CYR_K "ириллица", CBM_NM_PREFIX + CBM_NM_PARTIAL_WORD, CBM_NM_PREFIX + CBM_NM_PARTIAL_WORD},
+        {"кирил", CYR_K "ириллица", CBM_NM_PREFIX + CBM_NM_PARTIAL_WORD, CBM_NM_PREFIX + CBM_NM_PARTIAL_WORD},
+        {"кириллица", CYR_K "ириллица", CBM_NM_EXACT, CBM_NM_EXACT},
+        {CYR_K "ириллица", CYR_K "ириллица", CBM_NM_EXACT_CASE, CBM_NM_EXACT_CASE},
+        {"ёжсюртук", "FЁжСюртук", CBM_NM_INSIDE, CBM_NM_INSIDE},
+        {"ЇЖАК", "їжак", CBM_NM_EXACT, CBM_NM_EXACT},
+        {"größe", "GRÖßE", CBM_NM_EXACT, CBM_NM_EXACT},
+        {"×", "÷", CBM_NM_NONE, CBM_NM_NONE}, /* 0xC397 and 0xC3B7 are no letters */
+        {"кирил", "Kirill", CBM_NM_NONE, CBM_NM_NONE},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         for (int slow = 0; slow < 2; slow++) {
@@ -226,8 +243,14 @@ static uint32_t next_random(uint32_t *state) {
 /* Few different letters, so that most pairs match in several ways. */
 static void random_text(uint32_t *state, char *text, uint32_t len, bool with_upper) {
     static const char letters[] = "abaabbFABAB_7F";
+    static const char *const wide[] = {"а", "А", "р", "Р", "é", "É"};
+    bool any_wide = next_random(state) % 8 == 0;
     for (uint32_t i = 0; i < len; i++) {
-        text[i] = letters[next_random(state) % (with_upper ? 14 : 6)];
+        if (any_wide && i + 2 <= len && next_random(state) % 3 == 0) {
+            memcpy(text + i++, wide[next_random(state) % 6], 2);
+        } else {
+            text[i] = letters[next_random(state) % (with_upper ? 14 : 6)];
+        }
     }
     text[len] = 0;
 }
@@ -343,6 +366,236 @@ TEST(name_index_orders_equal_names) {
     ASSERT_STR_EQ(hit(&r, 1), "AActor::GetWorld");
     cbm_name_result_free(&r);
     cbm_name_index_close(ix);
+    th_cleanup(test_dir);
+    PASS();
+}
+
+/* ---- names that many places have ---- */
+
+enum { MIRROR = DEF | CBM_SYMF_MIRROR, MACRO = DEF | CBM_SYMF_VIA_MACRO, PROJECT = CBM_FILEF_PROJECT };
+
+#define MIRRORS "Engine/Source/Runtime/CoreUObject/Public/UObject/NoExportTypes.h"
+#define MATH_FORWARD CORE "Math/MathFwd.h"
+#define SPATIAL CORE "Math/StaticSpatialIndex.h"
+#define PROCESS(platform) CORE platform "/" platform "PlatformProcess.h"
+#define TRACE ENGINE "Private/ObjectTrace.cpp"
+#define OBJECTS "Engine/Source/Runtime/CoreUObject/Private/UObject/UObjectGlobals.cpp"
+#define OBJECTS_H "Engine/Source/Runtime/CoreUObject/Public/UObject/UObjectGlobals.h"
+#define INSIGHTS "Engine/Source/Developer/TraceInsights/Private/TaskGraphProfilerManager.h"
+#define SHARED "Engine/Extras/TextureShare/Source/Containers.h"
+#define GAME "Game/Source/Game/"
+
+/* The shape of the engine around names that were ranked wrongly once. */
+static const row_t crowded[] = {
+    {SHARED, 0, NULL, "FVector2D", CBM_SYM_STRUCT, DEF, 101, 11},
+    {SHARED, 0, NULL, "FMatrix", CBM_SYM_STRUCT, DEF, 116, 10},
+    {SHARED, 0, NULL, "FString", CBM_SYM_STRUCT, DEF, 164, 126},
+    {SHARED, 0, NULL, "int32", CBM_SYM_ALIAS, DEF, 20, 1},
+    {MIRRORS, 0, NULL, "FVector", CBM_SYM_STRUCT, MIRROR, 637, 11},
+    {MIRRORS, 0, "FVector", "X", CBM_SYM_FIELD, MIRROR, 640, 1},
+    {MIRRORS, 0, NULL, "FVector2D", CBM_SYM_STRUCT, MIRROR, 746, 8},
+    {MIRRORS, 0, NULL, "FPlane", CBM_SYM_STRUCT, MIRROR, 793, 5},
+    {MIRRORS, 0, NULL, "FMatrix", CBM_SYM_STRUCT, MIRROR, 1826, 15},
+    {MIRRORS, 0, NULL, "FBox", CBM_SYM_STRUCT, MIRROR, 1619, 11},
+    {MIRRORS, 0, NULL, "FTransform", CBM_SYM_STRUCT, MIRROR, 2176, 14},
+    {MIRRORS, 0, NULL, "FOnlyMirrored", CBM_SYM_STRUCT, MIRROR, 3000, 14},
+    {SPATIAL, 0, "FStaticSpatialIndex::FProfile2D", "FVector", CBM_SYM_ALIAS, DEF, 18, 1},
+    {SPATIAL, 0, "FStaticSpatialIndex::FProfile2D", "FBox", CBM_SYM_ALIAS, DEF, 20, 1},
+    {CORE "Math/Vector.isph", 0, NULL, "FVector", CBM_SYM_STRUCT, DEF, 52, 5},
+    {CORE "Math/Vector.isph", 0, NULL, "VectorNormalizeKernel", CBM_SYM_FUNCTION, DEF, 90, 5},
+    {MATH_FORWARD, 0, NULL, "FVector", CBM_SYM_ALIAS, DEF, 48, 1},
+    {MATH_FORWARD, 0, NULL, "FVector2D", CBM_SYM_ALIAS, DEF, 49, 1},
+    {MATH_FORWARD, 0, NULL, "FMatrix", CBM_SYM_ALIAS, DEF, 52, 1},
+    {MATH_FORWARD, 0, NULL, "FPlane", CBM_SYM_ALIAS, DEF, 53, 1},
+    {MATH_FORWARD, 0, NULL, "FTransform", CBM_SYM_ALIAS, DEF, 54, 1},
+    {MATH_FORWARD, 0, NULL, "FBox", CBM_SYM_ALIAS, DEF, 56, 1},
+    {MATH_FORWARD, 0, NULL, "FVector2d", CBM_SYM_ALIAS, DEF, 63, 1},
+    {ENGINE "../Experimental/ChaosCore/Public/Chaos/Transform.h", 0, NULL, "FTransform", CBM_SYM_ALIAS, DEF, 108, 1},
+    {ENGINE "Private/Annotations.h", 0, "SceneData::Annotation", "FTransform", CBM_SYM_ALIAS, DEF, 46, 1},
+    {ENGINE "Private/ShaderValue.cpp", 0, "UE::Shader::Private", "Cast", CBM_SYM_FUNCTION, DEF, 343, 30},
+    {"Engine/Source/Runtime/CoreUObject/Public/Templates/Casts.h", 0, NULL, "Cast", CBM_SYM_FUNCTION, DEF, 89, 79},
+    {ENGINE "Public/Collection.h", 0, "FManagedCollection", "Cast", CBM_SYM_METHOD, DEF, 127, 1},
+    {"Engine/Plugins/Slow/Private/Graph.cpp", PLUGIN, NULL, "Cast", CBM_SYM_FUNCTION, DEF, 10, 9},
+    {"Engine/Plugins/Media/Public/Planes.h", PLUGIN, "FPlaneDesc", "FPlane", CBM_SYM_STRUCT, DEF, 13, 43},
+    {GAME "Private/TestScene.h", PROJECT, "SwcTest", "FBox", CBM_SYM_STRUCT, DEF, 48, 37},
+    {GAME "Public/GameWeapon.h", PROJECT, NULL, "UGameWeapon", CBM_SYM_CLASS, DEF, 30, 60},
+    {GAME "Private/GameWeapon.cpp", PROJECT, "UGameWeapon", "Fire", CBM_SYM_METHOD, DEF, 80, 25},
+    {"Engine/Plugins/Shooter/Public/Weapon.h", PLUGIN, "UShooterWeapon", "Fire", CBM_SYM_METHOD, DEF, 60, 5},
+    {ENGINE "HttpClient/Private/LaneTrace.cpp", 0, NULL, "FCriticalSection", CBM_SYM_STRUCT, DEF, 22, 6},
+    {CORE "HAL/CriticalSection.h", 0, NULL, "FCriticalSection", CBM_SYM_ALIAS, DEF, 53, 1},
+    {CORE "Containers/UnrealString.h", 0, NULL, "FString", CBM_SYM_CLASS, MACRO, 13, 1},
+    {CORE "Android/AndroidJavaEnv.h", 0, "UE::Jni::Java::Lang", "FString", CBM_SYM_ALIAS, DEF, 153, 1},
+    {PROCESS("Android"), 0, NULL, "FPlatformProcess", CBM_SYM_ALIAS, DEF, 60, 1},
+    {PROCESS("Android"), 0, "FAndroidPlatformProcess", "Sleep", CBM_SYM_METHOD, DEF, 30, 9},
+    {PROCESS("IOS"), 0, NULL, "FPlatformProcess", CBM_SYM_ALIAS, DEF, 63, 1},
+    {PROCESS("Linux"), 0, NULL, "FPlatformProcess", CBM_SYM_ALIAS, DEF, 22, 1},
+    {PROCESS("Mac"), 0, NULL, "FPlatformProcess", CBM_SYM_ALIAS, DEF, 271, 1},
+    {PROCESS("Mac"), 0, NULL, "FMacPlatformProcess", CBM_SYM_STRUCT, DEF, 137, 130},
+    {PROCESS("Windows"), 0, NULL, "FPlatformProcess", CBM_SYM_ALIAS, DEF, 307, 1},
+    {PROCESS("Windows"), 0, NULL, "FWindowsPlatformProcess", CBM_SYM_STRUCT, DEF, 77, 220},
+    {PROCESS("Windows"), 0, "FWindowsPlatformProcess", "Sleep", CBM_SYM_METHOD, 0, 200, 1},
+    {TRACE, 0, NULL, "World", CBM_SYM_STRUCT, MACRO, 82, 7},
+    {TRACE, 0, NULL, "Actor", CBM_SYM_STRUCT, MACRO, 92, 7},
+    {ENGINE "Classes/Engine/Engine.h", 0, "FWorldContext", "World", CBM_SYM_METHOD, DEF, 482, 4},
+    {WORLD, 0, NULL, "UWorld", CBM_SYM_CLASS, DEF, 862, 3573},
+    {ENGINE "Private/World.cpp", 0, "UWorld", "GetWorld", CBM_SYM_METHOD, DEF, 1982, 7},
+    {ENGINE "Private/Net/Analytics.h", 0, NULL, "FGetWorld", CBM_SYM_ALIAS, DEF, 16, 1},
+    {ENGINE "Private/Sound.cpp", 0, "FActiveSound", "GetWorldID", CBM_SYM_METHOD, DEF, 348, 1},
+    {ENGINE "Private/Helper.cpp", 0, NULL, "GetWorld", CBM_SYM_FUNCTION, DEF | CBM_SYMF_STATIC, 5, 1},
+    {ACTOR, 0, NULL, "AActor", CBM_SYM_CLASS, DEF, 285, 4000},
+    {TASKS, 0, NULL, "FTaskGraphInterface", CBM_SYM_CLASS, DEF, 158, 190},
+    {TASKS, 0, NULL, "TASKGRAPH_SCOPE", CBM_SYM_MACRO, DEF, 20, 1},
+    {INSIGHTS, 0, "UE::Insights", "FTaskGraphRelation", CBM_SYM_CLASS, DEF, 14, 38},
+    {INSIGHTS, 0, "UE::Insights", "FTaskGraphTabs", CBM_SYM_STRUCT, DEF, 60, 5},
+    {ENGINE "Private/DataflowTaskGraph.h", 0, "UE::Dataflow", "FTaskGraph", CBM_SYM_STRUCT, DEF, 27, 50},
+    {OBJECTS, 0, NULL, "LoadObject", CBM_SYM_STRUCT, MACRO, 1452, 3},
+    {OBJECTS, 0, NULL, "StaticLoadObject", CBM_SYM_FUNCTION, DEF, 1500, 40},
+    {OBJECTS_H, 0, NULL, "StaticLoadObject", CBM_SYM_FUNCTION, 0, 900, 1},
+    {OBJECTS_H, 0, NULL, "LoadObject", CBM_SYM_FUNCTION, DEF, 2258, 4},
+    {"Engine/Plugins/Mutable/Internal/LoadUtils.h", PLUGIN, "Mutable", "LoadObject", CBM_SYM_FUNCTION, DEF, 26, 7},
+    {"Engine/Plugins/Mutable/Private/Loader.h", PLUGIN, "FLoader", "StaticLoadObject", CBM_SYM_METHOD, DEF, 6, 7},
+    {CORE "HAL/Platform.h", 0, NULL, "int32", CBM_SYM_ALIAS, DEF, 1208, 1},
+    {CORE "HAL/Platform.h", 0, NULL, "TEXT", CBM_SYM_MACRO, DEF, 1350, 1},
+    {CORE "GenericPlatform/GenericPlatform.h", 0, "FGenericTypes", "int32", CBM_SYM_ALIAS, DEF, 57, 1},
+    {CORE "Internationalization/Text.h", 0, NULL, "FText", CBM_SYM_CLASS, DEF, 406, 560},
+    {CORE "Internationalization/TextTests/TextTest.cpp", 0, NULL, "Text", CBM_SYM_TEST, MACRO, 7, 1},
+    {CORE "HAL/Event.h", 0, NULL, "FEvent", CBM_SYM_CLASS, DEF, 21, 107},
+    {"Engine/Source/Runtime/RHI/Public/GPUProfiler.h", 0, "UE::RHI", "FEvent", CBM_SYM_STRUCT, DEF, 83, 218},
+    {"Engine/Source/Programs/Tracer/Foundation.h", 0, NULL, "FEvent", CBM_SYM_STRUCT, DEF, 8, 900},
+    {"Engine/Source/ThirdParty/Box/box.h", THIRD, NULL, "FBox", CBM_SYM_CLASS, DEF, 5, 900},
+};
+enum { CROWDED_ROWS = sizeof(crowded) / sizeof(crowded[0]), FANS = 200 };
+
+/* The rows above and files that declare UWorld, AActor and FText forward. */
+static cbm_name_index_t *open_crowded(void) {
+    static char paths[FANS][48];
+    static row_t rows[CROWDED_ROWS + 3 * FANS];
+    memcpy(rows, crowded, sizeof(crowded));
+    for (int i = 0; i < FANS; i++) {
+        static const char *const types[3] = {"UWorld", "AActor", "FText"};
+        snprintf(paths[i], sizeof(paths[i]), ENGINE "Public/F%03d.h", i);
+        for (int k = 0; k < 3; k++) {
+            rows[CROWDED_ROWS + 3 * i + k] = (row_t){paths[i], 0, NULL, types[k], CBM_SYM_CLASS, FWD, 5 + k, 1};
+        }
+    }
+    return make_dir() && write_rows(index_path, rows, CROWDED_ROWS + 3 * FANS, 5, 2) ? cbm_name_index_open(index_path)
+                                                                                     : NULL;
+}
+
+TEST(name_index_finds_the_real_thing_among_equal_names) {
+    static const struct {
+        const char *text, *first, *path;
+        uint32_t line;
+    } cases[] = {
+        {"FVector", "FVector", MATH_FORWARD, 48},
+        {"fvector", "FVector", MATH_FORWARD, 48},
+        {"vector", "FVector", MATH_FORWARD, 48},
+        {"normalizekernel", "VectorNormalizeKernel", CORE "Math/Vector.isph", 90},
+        {"FVector2D", "FVector2D", MATH_FORWARD, 49},
+        {"FVector2d", "FVector2d", MATH_FORWARD, 63},
+        {"FMatrix", "FMatrix", MATH_FORWARD, 52},
+        {"matrix", "FMatrix", MATH_FORWARD, 52},
+        {"FPlane", "FPlane", MATH_FORWARD, 53},
+        {"plane", "FPlane", MATH_FORWARD, 53},
+        {"FTransform", "FTransform", MATH_FORWARD, 54},
+        {"transform", "FTransform", MATH_FORWARD, 54},
+        {"FBox", "FBox", MATH_FORWARD, 56},
+        {"box", "FBox", MATH_FORWARD, 56},
+        {"SwcTest::FBox", "SwcTest::FBox", GAME "Private/TestScene.h", 48},
+        {"FPlaneDesc::FPlane", "FPlaneDesc::FPlane", "Engine/Plugins/Media/Public/Planes.h", 13},
+        {"FOnlyMirrored", "FOnlyMirrored", MIRRORS, 3000},
+        {"onlymir", "FOnlyMirrored", MIRRORS, 3000},
+        {"FCriticalSection", "FCriticalSection", CORE "HAL/CriticalSection.h", 53},
+        {"critsec", "FCriticalSection", CORE "HAL/CriticalSection.h", 53},
+        {"Cast", "Cast", "Engine/Source/Runtime/CoreUObject/Public/Templates/Casts.h", 89},
+        {"cast", "Cast", "Engine/Source/Runtime/CoreUObject/Public/Templates/Casts.h", 89},
+        {"Shader::Cast", "UE::Shader::Private::Cast", ENGINE "Private/ShaderValue.cpp", 343},
+        {"FPlatformProcess", "FPlatformProcess", PROCESS("Windows"), 307},
+        {"platformprocess", "FPlatformProcess", PROCESS("Windows"), 307},
+        {"PlatformProcess::Sleep", "FWindowsPlatformProcess::Sleep", PROCESS("Windows"), 200},
+        {"sleep", "FWindowsPlatformProcess::Sleep", PROCESS("Windows"), 200},
+        {"FMacPlatformProcess", "FMacPlatformProcess", PROCESS("Mac"), 137},
+        {"UWorld", "UWorld", WORLD, 862},
+        {"world", "UWorld", WORLD, 862},
+        {"World", "UWorld", WORLD, 862},
+        {"actor", "AActor", ACTOR, 285},
+        {"Actor", "AActor", ACTOR, 285},
+        {"FWorldContext::World", "FWorldContext::World", ENGINE "Classes/Engine/Engine.h", 482},
+        {"gtwrld", "UWorld::GetWorld", ENGINE "Private/World.cpp", 1982},
+        {"GetWorld", "UWorld::GetWorld", ENGINE "Private/World.cpp", 1982},
+        {"FGetWorld", "FGetWorld", ENGINE "Private/Net/Analytics.h", 16},
+        {"task graph int", "FTaskGraphInterface", TASKS, 158},
+        {"FTaskGraph", "UE::Dataflow::FTaskGraph", ENGINE "Private/DataflowTaskGraph.h", 27},
+        {"FTaskGraphTabs", "UE::Insights::FTaskGraphTabs", INSIGHTS, 60},
+        {"LoadObject", "LoadObject", OBJECTS_H, 2258},
+        {"StaticLoadObject", "StaticLoadObject", OBJECTS, 1500},
+        {"staticload", "StaticLoadObject", OBJECTS, 1500},
+        {"int32", "int32", CORE "HAL/Platform.h", 1208},
+        {"TEXT", "TEXT", CORE "HAL/Platform.h", 1350},
+        {"text", "FText", CORE "Internationalization/Text.h", 406},
+        {"Text", "FText", CORE "Internationalization/Text.h", 406},
+        {"FString", "FString", CORE "Containers/UnrealString.h", 13},
+        {"string", "FString", CORE "Containers/UnrealString.h", 13},
+        {"FEvent", "FEvent", CORE "HAL/Event.h", 21},
+        {"RHI::FEvent", "UE::RHI::FEvent", "Engine/Source/Runtime/RHI/Public/GPUProfiler.h", 83},
+        {"Fire", "UGameWeapon::Fire", GAME "Private/GameWeapon.cpp", 80},
+        {"weapon", "UGameWeapon", GAME "Public/GameWeapon.h", 30},
+    };
+    cbm_name_index_t *ix = open_crowded();
+    ASSERT_NOT_NULL(ix);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_name_result_t r = find(ix, cases[i].text);
+        if (r.count < 1 || strcmp(hit(&r, 0), cases[i].first) != 0 || strcmp(r.hits[0].path, cases[i].path) != 0 ||
+            r.hits[0].line != cases[i].line) {
+            printf("\"%s\": %s %s:%u ", cases[i].text, hit(&r, 0), r.count ? r.hits[0].path : "",
+                   r.count ? r.hits[0].line : 0);
+            FAIL("another hit is first");
+        }
+        cbm_name_result_free(&r);
+    }
+    /* The mirror is behind everything of the same name, third-party code included, and before all constructors. */
+    cbm_name_result_t r = find(ix, "TaskGr"); /* the classes of the profiler are behind */
+    ASSERT_STR_EQ(r.hits[0].name, "TASKGRAPH_SCOPE");
+    ASSERT_STR_EQ(r.hits[1].name, "FTaskGraphInterface");
+    cbm_name_result_free(&r);
+    r = find(ix, "FBox");
+    ASSERT_EQ(r.count, 5);
+    ASSERT_STR_EQ(r.hits[1].path, SPATIAL);
+    ASSERT_STR_EQ(r.hits[3].path, "Engine/Source/ThirdParty/Box/box.h");
+    ASSERT_STR_EQ(r.hits[4].path, MIRRORS);
+    cbm_name_result_free(&r);
+    cbm_name_index_close(ix);
+    th_cleanup(test_dir);
+    PASS();
+}
+
+/* The marks of a file that was not scanned again are those of the new listing. */
+TEST(name_index_takes_marks_from_the_listing) {
+    static const row_t rows[] = {{"A/a.h", 0, "FOne", "Run", CBM_SYM_METHOD, DEF, 1, 1},
+                                 {"B/b.h", 0, "FTwo", "Run", CBM_SYM_METHOD, DEF, 1, 1}};
+    static const char *const first[] = {"FOne", "FTwo", "FTwo", "FOne"};
+    ASSERT_TRUE(make_dir());
+    ASSERT_TRUE(write_rows(index_path, rows, 2, 1, 1));
+    for (int step = 0; step < 4; step++) { /* as before; A is a plugin; the project is in B; nothing again */
+        cbm_name_index_t *old = cbm_name_index_open(index_path);
+        cbm_name_builder_t *b = cbm_name_builder_new(1, "K:/UE6");
+        for (int i = 0; i < 2; i++) {
+            cbm_listed_file_t file = listed(&rows[i], 1);
+            file.flags = step == 1 && i == 0 ? CBM_FILEF_PLUGIN : 0;
+            ASSERT_TRUE(cbm_name_builder_reuse(b, 0, old, &file));
+        }
+        ASSERT_TRUE(cbm_name_builder_set_project(b, step == 2 ? "B" : NULL));
+        ASSERT_EQ(cbm_name_builder_is_same(b, old), step == 0);
+        cbm_name_index_close(old);
+        ASSERT_TRUE(cbm_name_builder_finish(b, index_path));
+        cbm_name_builder_free(b);
+        cbm_name_index_t *ix = cbm_name_index_open(index_path);
+        cbm_name_result_t r = find(ix, "run");
+        ASSERT_EQ(r.count, 2);
+        ASSERT_STR_EQ(r.hits[0].scope, first[step]);
+        cbm_name_result_free(&r);
+        cbm_name_index_close(ix);
+    }
     th_cleanup(test_dir);
     PASS();
 }
@@ -607,7 +860,7 @@ static bool write_scopes(void) {
                                       symbol("Builder", NULL, 0, CBM_SYM_CLASS),
                                       symbol("Run", NULL, 1, CBM_SYM_METHOD)};
     cbm_name_builder_t *b = cbm_name_builder_new(2, NULL);
-    cbm_listed_file_t file = {"a.cpp", 1, 1, 0};
+    cbm_listed_file_t file = {.path = "a.cpp", .size = 1, .mtime = 1};
     bool done = cbm_name_builder_add(b, 0, &file, &cpp, in_cpp, sizeof(in_cpp) / sizeof(in_cpp[0]));
     file.path = "b.cs";
     done = done && cbm_name_builder_add(b, 1, &file, &csharp, in_csharp, 3);
@@ -687,6 +940,26 @@ TEST(name_index_does_not_depend_on_the_shards) {
     PASS();
 }
 
+TEST(name_index_does_not_depend_on_the_order_of_languages) {
+    char paths[2][MAX_PATH + 16];
+    ASSERT_TRUE(make_dir());
+    const cbm_symbol_t one = symbol("Name", NULL, -1, CBM_SYM_CLASS);
+    const cbm_listed_file_t files[2] = {{.path = "a.h", .size = 1}, {.path = "b.cs", .size = 1}};
+    for (int i = 0; i < 2; i++) {
+        cbm_name_builder_t *b = cbm_name_builder_new(1, "");
+        for (int k = 0; k < 2; k++) {
+            int file = k ^ i;
+            ASSERT_TRUE(cbm_name_builder_add(b, 0, &files[file], file ? &csharp : &cpp, &one, 1));
+        }
+        snprintf(paths[i], sizeof(paths[i]), "%s/%d.names", test_dir, i);
+        ASSERT_TRUE(cbm_name_builder_finish(b, paths[i]));
+        cbm_name_builder_free(b);
+    }
+    ASSERT_TRUE(same_files(paths[0], paths[1]));
+    th_cleanup(test_dir);
+    PASS();
+}
+
 TEST(name_index_reuses_unchanged_files) {
     char other[MAX_PATH + 16];
     cbm_name_index_t *old = open_unreal();
@@ -696,15 +969,22 @@ TEST(name_index_reuses_unchanged_files) {
     int file = 0;
     for (uint32_t i = 0, n; i < UNREAL_ROWS; i += n, file++) {
         n = file_rows(unreal + i, UNREAL_ROWS - i);
-        const char *path = unreal[i].path;
-        ASSERT_TRUE(cbm_name_index_file_current(old, path, 1000 + n, 5000 + unreal[i].line));
-        ASSERT_FALSE(cbm_name_index_file_current(old, path, 1000 + n, 1));
-        ASSERT_FALSE(cbm_name_index_file_current(old, path, 1, 5000 + unreal[i].line));
-        ASSERT_TRUE(file % 5 ? cbm_name_builder_reuse(b, file % 4, old, path) : add_rows(b, file % 4, unreal + i, n));
+        const cbm_listed_file_t same = listed(unreal + i, n);
+        cbm_listed_file_t other_size = same, other_time = same, other_change = same;
+        other_size.size++;
+        other_time.mtime++;
+        other_change.changed++;
+        ASSERT_TRUE(cbm_name_index_file_current(old, &same));
+        ASSERT_FALSE(cbm_name_index_file_current(old, &other_size));
+        ASSERT_FALSE(cbm_name_index_file_current(old, &other_time));
+        ASSERT_FALSE(cbm_name_index_file_current(old, &other_change));
+        ASSERT_TRUE(file % 5 ? cbm_name_builder_reuse(b, file % 4, old, &same) : add_rows(b, file % 4, unreal + i, n));
     }
-    ASSERT_FALSE(cbm_name_builder_reuse(b, 0, old, "Engine/New.h"));
-    ASSERT_FALSE(cbm_name_index_file_current(old, "Engine/New.h", 1, 1));
-    cbm_name_index_close(old); /* before finish: the builder has copies */
+    const cbm_listed_file_t unknown = {.path = "Engine/New.h", .size = 1, .mtime = 1};
+    ASSERT_FALSE(cbm_name_builder_reuse(b, 0, old, &unknown));
+    ASSERT_FALSE(cbm_name_index_file_current(old, &unknown));
+    ASSERT_FALSE(cbm_name_builder_is_same(b, old)); /* some files were scanned again */
+    cbm_name_index_close(old);                      /* before finish: the builder has copies */
     ASSERT_TRUE(cbm_name_builder_finish(b, other));
     cbm_name_builder_free(b);
     ASSERT_TRUE(same_files(index_path, other));
@@ -729,7 +1009,8 @@ TEST(name_index_empty) {
         ASSERT_EQ(r.total, 0);
         cbm_name_result_free(&r);
     }
-    ASSERT_FALSE(cbm_name_index_file_current(ix, "a", 1, 1));
+    const cbm_listed_file_t unknown = {.path = "a", .size = 1, .mtime = 1};
+    ASSERT_FALSE(cbm_name_index_file_current(ix, &unknown));
     cbm_name_index_close(ix);
     char nowhere[MAX_PATH + 32];
     snprintf(nowhere, sizeof(nowhere), "%s/no/such/folder/x.names", test_dir);
@@ -754,10 +1035,19 @@ static void use_damaged(const char *path) {
     }
     cbm_name_builder_t *b = ix ? cbm_name_builder_new(1, "") : NULL;
     for (int i = 0; b && i < UNREAL_ROWS; i += 3) {
-        cbm_name_builder_reuse(b, 0, ix, unreal[i].path);
+        const cbm_listed_file_t file = {.path = unreal[i].path};
+        cbm_name_builder_reuse(b, 0, ix, &file);
     }
     cbm_name_builder_free(b);
     cbm_name_index_close(ix);
+}
+
+/* What the stage does before it copies from an old index. */
+static bool passes_check(const char *path) {
+    cbm_name_index_t *ix = cbm_name_index_open(path);
+    bool sound = cbm_name_index_verify(ix);
+    cbm_name_index_close(ix);
+    return sound;
 }
 
 TEST(name_index_survives_damage) {
@@ -788,6 +1078,8 @@ TEST(name_index_survives_damage) {
             data[at + k] = i % 3 ? (char)next_random(&state) : (char)0xFF;
         }
         ASSERT_TRUE(write_file(index_path, data, size));
+        bool changed = memcmp(saved, data + at, len) != 0;
+        ASSERT_EQ(passes_check(index_path), !changed);
         use_damaged(index_path);
         memcpy(data + at, saved, len);
     }
@@ -897,6 +1189,8 @@ SUITE(name_index) {
     RUN_TEST(name_match_fast_equals_slow);
     RUN_TEST(name_index_finds_what_an_agent_types);
     RUN_TEST(name_index_orders_equal_names);
+    RUN_TEST(name_index_finds_the_real_thing_among_equal_names);
+    RUN_TEST(name_index_takes_marks_from_the_listing);
     RUN_TEST(name_index_puts_famous_types_first);
     RUN_TEST(name_index_filters);
     RUN_TEST(name_index_odd_queries);
@@ -904,6 +1198,7 @@ SUITE(name_index) {
     RUN_TEST(name_index_totals_are_exact);
     RUN_TEST(name_index_scopes);
     RUN_TEST(name_index_does_not_depend_on_the_shards);
+    RUN_TEST(name_index_does_not_depend_on_the_order_of_languages);
     RUN_TEST(name_index_reuses_unchanged_files);
     RUN_TEST(name_index_empty);
     RUN_TEST(name_index_survives_damage);

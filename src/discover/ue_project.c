@@ -1,9 +1,9 @@
 #include "discover/ue_project.h"
 
 #include "foundation/arena.h"
-#include "foundation/compat_thread.h"
 #include "foundation/hash_table.h"
 #include "foundation/win_utf8.h"
+#include "names/pool.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -232,32 +232,16 @@ static yyjson_doc *read_json(const char *path) {
 typedef struct {
     cbm_ue_project_t *project;
     void (*read)(cbm_ue_project_t *project, size_t index);
-    LONG64 count;
-    volatile LONG64 next;
 } batch_t;
 
-static void *batch_thread(void *arg) {
-    batch_t *batch = arg;
-    for (LONG64 i; (i = InterlockedIncrement64(&batch->next) - 1) < batch->count;) {
-        batch->read(batch->project, (size_t)i);
-    }
-    return NULL;
+static void read_one(int index, void *context) {
+    batch_t *batch = context;
+    batch->read(batch->project, (size_t)index);
 }
 
 static void read_all(cbm_ue_project_t *p, size_t count, void (*read)(cbm_ue_project_t *, size_t)) {
-    enum { MAX_THREADS = 64, FILES_PER_THREAD = 16 };
-    batch_t batch = {.project = p, .read = read, .count = (LONG64)count};
-    cbm_thread_t threads[MAX_THREADS];
-    int started = 0;
-    int wanted = p->tree->threads < MAX_THREADS ? p->tree->threads : MAX_THREADS;
-    while (started < wanted - 1 && (size_t)(started + 1) * FILES_PER_THREAD < count &&
-           cbm_thread_create(&threads[started], 0, batch_thread, &batch) == 0) {
-        started++;
-    }
-    batch_thread(&batch);
-    for (int i = 0; i < started; i++) {
-        cbm_thread_join(&threads[i]);
-    }
+    batch_t batch = {.project = p, .read = read};
+    cbm_pool_for((int)count, p->tree->threads, read_one, &batch);
 }
 
 /* ---- descriptors ---- */

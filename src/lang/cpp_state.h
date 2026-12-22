@@ -1,6 +1,8 @@
 /* The state of the C/C++ scanner. Everything that a preprocessor branch may change lives in state_t, the scope stack
  * and the token buffer, so that "#else" can put it back. */
 
+#define RARE __attribute__((noinline)) /* not worth a copy inside the loop that calls it */
+
 enum {
     MAX_TOKENS = 512, /* of one declaration; the rest is dropped */
     MAX_SCOPES = 200,
@@ -76,6 +78,7 @@ typedef struct {
     uint32_t braces;                          /* inside parentheses */
     uint32_t recover;                         /* first ';' inside: where to go on if the bracket is never closed */
     int32_t group;                            /* its token, -1 = not recorded */
+    uint32_t group_frames;                    /* conditionals open at the start of the bracket */
     int32_t body_first, body_last, body_twin; /* symbols that end with the body */
     uint32_t body_indent;
     uint32_t scopes; /* depth of the stack */
@@ -91,7 +94,9 @@ typedef struct {
     snapshot_t branch; /* end of the first branch that changed the nesting */
     uint32_t save_top;
     bool saved, has_branch;
-    bool taken; /* "#if 1": the other branches are dead */
+    bool taken;                       /* "#if 1": the other branches are dead */
+    bool plain_c, mirror;             /* around the conditional */
+    bool other_plain_c, other_mirror; /* behind its first "#else" or "#elif" */
 } frame_t;
 
 /* "#define UE_STRING_CLASS FString": the spelling of a class whose head uses the macro */
@@ -102,23 +107,47 @@ typedef struct {
 } rename_t;
 
 typedef struct {
+    const char *text;
+    uint32_t len;
+    uint32_t pos;
+} slice_t;
+
+/* Calls of one unknown macro in a row: ITEM(Red, 1) ITEM(Green, 2) ITEM(Blue, 3) */
+enum { SERIES_MIN = 3 };
+typedef struct {
+    slice_t macro;
+    slice_t names[SERIES_MIN]; /* first arguments, until there are enough of them */
+    uint32_t count;
+    bool known;       /* the names are those of earlier symbols: the calls only do something with them */
+    uint32_t symbols; /* reported before the next call: another one in between ends the series */
+    int32_t scope;
+} series_t;
+
+typedef struct {
     const void *owner;
     const char *path;
     const char *src, *end, *p;
     cbm_sym_sink_t *sink;
-    bool plain_c, header, recovering;
+    bool plain_c; /* C++ keywords are names; not so inside "#ifdef __cplusplus" */
+    bool mirror;  /* inside "#if !CPP": only a code generator reads it */
+    bool header, recovering;
     bool broken;     /* braces did not balance */
     bool line_start; /* only blanks between the last line end and p */
     uint32_t line_pos, line;
-    int64_t budget;                      /* bytes that may be read twice because of unclosed parentheses */
+    int64_t budget;                      /* bytes that may be read more than once */
+    uint32_t entered;                    /* last position gone back to inside macro arguments: never twice to one */
     const char *indent_at, *indent_line; /* last position asked for by line_indent() and the start of its line */
     const char *old_style_body;          /* '{' of a K&R function whose parameter declarations are being read */
     uint32_t unclosed_raw;               /* raw strings without an end */
+    bool split_names;                    /* a name goes on behind a backslash at the line end */
+    bool digraphs;                       /* the source uses <% %> <: :> %: and must be translated */
+    bool translated;                     /* that has been done */
     int32_t repeated;                    /* last symbol that was reported once more */
     uint32_t last_pos;                   /* largest name offset reported so far */
     uint32_t unnamed;                    /* symbols without a name: anonymous types, removed at the end */
     uint32_t frames, dead_frames, save_top;
     uint32_t rename_count;
+    series_t series;
     state_t st;
     token_t tokens[MAX_TOKENS];
     scope_t scopes[MAX_SCOPES];
@@ -154,22 +183,26 @@ static inline void new_declaration(scanner_t *s) {
     st->is_typedef = st->after_macro = st->quiet = false;
 }
 
+/* Every byte that is read once more is paid for, so the time stays linear whatever the source looks like. False when
+ * the budget is used up: then nothing may be read again. */
+static inline bool spend(scanner_t *s, int64_t bytes) {
+    s->budget -= bytes;
+    return s->budget >= 0;
+}
+
 /* Line of a position. Positions are asked for in nearly ascending order, so the total is about one pass. */
 static uint32_t line_at(scanner_t *s, uint32_t pos) {
     if (pos >= s->line_pos) {
         s->line += count_lines(s->src + s->line_pos, s->src + pos);
     } else {
+        if (!spend(s, s->line_pos - pos)) {
+            return s->line;
+        }
         s->line -= count_lines(s->src + pos, s->src + s->line_pos);
     }
     s->line_pos = pos;
     return s->line;
 }
-
-typedef struct {
-    const char *text;
-    uint32_t len;
-    uint32_t pos;
-} slice_t;
 
 static inline slice_t slice(const scanner_t *s, uint32_t pos, uint32_t end) {
     slice_t r = {s->src + pos, end - pos, pos};
@@ -193,7 +226,37 @@ static int32_t find_repeated(const scanner_t *s, cbm_sym_kind_t kind, uint32_t p
     return -1;
 }
 
+/* Parents always come before their members; a symbol that is reported once more keeps its first one. */
+static void set_parent(scanner_t *s, int32_t index, int32_t parent) {
+    if (index >= 0 && parent < index) {
+        s->sink->items[index].parent = parent;
+    }
+}
+
+/* "Fo\<line end>o" is Foo. */
+static RARE slice_t join_lines(scanner_t *s, slice_t name) {
+    char *copy = (char *)(uintptr_t)cbm_sym_sink_text(s->sink, name.text, name.len);
+    if (!copy) {
+        return name;
+    }
+    uint32_t len = 0;
+    for (uint32_t i = 0; i < name.len; i++) {
+        uint32_t line_end = i + 1 + (i + 1 < name.len && copy[i + 1] == '\r');
+        if (copy[i] == '\\' && line_end < name.len && copy[line_end] == '\n') {
+            i = line_end;
+        } else {
+            copy[len++] = copy[i];
+        }
+    }
+    name.text = copy;
+    name.len = len;
+    return name;
+}
+
 static int32_t add_symbol(scanner_t *s, cbm_sym_kind_t kind, slice_t name, slice_t qualifier, uint32_t flags) {
+    if (s->split_names && name.len && memchr(name.text, '\\', name.len)) {
+        name = join_lines(s, name);
+    }
     if (name.len && !(flags & CBM_SYMF_VIA_MACRO)) {
         int32_t repeated = find_repeated(s, kind, name.pos);
         if (repeated >= 0) {
@@ -215,7 +278,7 @@ static int32_t add_symbol(scanner_t *s, cbm_sym_kind_t kind, slice_t name, slice
     sym->parent = scope_symbol(s);
     sym->line = sym->end_line = line_at(s, name.pos);
     sym->kind = (uint8_t)kind;
-    flags |= s->st.flags;
+    flags |= s->st.flags | (s->mirror ? CBM_SYMF_MIRROR : 0);
     if (s->st.scopes && s->scopes[s->st.scopes - 1].non_public) {
         flags |= CBM_SYMF_NON_PUBLIC;
     }

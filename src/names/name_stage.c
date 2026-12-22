@@ -1,52 +1,58 @@
 #include "names/name_stage.h"
 
 #include "foundation/compat_fs.h"
-#include "foundation/compat_thread.h"
 #include "foundation/log.h"
 #include "foundation/platform.h"
 #include "foundation/win_utf8.h"
 #include "names/name_index.h"
 #include "names/name_source.h"
+#include "names/pool.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { MAX_WORKERS = 128, WATCH_MS = 250, FILE_LIMIT_MS = 10000, MAX_WIDE_PATH = 32767 };
+/* More than 16 threads only queue up in the file system. */
+enum { MAX_WORKERS = 128, AUTO_WORKERS = 16, WATCH_MS = 250, FILE_LIMIT_MS = 10000, MAX_WIDE_PATH = 32767 };
 
-typedef enum { IDLE = 0, SCANNING, ABANDONED } worker_state_t;
+/* The low bits of scan_t.state; the rest counts the files of the thread, so a state says which file it belongs to. */
+enum { IDLE = 0, SCANNING = 1, ABANDONED = 2, STATE_MASK = 3, NEXT_FILE = 4 };
 
 /* What a thread needs while it scans. A thread that never comes back keeps it, so nothing here belongs to the stage. */
 typedef struct {
-    atomic_int state; /* worker_state_t */
+    _Atomic uint64_t state;
     _Atomic uint64_t started_ms;
-    uint32_t file; /* being scanned */
-    char *path;    /* a copy of its path */
+    cbm_listed_file_t file; /* being scanned; its path belongs to the stage */
+    char *path;             /* a copy of its path */
     size_t path_cap;
     cbm_source_t source;
     cbm_sym_sink_t sink;
 } scan_t;
 
+/* The files to scan. The listing adds them folder by folder, and the rest at its end. */
 typedef struct {
-    uint64_t size;
-    uint32_t file;
-} order_t;
+    SRWLOCK lock;
+    CONDITION_VARIABLE filled;
+    cbm_listed_file_t *files;
+    size_t count, cap, next;
+    bool complete;
+} queue_t;
 
 typedef struct {
     const cbm_name_stage_opts_t *opts;
     cbm_name_report_t *report;
     cbm_file_list_t list;
-    order_t *order; /* the largest first */
+    queue_t queue;
     cbm_name_index_t *old;
     cbm_name_builder_t *builder;
     wchar_t *root; /* extended form, with a slash at the end */
+    HANDLE volume; /* the open root folder */
     SRWLOCK lock;  /* of the failures */
     size_t failure_cap;
-    atomic_uint next;
     atomic_uint scanned, reused;
     atomic_int running;
-    atomic_bool out_of_memory;
-    HANDLE done; /* set by the last worker */
+    atomic_bool stop; /* out of memory, or no list */
+    HANDLE done;      /* set by the last worker */
     scan_t *scans[MAX_WORKERS];
 } stage_t;
 
@@ -54,6 +60,55 @@ typedef struct {
     stage_t *stage;
     int shard;
 } worker_arg_t;
+
+/* ---- the queue ---- */
+
+static void add_files(void *context, const cbm_listed_file_t *files, size_t count) {
+    stage_t *s = context;
+    queue_t *q = &s->queue;
+    AcquireSRWLockExclusive(&q->lock);
+    if (q->count + count > q->cap) {
+        size_t cap = 2 * (q->count + count) + 1024;
+        cbm_listed_file_t *grown = realloc(q->files, cap * sizeof(*grown));
+        if (grown) {
+            q->files = grown;
+            q->cap = cap;
+        }
+    }
+    bool room = q->count + count <= q->cap;
+    if (room && count) {
+        memcpy(q->files + q->count, files, count * sizeof(*files));
+        q->count += count;
+    }
+    ReleaseSRWLockExclusive(&q->lock);
+    if (!room) {
+        atomic_store(&s->stop, true);
+    }
+    WakeAllConditionVariable(&q->filled);
+}
+
+static void complete_queue(queue_t *q) {
+    AcquireSRWLockExclusive(&q->lock);
+    q->complete = true;
+    ReleaseSRWLockExclusive(&q->lock);
+    WakeAllConditionVariable(&q->filled);
+}
+
+/* Waits for the next file; false if there will be none. */
+static bool next_file(queue_t *q, cbm_listed_file_t *file) {
+    AcquireSRWLockExclusive(&q->lock);
+    while (q->next == q->count && !q->complete) {
+        SleepConditionVariableSRW(&q->filled, &q->lock, INFINITE, 0);
+    }
+    bool found = q->next < q->count;
+    if (found) {
+        *file = q->files[q->next++];
+    }
+    ReleaseSRWLockExclusive(&q->lock);
+    return found;
+}
+
+/* ---- one file ---- */
 
 static void add_failure(stage_t *s, const char *path, const char *reason) {
     cbm_name_report_t *r = s->report;
@@ -77,7 +132,7 @@ static void add_failure(stage_t *s, const char *path, const char *reason) {
 static void keep_old(stage_t *s, int shard, const cbm_listed_file_t *file, const char *reason) {
     add_failure(s, file->path, reason);
     if (s->old) {
-        cbm_name_builder_reuse(s->builder, shard, s->old, file->path);
+        cbm_name_builder_reuse(s->builder, shard, s->old, file);
     }
 }
 
@@ -103,47 +158,68 @@ static bool scan_file(stage_t *s, int shard, scan_t *scan, const cbm_listed_file
         return true;
     }
     if (!set_path(scan, file->path)) {
-        atomic_store(&s->out_of_memory, true);
+        atomic_store(&s->stop, true);
         return true;
     }
+    uint64_t scanning = (atomic_load(&scan->state) & ~(uint64_t)STATE_MASK) + NEXT_FILE + SCANNING;
+    scan->file = *file;
     atomic_store(&scan->started_ms, cbm_now_ms());
-    atomic_store(&scan->state, SCANNING);
+    atomic_store(&scan->state, scanning);
     bool sound = cbm_source_scan(lang, scan->path, &scan->source, &scan->sink);
-    int expected = SCANNING;
-    if (!atomic_compare_exchange_strong(&scan->state, &expected, IDLE)) {
+    if (!atomic_compare_exchange_strong(&scan->state, &scanning, scanning - SCANNING + IDLE)) {
         return false;
     }
     if (!sound) {
         keep_old(s, shard, file, "crashed the scanner");
     } else if (scan->sink.failed ||
                !cbm_name_builder_add(s->builder, shard, file, lang, scan->sink.items, scan->sink.count)) {
-        atomic_store(&s->out_of_memory, true);
+        atomic_store(&s->stop, true);
     }
     return true;
 }
 
-static bool handle_file(stage_t *s, int shard, scan_t *scan, wchar_t *path, size_t root_len, uint32_t index) {
-    const cbm_listed_file_t *file = &s->list.files[index];
-    if (s->old && cbm_name_index_file_current(s->old, file->path, file->size, file->mtime) &&
-        cbm_name_builder_reuse(s->builder, shard, s->old, file->path)) {
-        atomic_fetch_add(&s->reused, 1);
-        return true;
+/* `path` holds the root folder and has room for the rest. */
+static cbm_source_status_t read_file(const stage_t *s, scan_t *scan, wchar_t *path, size_t root_len,
+                                     const cbm_listed_file_t *file) {
+    if (file->id && s->volume != INVALID_HANDLE_VALUE) {
+        cbm_source_status_t status = cbm_source_read_id(&scan->source, s->volume, file->id, file->size);
+        if (status != CBM_SOURCE_UNREADABLE) {
+            return status;
+        }
     }
     int len = MultiByteToWideChar(CP_UTF8, 0, file->path, -1, path + root_len, MAX_WIDE_PATH - (int)root_len);
     for (int i = 0; i < len; i++) {
         path[root_len + i] = path[root_len + i] == L'/' ? L'\\' : path[root_len + i];
     }
-    cbm_source_status_t status = len ? cbm_source_read(&scan->source, path, file->size) : CBM_SOURCE_UNREADABLE;
+    return len ? cbm_source_read(&scan->source, path, file->size) : CBM_SOURCE_UNREADABLE;
+}
+
+static bool handle_file(stage_t *s, int shard, scan_t *scan, wchar_t *path, size_t root_len,
+                        const cbm_listed_file_t *file) {
+    if (s->old && cbm_name_index_file_current(s->old, file) &&
+        cbm_name_builder_reuse(s->builder, shard, s->old, file)) {
+        atomic_fetch_add(&s->reused, 1);
+        return true;
+    }
+    cbm_source_status_t status = read_file(s, scan, path, root_len, file);
+    if (status == CBM_SOURCE_NO_TEXT || status == CBM_SOURCE_TOO_LARGE) { /* the old symbols are gone for certain */
+        add_failure(s, file->path, cbm_source_status_text(status));
+        return true;
+    }
     if (status != CBM_SOURCE_OK) {
         keep_old(s, shard, file, cbm_source_status_text(status));
         return true;
     }
     atomic_fetch_add(&s->scanned, 1);
-    scan->file = index;
     return scan_file(s, shard, scan, file);
 }
 
+/* ---- the threads ---- */
+
 static void free_scan(scan_t *scan) {
+    if (!scan) {
+        return;
+    }
     cbm_source_free(&scan->source);
     cbm_sym_sink_free(&scan->sink);
     free(scan->path);
@@ -151,10 +227,16 @@ static void free_scan(scan_t *scan) {
 }
 
 static bool stop_wanted(const stage_t *s) {
-    return atomic_load(&s->out_of_memory) || (s->opts->cancelled && atomic_load(s->opts->cancelled));
+    return atomic_load(&s->stop) || (s->opts->cancelled && atomic_load(s->opts->cancelled));
 }
 
-static void *worker(void *arg) {
+static void leave(stage_t *s) {
+    if (atomic_fetch_sub(&s->running, 1) == 1) {
+        SetEvent(s->done);
+    }
+}
+
+static void worker(void *arg) {
     worker_arg_t own = *(worker_arg_t *)arg;
     free(arg);
     stage_t *s = own.stage;
@@ -164,119 +246,121 @@ static void *worker(void *arg) {
     bool ours = true;
     if (path) {
         wmemcpy(path, s->root, root_len);
-        while (ours && !stop_wanted(s)) {
-            unsigned next = atomic_fetch_add(&s->next, 1);
-            if (next >= s->list.count) {
-                break;
-            }
-            ours = handle_file(s, own.shard, scan, path, root_len, s->order[next].file);
+        cbm_listed_file_t file;
+        while (ours && !stop_wanted(s) && next_file(&s->queue, &file)) {
+            ours = handle_file(s, own.shard, scan, path, root_len, &file);
         }
     }
     free(path);
-    if (!ours) {
+    if (ours) {
+        leave(s);
+    } else {
         free_scan(scan);
-        return NULL;
     }
-    if (atomic_fetch_sub(&s->running, 1) == 1) {
-        SetEvent(s->done);
-    }
-    return NULL;
 }
 
 static bool start_worker(stage_t *s, int shard) {
     s->scans[shard] = calloc(1, sizeof(*s->scans[shard]));
     worker_arg_t *arg = malloc(sizeof(*arg));
-    cbm_thread_t thread;
     if (!s->scans[shard] || !arg) {
         free(arg);
         return false;
     }
     *arg = (worker_arg_t){s, shard};
     atomic_fetch_add(&s->running, 1);
-    if (cbm_thread_create(&thread, 0, worker, arg) != 0) {
+    if (!cbm_pool_start(worker, arg)) {
         atomic_fetch_sub(&s->running, 1);
         free(arg);
         return false;
     }
-    cbm_thread_detach(&thread);
     return true;
 }
 
-/* A scan that takes too long: report the file, give its thread up and let another one go on with the shard. */
+/* A scan that takes too long: report the file, give its thread up and let another one go on with the shard. What is
+ * read of the scan before the exchange counts only if that succeeds: then the thread is still at the same file. */
 static void replace_stuck_worker(stage_t *s, int shard) {
     scan_t *scan = s->scans[shard];
-    const cbm_listed_file_t *file = &s->list.files[scan->file];
-    uint64_t base = s->opts->file_limit_ms > 0 ? (uint64_t)s->opts->file_limit_ms : FILE_LIMIT_MS;
-    uint64_t limit = base + file->size / 1024; /* at least 1 MB/s even on a loaded machine */
-    int expected = SCANNING;
-    if (atomic_load(&scan->state) != SCANNING || cbm_now_ms() - atomic_load(&scan->started_ms) < limit ||
-        !atomic_compare_exchange_strong(&scan->state, &expected, ABANDONED)) {
+    uint64_t state = atomic_load(&scan->state);
+    cbm_listed_file_t file = scan->file;
+    int wanted = s->opts->file_limit_ms;
+    /* At least 1 MB/s even on a loaded machine. */
+    uint64_t limit = wanted < 0 ? 0 : (wanted ? (uint64_t)wanted : FILE_LIMIT_MS) + file.size / 1024;
+    if ((state & STATE_MASK) != SCANNING || cbm_now_ms() - atomic_load(&scan->started_ms) < limit ||
+        !atomic_compare_exchange_strong(&scan->state, &state, state - SCANNING + ABANDONED)) {
         return;
     }
-    keep_old(s, shard, file, "the scanner did not end");
+    keep_old(s, shard, &file, "the scanner did not end");
     if (!start_worker(s, shard)) {
-        atomic_store(&s->out_of_memory, true);
+        atomic_store(&s->stop, true);
     }
-    if (atomic_fetch_sub(&s->running, 1) == 1) {
-        SetEvent(s->done);
-    }
+    leave(s);
 }
 
 static int worker_count(const stage_t *s) {
-    int count = s->opts->threads > 0 ? s->opts->threads : cbm_system_info().total_cores;
-    count = count < 1 ? 1 : count > MAX_WORKERS ? MAX_WORKERS : count;
-    return s->list.count < (size_t)count ? (int)s->list.count + 1 : count;
+    int cores = cbm_system_info().total_cores;
+    int count = s->opts->threads > 0 ? s->opts->threads : cores < AUTO_WORKERS ? cores : AUTO_WORKERS;
+    return count < 1 ? 1 : count > MAX_WORKERS ? MAX_WORKERS : count;
 }
 
-static bool scan_all(stage_t *s, int workers) {
-    /* One reference of this thread, so that `done` cannot be set before all are started. */
-    atomic_store(&s->running, 1);
+static int start_workers(stage_t *s, int workers) {
     int started = 0;
+    atomic_store(&s->running, 1); /* this thread, so that `done` cannot be set before all are started */
     while (started < workers && start_worker(s, started)) {
         started++;
     }
-    if (atomic_fetch_sub(&s->running, 1) == 1) {
-        SetEvent(s->done);
-    }
-    while (WaitForSingleObject(s->done, WATCH_MS) == WAIT_TIMEOUT) {
+    return started;
+}
+
+static void wait_for_workers(stage_t *s, int started) {
+    leave(s);
+    while (WaitForSingleObject(s->done, s->opts->file_limit_ms < 0 ? 1 : WATCH_MS) == WAIT_TIMEOUT) {
         for (int i = 0; i < started; i++) {
             replace_stuck_worker(s, i);
         }
     }
-    for (int i = 0; i < workers; i++) {
-        if (s->scans[i]) {
-            free_scan(s->scans[i]);
-        }
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        free_scan(s->scans[i]);
     }
-    return started > 0 && !atomic_load(&s->out_of_memory);
 }
+
+/* ---- the stage ---- */
 
 static int compare_size(const void *left, const void *right) {
-    const order_t *a = left, *b = right;
-    return a->size != b->size ? (a->size < b->size ? 1 : -1) : (a->file > b->file) - (a->file < b->file);
+    const cbm_listed_file_t *a = left, *b = right;
+    return a->size != b->size ? (a->size < b->size ? 1 : -1) : strcmp(a->path, b->path);
 }
 
-/* The largest first, so that no thread is left alone with a big one at the end. */
-static bool sort_by_size(stage_t *s) {
-    s->order = malloc((s->list.count + 1) * sizeof(*s->order));
-    if (!s->order || s->list.count >= UINT32_MAX) {
-        return false;
-    }
-    for (uint32_t i = 0; i < s->list.count; i++) {
-        s->order[i] = (order_t){s->list.files[i].size, i};
+/* The files that the listing did not pass on while it ran, the largest first: so no thread is left alone with a big one
+ * at the end. */
+static bool add_rest(stage_t *s) {
+    cbm_listed_file_t *rest = malloc((s->list.count + 1) * sizeof(*rest));
+    size_t count = 0;
+    for (size_t i = 0; rest && i < s->list.count; i++) {
         s->report->source_bytes += s->list.files[i].size;
+        if (!s->list.files[i].early) {
+            rest[count++] = s->list.files[i];
+        }
     }
-    qsort(s->order, s->list.count, sizeof(*s->order), compare_size);
-    return true;
+    if (count) {
+        qsort(rest, count, sizeof(*rest), compare_size);
+        add_files(s, rest, count);
+    }
+    free(rest);
+    return rest != NULL;
 }
 
 static bool list_files(stage_t *s) {
+    /* C++ code calls its own ISPC kernels by name, but not those of a library: they are thousands of compiler tests. */
+    static const char *const own_code[] = {".ispc", ".isph", NULL};
     const char **extensions = cbm_source_extensions();
     cbm_file_list_opts_t opts = {.root = s->opts->root,
                                  .extensions = extensions,
+                                 .own_code = own_code,
                                  .uproject = s->opts->uproject,
                                  .find_uproject = s->opts->find_uproject,
-                                 .third_party = s->opts->third_party};
+                                 .third_party = s->opts->third_party,
+                                 .on_files = add_files,
+                                 .on_files_context = s};
     bool listed = extensions && cbm_file_list_build(&opts, &s->list);
     free((void *)extensions);
     cbm_name_report_t *r = s->report;
@@ -321,36 +405,62 @@ static int elapsed(uint64_t *since) {
     return ms;
 }
 
+enum { SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
+
+static bool prepare(stage_t *s, int workers) {
+    const cbm_name_stage_opts_t *opts = s->opts;
+    InitializeSRWLock(&s->lock);
+    InitializeSRWLock(&s->queue.lock);
+    InitializeConditionVariable(&s->queue.filled);
+    s->old = opts->reuse ? cbm_name_index_open(opts->index_path) : NULL;
+    if (s->old && !cbm_name_index_verify(s->old)) {
+        cbm_log_warn("names.old_index_damaged", "path", opts->index_path, "action", "scan everything");
+        cbm_name_index_close(s->old);
+        s->old = NULL;
+    }
+    s->root = extended_root(opts->root);
+    s->volume = s->root ? CreateFileW(s->root, FILE_LIST_DIRECTORY, SHARE_ALL, NULL, OPEN_EXISTING,
+                                      FILE_FLAG_BACKUP_SEMANTICS, NULL)
+                        : INVALID_HANDLE_VALUE;
+    s->builder = cbm_name_builder_new(workers, opts->root);
+    s->done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    return s->root && s->builder && s->done;
+}
+
 static const char *run(stage_t *s) {
     const cbm_name_stage_opts_t *opts = s->opts;
     cbm_name_report_t *r = s->report;
     uint64_t clock = cbm_now_ms();
-    if (!list_files(s)) {
-        return "the files could not be listed";
+    int workers = worker_count(s);
+    if (!prepare(s, workers)) {
+        return "out of memory";
     }
+    int started = start_workers(s, workers);
+    bool listed = list_files(s);
     r->list_ms = elapsed(&clock);
     char files[32];
     snprintf(files, sizeof(files), "%zu", r->files);
     cbm_log_info("names.listed", "files", files);
-
-    bool same_project = _stricmp(r->uproject ? r->uproject : "", opts->reuse_uproject ? opts->reuse_uproject : "") == 0;
-    s->old = opts->reuse && same_project ? cbm_name_index_open(opts->index_path) : NULL;
-    int workers = worker_count(s);
-    s->root = extended_root(opts->root);
-    s->builder = cbm_name_builder_new(workers, opts->root);
-    s->done = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!s->root || !s->builder || !s->done || !sort_by_size(s) || !scan_all(s, workers)) {
-        return "out of memory";
+    if (!started || !listed || !add_rest(s)) {
+        atomic_store(&s->stop, true);
     }
+    complete_queue(&s->queue);
+    wait_for_workers(s, started);
     r->scanned = atomic_load(&s->scanned);
     r->reused = atomic_load(&s->reused);
     r->scan_ms = elapsed(&clock);
+    if (!listed) {
+        return "the files could not be listed";
+    }
     if (opts->cancelled && atomic_load(opts->cancelled)) {
         r->cancelled = true;
         return "cancelled";
     }
-    if (s->old && r->reused == r->files && cbm_name_index_file_count(s->old) == r->files) {
-        return NULL; /* nothing was added, changed or removed: the same index would be written */
+    if (atomic_load(&s->stop) || !cbm_name_builder_set_project(s->builder, s->list.project_dir)) {
+        return "out of memory";
+    }
+    if (cbm_name_builder_is_same(s->builder, s->old)) {
+        return NULL;
     }
     if (!cbm_name_builder_finish(s->builder, opts->index_path)) {
         return "the index file could not be written";
@@ -359,12 +469,17 @@ static const char *run(stage_t *s) {
     return NULL;
 }
 
-static void describe_index(const char *path, cbm_name_report_t *r) {
+/* Why the index cannot be used, or NULL. */
+static const char *describe_index(const char *path, cbm_name_report_t *r) {
     cbm_name_index_t *ix = cbm_name_index_open(path);
+    if (!ix) {
+        return "the new index cannot be opened";
+    }
     r->symbols = cbm_name_index_symbol_count(ix);
     cbm_name_index_close(ix);
     int64_t size = cbm_file_size(path);
     r->index_bytes = size > 0 ? (uint64_t)size : 0;
+    return NULL;
 }
 
 static int compare_failures(const void *left, const void *right) {
@@ -380,22 +495,24 @@ bool cbm_name_stage_run(const cbm_name_stage_opts_t *opts, cbm_name_report_t *re
     }
     s->opts = opts;
     s->report = report;
-    InitializeSRWLock(&s->lock);
     report->error = run(s);
     cbm_name_builder_free(s->builder);
     cbm_name_index_close(s->old);
     cbm_file_list_free(&s->list);
-    free(s->order);
+    free(s->queue.files);
     free(s->root);
     if (s->done) {
         CloseHandle(s->done);
+    }
+    if (s->volume != INVALID_HANDLE_VALUE) {
+        CloseHandle(s->volume);
     }
     free(s);
     if (report->failure_count) {
         qsort(report->failures, report->failure_count, sizeof(*report->failures), compare_failures);
     }
     if (!report->error) {
-        describe_index(opts->index_path, report);
+        report->error = describe_index(opts->index_path, report);
     }
     return !report->error;
 }

@@ -78,7 +78,62 @@ static bool nesting_changed(const scanner_t *s, const frame_t *f) {
     return !same_nesting(s, &f->before.state, (const scope_t *)(const void *)(s->save + f->before.scopes_at));
 }
 
-static void open_conditional(scanner_t *s, bool taken) {
+/* What the branches of a conditional tell about a name: 1 = it is defined and not 0, -1 = it is not, 0 = nothing. */
+typedef struct {
+    int branch, others;
+} truth_t;
+
+/* Over "!", "defined" and "(" to the first name of a condition. */
+static const char *first_operand(const char *p, const char *end, bool *negative) {
+    for (;; p++) {
+        if (*p == '!') {
+            *negative = !*negative;
+        } else if (*p == 'd' && end - p > 7 && memcmp(p, "defined", 7) == 0 && !is_name_char(p[7])) {
+            p += 6;
+        } else if (*p != ' ' && *p != '\t' && *p != '(') {
+            return p;
+        }
+    }
+}
+
+/* "CPP && WITH_EDITOR // comment": `p` is at the first operand, `negative` if a "!" stands in front. */
+static truth_t truth_of(const char *name, const char *p, const char *end, bool negative) {
+    truth_t none = {0, 0};
+    size_t len = strlen(name);
+    if (*p != *name || (size_t)(end - p) < len || memcmp(p, name, len) != 0 || is_name_char(p[len])) {
+        return none;
+    }
+    int value = negative ? -1 : 1;
+    truth_t truth = {value, -value};
+    for (p += len; p < end && !(*p == '/' && (p[1] == '/' || p[1] == '*')); p++) {
+        if (*p == '<' || *p == '!') {
+            return none; /* __cplusplus < 201103L */
+        }
+        truth.others = *p == '&' || *p == '>' || *p == '=' ? 0 : truth.others;
+        truth.branch = *p == '|' ? 0 : truth.branch;
+    }
+    return truth;
+}
+
+/* `p` is behind the "if", "ifdef" or "ifndef" at `word`. */
+static void read_condition(scanner_t *s, frame_t *f, const char *word, const char *p, const char *end) {
+    bool negative = p - word > 2 && word[2] == 'n';
+    f->plain_c = f->other_plain_c = s->plain_c;
+    f->mirror = f->other_mirror = s->mirror;
+    const char *name = first_operand(p, end, &negative);
+    if (s->plain_c) {
+        truth_t cpp = truth_of("__cplusplus", name, end, negative);
+        s->plain_c = cpp.branch != 1;
+        f->other_plain_c = cpp.others != 1;
+    }
+    if (p - word == 2 && !s->mirror) {
+        truth_t compiled = truth_of(cpp_compiled_macro, name, end, negative);
+        s->mirror = compiled.branch == -1;
+        f->other_mirror = compiled.others == -1;
+    }
+}
+
+static void open_conditional(scanner_t *s, bool taken, const char *word, const char *p, const char *end) {
     if (s->frames == MAX_FRAMES || s->dead_frames) {
         s->dead_frames++; /* nested too deeply: read all branches one after the other */
         return;
@@ -88,6 +143,7 @@ static void open_conditional(scanner_t *s, bool taken) {
     f->saved = has_room(s);
     f->has_branch = false;
     f->taken = taken;
+    read_condition(s, f, word, p, end);
     if (f->saved) {
         take_snapshot(s, &f->before);
     }
@@ -108,11 +164,7 @@ static void end_abandoned_scopes(scanner_t *s, const frame_t *f) {
     }
 }
 
-static void next_branch(scanner_t *s) {
-    if (s->dead_frames || !s->frames || !s->frame[s->frames - 1].saved) {
-        return;
-    }
-    frame_t *f = &s->frame[s->frames - 1];
+static void change_branch(scanner_t *s, frame_t *f) {
     finish_branch(s, f);
     if (nesting_changed(s, f)) {
         end_abandoned_scopes(s, f);
@@ -122,6 +174,18 @@ static void next_branch(scanner_t *s) {
         }
     }
     restore_snapshot(s, &f->before);
+}
+
+static void next_branch(scanner_t *s) {
+    if (s->dead_frames || !s->frames) {
+        return;
+    }
+    frame_t *f = &s->frame[s->frames - 1];
+    if (f->saved) {
+        change_branch(s, f);
+    }
+    s->plain_c = f->other_plain_c;
+    s->mirror = f->other_mirror;
 }
 
 /* Scopes and bodies that every branch opens anew end together. */
@@ -158,6 +222,8 @@ static void close_conditional(scanner_t *s) {
         }
     }
     s->save_top = f->save_top;
+    s->plain_c = f->plain_c;
+    s->mirror = f->mirror;
 }
 
 /* Over a branch that is never compiled, to the '#' of the directive that ends it. */
@@ -296,7 +362,7 @@ static bool names_a_class(slice_t macro) {
 
 static void read_define(scanner_t *s, const char *p, const char *end) {
     slice_t none = {0};
-    slice_t name = {p, (uint32_t)(name_end(p, end) - p), offset_of(s, p)};
+    slice_t name = {p, (uint32_t)(word_end(s, p, end) - p), offset_of(s, p)};
     if (!name.len || is_digit(*p)) {
         return;
     }
@@ -355,7 +421,7 @@ static void read_directive(scanner_t *s) {
         read_define(s, p, line_end);
     } else if (word[0] == 'i' && word[1] == 'f') {
         int value = p - word == 2 ? literal_condition(p, line_end) : -1;
-        open_conditional(s, value == 1);
+        open_conditional(s, value == 1, word, p, line_end);
         if (value == 0) {
             next = skip_dead_branch(s, line_end);
         }

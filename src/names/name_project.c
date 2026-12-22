@@ -4,8 +4,7 @@
 #include "foundation/constants.h"
 #include "foundation/platform.h"
 #include "foundation/str_util.h"
-#include "foundation/win_utf8.h"
-#include "names/name_index.h"
+#include "names/name_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -171,12 +170,13 @@ static void read_lists(yyjson_val *root, cbm_name_project_t *p) {
 bool cbm_name_project_load(const char *project, cbm_name_project_t *out) {
     *out = (cbm_name_project_t){0};
     char path[CBM_SZ_4K];
-    FILE *file = make_path(project, INFO_TAIL, path, sizeof(path)) ? cbm_fopen(path, "rb") : NULL;
-    if (!file) {
+    size_t size = 0;
+    char *json = make_path(project, INFO_TAIL, path, sizeof(path)) ? ni_read_file(path, &size) : NULL;
+    if (!json) {
         return false;
     }
-    yyjson_doc *doc = yyjson_read_fp(file, 0, NULL, NULL);
-    fclose(file);
+    yyjson_doc *doc = yyjson_read(json, size, 0);
+    free(json);
     yyjson_val *root = yyjson_doc_get_root(doc);
     for (size_t i = 0; i < TEXT_COUNT; i++) {
         const char *text = yyjson_get_str(yyjson_obj_get(root, TEXTS[i].key));
@@ -242,28 +242,15 @@ static yyjson_mut_doc *to_json(const cbm_name_project_t *p) {
 
 bool cbm_name_project_save(const cbm_name_project_t *p) {
     char path[CBM_SZ_4K];
-    char temporary[CBM_SZ_4K];
-    if (!make_path(p->name, INFO_TAIL, path, sizeof(path)) ||
-        snprintf(temporary, sizeof(temporary), "%s.tmp-%lu", path, GetCurrentProcessId()) >= (int)sizeof(temporary)) {
+    if (!make_path(p->name, INFO_TAIL, path, sizeof(path))) {
         return false;
     }
-    FILE *file = cbm_fopen(temporary, "wb");
-    yyjson_mut_doc *doc = file ? to_json(p) : NULL;
-    bool written = doc && yyjson_mut_write_fp(file, doc, YYJSON_WRITE_PRETTY, NULL, NULL);
+    yyjson_mut_doc *doc = to_json(p);
+    size_t size = 0;
+    char *text = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, &size);
+    bool done = text && ni_publish(path, text, size);
+    free(text);
     yyjson_mut_doc_free(doc);
-    written = file && fclose(file) == 0 && written;
-    wchar_t *from = cbm_path_to_wide(temporary);
-    wchar_t *to = cbm_path_to_wide(path);
-    bool done = false;
-    for (int i = 0; written && from && to && !done && i < 50; i++) { /* a reader may have it open for a moment */
-        Sleep(i ? 10 : 0);
-        done = MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING);
-    }
-    if (!done && from) {
-        DeleteFileW(from);
-    }
-    free(from);
-    free(to);
     return done;
 }
 

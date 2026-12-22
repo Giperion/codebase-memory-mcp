@@ -1,6 +1,6 @@
-/* The search. Every distinct name gets a penalty for every pattern of the query; that is a plain loop over a few
- * million names, most of them rejected by their letters. Then the symbols of the names that are left are counted and
- * the best are kept. */
+/* The search. Every distinct name gets a penalty for every pattern of the query; that is a plain
+ * loop over a few million names, most of them rejected by their letters. Then the symbols of the
+ * names that are left are counted and the best are kept. */
 #include "names/name_internal.h"
 
 #include <ctype.h>
@@ -20,9 +20,11 @@ enum {
     SCOPE_MATCH = 5,  /* extra penalty of a fragment found in the scope only */
     SCOPE_LEVEL = 2,  /* per level between the symbol and the scope that matches */
     JOINED_MATCH = 2, /* "task graph" read as "taskgraph" */
-    DEMOTED = 50,     /* overloads, and more than SAME_NAME symbols of one name: behind every other good match */
+    DEMOTED = 50,     /* overloads, and more than SAME_NAME symbols of one name: behind every other good
+                         match */
     SAME_NAME = 3,
-    MAX_PENALTY = 4095
+    MAX_PENALTY = 4095,
+    LATER_AT = 24 /* bit of the rank: see `later` */
 };
 
 typedef struct {
@@ -131,7 +133,8 @@ static int add_pattern(search_t *s, const char *text, size_t len) {
     return s->pattern_count++;
 }
 
-/* Queries are pasted from code: "Foo(int, bool)", "TMap<FName, int>::Add", "UWorld*". Removes what is no name. */
+/* Queries are pasted from code: "Foo(int, bool)", "TMap<FName, int>::Add", "UWorld*". Removes what
+ * is no name. */
 static void drop_arguments(char *text) {
     int nesting = 0;
     char *to = text;
@@ -250,7 +253,8 @@ static char *relative_path(const cbm_name_index_t *ix, const char *path) {
     return copy;
 }
 
-/* First file whose path is not before the prefix, or with `behind` the first one behind all that start with it. */
+/* First file whose path is not before the prefix, or with `behind` the first one behind all that
+ * start with it. */
 static uint32_t prefix_bound(const cbm_name_index_t *ix, const char *prefix, bool behind) {
     uint32_t low = 0;
     for (uint32_t high = ix->head->files; low < high;) {
@@ -376,6 +380,73 @@ static void match_scopes(search_t *s, uint32_t first, uint32_t end, int worker) 
     }
 }
 
+/* ---- classes named by a macro ----
+ * "#define UE_STRING_CLASS FString" stands before the #include of a shared file with "class
+ * UE_STRING_CLASS { ... }". Its members have the scope UE_STRING_CLASS, and are what
+ * "FString::Printf" means. */
+
+/* The names that are the pattern but for the case: from the result to *end. */
+static uint32_t same_names(const cbm_name_index_t *ix, const cbm_name_pattern_t *p, uint32_t *end) {
+    *end = 0;
+    for (uint32_t i = 0; i < ix->head->lengths; i++) {
+        const ni_length_t *l = &ix->lengths[i];
+        if (l->len != p->len) {
+            continue;
+        }
+        const char *text = ix->text + l->text;
+        uint32_t count = l[1].first - l->first;
+        uint32_t low = 0;
+        for (uint32_t high = count; low < high;) {
+            uint32_t mid = low + (high - low) / 2;
+            if (_strnicmp(text + (uint64_t)mid * p->len, p->text, p->len) < 0) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        *end = l->first + low;
+        while (*end < l[1].first && _strnicmp(text + (uint64_t)(*end - l->first) * p->len, p->text, p->len) == 0) {
+            ++*end;
+        }
+        return l->first + low;
+    }
+    return 0;
+}
+
+/* The name of the macro that is defined in the line of the symbol, or NI_NONE. */
+static int64_t macro_beside(const cbm_name_index_t *ix, uint32_t symbol) {
+    uint32_t symbols = ix->head->symbols;
+    const ni_file_t *file = ix->sym_file[symbol] < ix->head->files ? &ix->files[ix->sym_file[symbol]] : NULL;
+    if (!file || file->first > symbols || file->count > symbols - file->first) {
+        return NI_NONE;
+    }
+    for (uint32_t i = 0; i < file->count; i++) {
+        uint32_t other = ix->file_syms[file->first + i];
+        if (other < symbols && ix->sym_line[other] == ix->sym_line[symbol] &&
+            ni_meta_kind(ix->sym_meta[other]) == CBM_SYM_MACRO) {
+            return ni_name_of_symbol(ix, other);
+        }
+    }
+    return NI_NONE;
+}
+
+/* What fits the class as a scope fits the macro as well. */
+static void match_macro_classes(search_t *s, int pattern) {
+    const cbm_name_index_t *ix = s->ix;
+    uint8_t *penalties = s->penalties[pattern];
+    uint32_t end;
+    for (uint32_t name = same_names(ix, &s->patterns[pattern], &end); name < end; name++) {
+        uint32_t last;
+        for (uint32_t i = ni_group(ix, name, false, &last); i < last; i++) {
+            bool by_macro = (ix->sym_meta[i] & CBM_SYMF_VIA_MACRO) && ni_meta_kind(ix->sym_meta[i]) == CBM_SYM_CLASS;
+            int64_t macro = by_macro ? macro_beside(ix, i) : NI_NONE;
+            if (macro >= 0 && penalties[name] < penalties[macro]) {
+                penalties[macro] = penalties[name];
+            }
+        }
+    }
+}
+
 static bool match_patterns(search_t *s) {
     uint32_t names = s->ix->head->names;
     for (int i = 0; i < s->pattern_count; i++) {
@@ -386,6 +457,12 @@ static bool match_patterns(search_t *s) {
     }
     if (s->pattern_count) {
         for_blocks(s, names, BLOCK, match_names);
+    }
+    for (int i = 0; i < s->fragment_count; i++) {
+        const fragment_t *f = &s->fragments[i];
+        for (int p = f->scope; p < f->scope + f->scope_count; p++) {
+            match_macro_classes(s, p);
+        }
     }
     if (s->fragment_count > 1 || (s->fragment_count && s->fragments[0].scope_count)) {
         for_blocks(s, s->fragment_count, 1, match_scopes);
@@ -430,18 +507,38 @@ static void keep(collector_t *c, int limit, candidate_t candidate) {
     c->best[at] = candidate;
 }
 
-/* Added to the penalty of the match. A field World is behind the class UWorld, but before UWorldSettings. Third-party
- * code gets less than the distance between two kinds of matches. */
-static const uint8_t step_penalties[2][8] = {{0, 0, 0, 0, 5, 5, 10, 10}, {0, 0, 4, 4, 5, 9, 10, 14}};
+/* Added to the penalty of the match. A field World is behind the class UWorld, but before
+ * UWorldSettings. Third-party code and hidden symbols get less than the distance between two kinds
+ * of matches. */
+static const uint8_t step_penalties[2][NI_STEP_COUNT] = {{0, 0, 3, 0, 0, 4, 5, 5, 10, 10},
+                                                         {0, 0, 3, 4, 4, 4, 5, 9, 10, 14}};
+/* Of the same penalty: declarations of functions behind definitions, and mirrors behind all. */
+static const uint8_t later[NI_STEP_COUNT] = {
+    [NI_STEP_DECLARATION] = 1, [NI_STEP_THIRD_PARTY_DECLARATION] = 1, [NI_STEP_MIRROR] = 2};
 
-/* The ranking: match, definition or declaration, length, details (see name_internal.h). */
-static uint64_t rank_of(const search_t *s, uint32_t penalty, uint32_t order, uint32_t len) {
+/* Can the kind of a symbol change the penalty of this match? "World" means UWorld, and not some
+ * method World(): the prefix letter of a famous type may be missing, and that the letters have the
+ * same case says little for a member. */
+static bool depends_on_kind(uint32_t penalty) {
+    return penalty == CBM_NM_EXACT_NO_PREFIX || penalty == CBM_NM_EXACT_CASE;
+}
+
+static uint32_t adapt_to_kind(uint32_t penalty, uint32_t order, uint32_t kind) {
+    bool to_exact = penalty == CBM_NM_EXACT_NO_PREFIX
+                        ? ni_order_is_famous_type(order)
+                        : penalty == CBM_NM_EXACT_CASE && ni_order_is_minor_function(order, kind);
+    return to_exact ? CBM_NM_EXACT : penalty;
+}
+
+/* The ranking: match, definition or declaration, length, details (see name_rank.h). */
+static uint64_t rank_of(const search_t *s, uint32_t penalty, uint32_t order, uint32_t kind, uint32_t len) {
     uint32_t step = ni_order_step(order);
+    penalty = adapt_to_kind(penalty, order, kind);
+    step = step < NI_STEP_COUNT ? step : 0; /* damaged */
     penalty += step_penalties[s->query->third_party_last][step];
     penalty = penalty < MAX_PENALTY ? penalty : MAX_PENALTY;
     len = s->any_name ? 0 : len < 255 ? len : 255;
-    return (uint64_t)penalty << 32 | (step & 1 && step < NI_STEP_VALUE) << 20 | len << NI_DETAIL_BITS |
-           ni_order_detail(order);
+    return (uint64_t)penalty << 32 | (uint32_t)later[step] << LATER_AT | len << NI_DETAIL_BITS | ni_order_detail(order);
 }
 
 /* What is known of a name before looking at its symbols. */
@@ -488,7 +585,8 @@ static bool scope_penalty(const search_t *s, uint32_t scope, uint32_t fragments,
     return true;
 }
 
-/* The symbols of one name go here before the collector, so that only the SAME_NAME best keep their place. */
+/* The symbols of one name go here before the collector, so that only the SAME_NAME best keep their
+ * place. */
 typedef struct {
     candidate_t best[SAME_NAME];
     int count;
@@ -510,10 +608,11 @@ static void keep_few(collector_t *c, int limit, name_best_t *few, candidate_t ca
     }
 }
 
-/* A group is sorted as the ranking wants it unless own code gets no preference. So when one of its symbols is not good
- * enough the rest need not be looked at. */
+/* A group is sorted as the ranking wants it unless own code gets no preference. So when one of its
+ * symbols is not good enough the rest need not be looked at. */
 static bool rest_is_worse(const search_t *s, const collector_t *c, const name_match_t *m, uint64_t rank) {
-    if (s->filter_files || m->in_scope || s->query->kinds || !s->query->third_party_last) {
+    if (s->filter_files || m->in_scope || s->query->kinds || !s->query->third_party_last ||
+        depends_on_kind(m->penalty)) {
         return false;
     }
     return !s->limit || (c->count == s->limit && rank > c->best[0].rank) ||
@@ -534,7 +633,7 @@ static void collect_group(search_t *s, collector_t *c, uint32_t name, uint32_t l
         }
         c->total++;
         bool repeat = meta & NI_META_REPEAT;
-        uint64_t rank = rank_of(s, penalty, ix->sym_order[i], len);
+        uint64_t rank = rank_of(s, penalty, ix->sym_order[i], ni_meta_kind(meta), len);
         if (rest_is_worse(s, c, m, rank)) {
             c->total += end - i - 1;
             break;
@@ -567,7 +666,8 @@ static bool only_count(search_t *s, const collector_t *c, uint32_t name, uint32_
         atomic_store_explicit(&s->bound, bound, memory_order_relaxed);
     }
     uint32_t least_len = s->any_name ? 0 : len - 1 < 255 ? len - 1 : 255;
-    return ((uint64_t)m->penalty << 32 | least_len << NI_DETAIL_BITS) > bound;
+    uint32_t least_penalty = depends_on_kind(m->penalty) ? 0 : m->penalty;
+    return ((uint64_t)least_penalty << 32 | least_len << NI_DETAIL_BITS) > bound;
 }
 
 static void collect_names(search_t *s, uint32_t first, uint32_t end, int worker) {

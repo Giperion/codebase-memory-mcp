@@ -20,17 +20,21 @@ typedef enum {
     CBM_SOURCE_OK = 0,
     CBM_SOURCE_UNREADABLE,
     CBM_SOURCE_TOO_LARGE,
+    CBM_SOURCE_NO_TEXT, /* many zero bytes */
     CBM_SOURCE_NO_MEMORY
 } cbm_source_status_t;
 
-/* `size` is the expected size, a hint. UTF-16 with a byte order mark is converted. */
+/* `size` is the expected size, a hint. UTF-16 is converted, also without a byte order mark. */
 cbm_source_status_t cbm_source_read(cbm_source_t *source, const wchar_t *path, uint64_t size);
+/* The same by the id of the file, which is much faster. `volume`: any open file or folder (a HANDLE) of the same
+ * volume. CBM_SOURCE_UNREADABLE does not mean much: not every file system can do it. */
+cbm_source_status_t cbm_source_read_id(cbm_source_t *source, void *volume, uint64_t id, uint64_t size);
 void cbm_source_free(cbm_source_t *source);
 const char *cbm_source_status_text(cbm_source_status_t status);
 
 /* Extensions with a scanner, those of the active user config included. NULL-terminated; free() the array. */
 const char **cbm_source_extensions(void);
-/* The module for a file: by its name, for ".inc" by the text. NULL if none is responsible. */
+/* The module for a file: by its name, for ".inc" and ".m" by the text. NULL if none is responsible. */
 const cbm_lang_module_t *cbm_source_lang(const char *path, const cbm_source_t *source);
 
 /* Runs lang->scan(). False if it crashed; the sink then holds nothing and is safe to use again. */

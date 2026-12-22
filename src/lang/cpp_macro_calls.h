@@ -177,8 +177,8 @@ static void report_member(scanner_t *s, const cpp_macro_t *row, const argument_t
     slice_t none = {0};
     if (a->name.len && !a->is_string) {
         int32_t index = add_symbol(s, (cbm_sym_kind_t)row->kind, a->name, none, row->flags | CBM_SYMF_VIA_MACRO);
-        if (index >= 0 && owner >= 0) {
-            s->sink->items[index].parent = owner;
+        if (owner >= 0) {
+            set_parent(s, index, owner);
         }
     }
 }
@@ -206,6 +206,20 @@ static void report_pairs(scanner_t *s, const cpp_macro_t *row, const token_t *gr
     }
 }
 
+/* TF_DEBUG_CODES(CODE_A, CODE_B) */
+static void report_each(scanner_t *s, const cpp_macro_t *row, const token_t *group) {
+    reader_t r = read_inside(s, group);
+    token_t t;
+    bool starts = true;
+    while (read_token(&r, &t)) {
+        argument_t a = {.name = token_text(s, &t)};
+        if (starts && t.kind == T_NAME) {
+            report_member(s, row, &a, -1);
+        }
+        starts = is_ch(&t, ',');
+    }
+}
+
 /* Reports the rows of a macro. Returns the first symbol, -1 if none; *last = the last one. */
 static int32_t report_rows(scanner_t *s, const cpp_macro_t *row, int rows, const token_t *group, int32_t *last) {
     int32_t first = -1;
@@ -217,6 +231,10 @@ static int32_t report_rows(scanner_t *s, const cpp_macro_t *row, int rows, const
         }
         if (row[i].arg == ARG_TUPLES) {
             report_tuples(s, &row[i], group, first);
+            continue;
+        }
+        if (row[i].arg == ARG_EACH) {
+            report_each(s, &row[i], group);
             continue;
         }
         if (row[i].arg == ARG_PAIRS) {
@@ -253,6 +271,27 @@ static void close_macro_scope(scanner_t *s) {
     }
 }
 
+/* Goes back to `p` inside the call that has just been skipped. Never twice to one position: a "#else" in the
+ * arguments brings back the state from before the call. The conditionals of the arguments will be read again. */
+static bool go_back(scanner_t *s, const char *p) {
+    uint32_t pos = offset_of(s, p);
+    uint32_t frames = s->st.group_frames;
+    if (pos <= s->entered || s->dead_frames || s->frames < frames || !spend(s, s->p - p)) {
+        return false;
+    }
+    if (s->frames > frames) {
+        const frame_t *f = &s->frame[frames];
+        s->save_top = f->save_top;
+        s->plain_c = f->plain_c;
+        s->mirror = f->mirror;
+        s->frames = frames;
+    }
+    s->entered = pos;
+    s->p = p;
+    s->line_start = starts_line(s, p);
+    return true;
+}
+
 /* EOS_STRUCT(Name, (int a; int b;)); EOS_ENUM(Name, A = 1, B): reads on inside the call. */
 static void enter_arguments(scanner_t *s, const cpp_macro_t *row, const token_t *call) {
     token_t group = *call;
@@ -264,11 +303,10 @@ static void enter_arguments(scanner_t *s, const cpp_macro_t *row, const token_t 
     bool ignored = false;
     const char *p = skip_space(s, r.p, &ignored);
     bool is_class = row->action == MA_CLASS_ARGS;
-    if (own < 0 || (is_class && *p != '(') || s->st.scopes == MAX_SCOPES) {
+    if (own < 0 || (is_class && *p != '(') || s->st.scopes == MAX_SCOPES || !go_back(s, p + is_class)) {
         new_declaration(s);
         return;
     }
-    s->p = p + is_class;
     s->st.is_typedef = false;
     const cbm_symbol_t *sym = &s->sink->items[own];
     open_class(s, is_class ? IN_CLASS : IN_ENUM, own, sym->name, sym->name_len, ')');
@@ -306,6 +344,93 @@ static bool only_prefixes(const scanner_t *s, uint32_t end) {
     return true;
 }
 
+/* ---- lists of unknown macros ---- */
+
+/* "Name" in "(Name)" or "(Name, ...)", nothing else. */
+static slice_t first_name(scanner_t *s, const token_t *group) {
+    reader_t r = read_inside(s, group);
+    token_t name;
+    token_t next;
+    slice_t none = {0};
+    bool single = read_token(&r, &name) && name.kind == T_NAME && (!read_token(&r, &next) || is_ch(&next, ','));
+    return single ? token_text(s, &name) : none;
+}
+
+static void report_listed(scanner_t *s, slice_t name) {
+    cbm_sym_kind_t kind = in_enum(s) ? CBM_SYM_ENUM_MEMBER : in_class(s) ? CBM_SYM_FIELD : CBM_SYM_VARIABLE;
+    slice_t none = {0};
+    int32_t index = add_symbol(s, kind, name, none, CBM_SYMF_DEFINITION | CBM_SYMF_VIA_MACRO);
+    set_end_line(s, index, line_at(s, name.pos));
+}
+
+/* FName, UObject, EKind, TArray, IThing, int32, size_t: the macro does something with a type that exists already. */
+static bool looks_like_type(slice_t name) {
+    const char *p = name.text;
+    bool engine_type = name.len > 2 && memchr("FUETI", p[0], 5) && is_upper(p[1]) && is_lower(p[2]);
+    const char *digits = p + (*p == 'u');
+    bool number = name.len > 4 && memcmp(digits, "int", 3) == 0 && is_digit(digits[3]);
+    return engine_type || number || ends_with(name, "_t") || (p[0] == '_' && p[1] == '_');
+}
+
+static bool is_repeated_name(const series_t *list, slice_t name) {
+    for (uint32_t i = 0; i < list->count && i < SERIES_MIN; i++) {
+        if (same_slice(name, list->names[i].text, list->names[i].len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Has this file declared one of the first names already? */
+static bool lists_known_names(scanner_t *s, const series_t *list) {
+    const cbm_sym_sink_t *sink = s->sink;
+    if (!spend(s, sink->count)) {
+        return true;
+    }
+    for (uint32_t i = 0; i < sink->count; i++) {
+        const cbm_symbol_t *sym = &sink->items[i];
+        for (uint32_t k = 0; sym->kind != CBM_SYM_MACRO && k < SERIES_MIN; k++) {
+            if (same_slice(list->names[k], sym->name, sym->name_len)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* A complete call of a macro that the table does not know. A list of such calls, each with another name in front,
+ * makes something of these names: enumerators, constants, members. */
+static void note_unknown_call(scanner_t *s, const token_t *macro, const token_t *group) {
+    series_t *list = &s->series;
+    slice_t text = token_text(s, macro);
+    slice_t name = first_name(s, group);
+    bool same = list->count && same_slice(text, list->macro.text, list->macro.len) && list->symbols == s->sink->count &&
+                list->scope == scope_symbol(s);
+    if (name.len && (looks_like_type(name) || (same && is_repeated_name(list, name)))) {
+        name.len = 0;
+    }
+    if (!same || !name.len) {
+        list->count = 0;
+        list->macro = text;
+        list->scope = scope_symbol(s);
+    }
+    if (name.len) {
+        if (list->count < SERIES_MIN) {
+            list->names[list->count] = name;
+        }
+        list->count++;
+        if (list->count == SERIES_MIN) {
+            list->known = cpp_macro_uses_names(text.text, text.len) || lists_known_names(s, list);
+            for (uint32_t i = 0; !list->known && i < SERIES_MIN; i++) {
+                report_listed(s, list->names[i]);
+            }
+        } else if (list->count > SERIES_MIN && !list->known) {
+            report_listed(s, name);
+        }
+    }
+    list->symbols = s->sink->count;
+}
+
 /* A call nobody knows, alone on its line: it is complete without a ';'. Or it is a type: LOCAL(void) <line> f(x); */
 static void drop_unknown_call(scanner_t *s, uint32_t macro) {
     bool new_line = false;
@@ -314,6 +439,7 @@ static void drop_unknown_call(scanner_t *s, uint32_t macro) {
     bool attribute = *next == '[' && next[1] == '[';
     if ((ends || (new_line && (attribute || !strchr("{:;=([,-)&*", *next)))) && only_prefixes(s, macro) &&
         !in_enum(s)) {
+        note_unknown_call(s, token(s, macro), token(s, macro + 1));
         s->st.count = 0;
         s->st.after_macro = true;
     }
@@ -452,7 +578,8 @@ static bool wraps_declarations(scanner_t *s, uint32_t macro, uint32_t *start) {
 /* Reads the argument of such a call as if the macro was not there. */
 static bool enter_wrapper(scanner_t *s, uint32_t macro) {
     uint32_t start = 0;
-    if (!only_prefixes(s, macro) || s->st.scopes == MAX_SCOPES || !wraps_declarations(s, macro, &start)) {
+    if (!only_prefixes(s, macro) || s->st.scopes == MAX_SCOPES || !wraps_declarations(s, macro, &start) ||
+        !go_back(s, s->src + start)) {
         return false;
     }
     const scope_t *outer = top_scope(s);
@@ -463,23 +590,25 @@ static bool enter_wrapper(scanner_t *s, uint32_t macro) {
         scope->non_public = outer->non_public;
     }
     new_declaration(s);
-    s->p = s->src + start;
     return true;
 }
 
-/* Two capital letters or '_' at the start: worth a look into the table. */
+/* Worth a look into the table: two capital letters or '_' at the start, and a '_' or no small letter in the name. */
 static bool may_be_macro(const scanner_t *s, const token_t *t) {
     const char *p = s->src + t->pos;
-    return t->kind == T_NAME && (is_upper(p[0]) || p[0] == '_') && (is_upper(p[1]) || p[1] == '_');
+    uint32_t len = t->end - t->pos;
+    if (is_lower(p[1])) {
+        return cpp_macro_is_mixed_case(p, len);
+    }
+    return (is_upper(p[0]) || p[0] == '_') && (is_upper(p[1]) || p[1] == '_') &&
+           ((t->flags & TF_CAPS) || memchr(p, '_', len));
 }
 
 /* The last two tokens are a name and its parentheses. */
 static void after_call(scanner_t *s) {
     uint32_t macro = s->st.count - 2;
     const token_t *t = token(s, macro);
-    bool caps = t->flags & TF_CAPS;
-    if (!may_be_macro(s, t) || !(caps || memchr(s->src + t->pos, '_', t->end - t->pos)) || s->st.has_equals ||
-        s->st.in_operator || s->st.quiet) {
+    if (!may_be_macro(s, t) || s->st.has_equals || s->st.in_operator || s->st.quiet) {
         return;
     }
     if (macro && (token(s, macro - 1)->kind == T_SCOPE || is_ch(token(s, macro - 1), '~'))) {
@@ -489,7 +618,7 @@ static void after_call(scanner_t *s) {
     const cpp_macro_t *row = cpp_macro_find(s->src + t->pos, t->end - t->pos, &rows);
     if (row) {
         apply_macro(s, row, rows, macro);
-    } else if (caps && !enter_wrapper(s, macro)) {
+    } else if ((t->flags & TF_CAPS) && !enter_wrapper(s, macro)) {
         drop_unknown_call(s, macro);
     }
 }

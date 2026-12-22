@@ -255,6 +255,7 @@ void cbm_name_builder_free(cbm_name_builder_t *b) {
     }
     free(b->shards);
     free(b->root);
+    free(b->project);
     free(b);
 }
 
@@ -326,6 +327,7 @@ bool cbm_name_builder_add(cbm_name_builder_t *b, int shard, const cbm_listed_fil
     }
     ni_new_file_t entry = {.size = file->size,
                            .mtime = file->mtime,
+                           .changed = file->changed,
                            .flags = file->flags,
                            .lang = (uint32_t)lang_id,
                            .first = s->symbol_count,
@@ -335,10 +337,16 @@ bool cbm_name_builder_add(cbm_name_builder_t *b, int shard, const cbm_listed_fil
 
 /* ---- reuse ---- */
 
+/* Which files belong to the game project is known at the end only, see cbm_name_builder_is_same(). */
+static bool same_marks(uint32_t a, uint32_t b) {
+    return ((a ^ b) & ~(uint32_t)CBM_FILEF_PROJECT) == 0;
+}
+
+/* UNKNOWN if the old index is damaged. */
 static uint32_t copy_name(ni_shard_t *s, const cbm_name_index_t *old, uint32_t name) {
     uint32_t len = 0;
-    const char *text = name < old->head->names ? ni_name(old, name, &len) : "";
-    return intern_name(s, text, len);
+    const char *text = name < old->head->names ? ni_name(old, name, &len) : NULL;
+    return text ? intern_name(s, text, len) : UNKNOWN;
 }
 
 static uint32_t copy_scope(ni_shard_t *s, const cbm_name_index_t *old, uint32_t scope) {
@@ -355,8 +363,9 @@ static uint32_t copy_scope(ni_shard_t *s, const cbm_name_index_t *old, uint32_t 
     return copy;
 }
 
-bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_index_t *old, const char *path) {
-    int32_t index = old && path ? ni_find_file(old, path) : NI_NONE;
+bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_index_t *old,
+                            const cbm_listed_file_t *listed) {
+    int32_t index = old && listed && listed->path ? ni_find_file(old, listed->path) : NI_NONE;
     if (index < 0) {
         return false;
     }
@@ -365,7 +374,7 @@ bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_ind
     if (file->first > symbols || file->count > symbols - file->first || file->lang >= old->head->langs) {
         return false;
     }
-    ni_shard_t *s = begin_file(b, shard, path, file->count);
+    ni_shard_t *s = begin_file(b, shard, listed->path, file->count);
     const ni_lang_t *lang = &old->langs[file->lang];
     int32_t lang_id = s ? intern_lang(b, lang->name, lang->separator) : NI_NONE;
     if (lang_id < 0) {
@@ -383,7 +392,11 @@ bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_ind
             scope = copy_scope(s, old, old_scope);
         }
         uint32_t meta = old->sym_meta[from];
-        s->symbols[s->symbol_count + i] = (ni_new_symbol_t){.name = copy_name(s, old, ni_name_of_symbol(old, from)),
+        uint32_t name = copy_name(s, old, ni_name_of_symbol(old, from));
+        if (name == UNKNOWN) {
+            return false;
+        }
+        s->symbols[s->symbol_count + i] = (ni_new_symbol_t){.name = name,
                                                             .scope = scope,
                                                             .line = old->sym_line[from],
                                                             .end_line = old->sym_end[from],
@@ -392,9 +405,28 @@ bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_ind
     }
     ni_new_file_t entry = {.size = file->size,
                            .mtime = file->mtime,
-                           .flags = file->flags,
+                           .changed = file->changed,
+                           .flags = listed->flags,
                            .lang = (uint32_t)lang_id,
                            .first = s->symbol_count,
                            .count = file->count};
-    return end_file(s, entry, path);
+    s->taken_over += same_marks(file->flags, listed->flags) && strcmp(ni_file_path(old, index), listed->path) == 0;
+    return end_file(s, entry, listed->path);
+}
+
+bool cbm_name_builder_set_project(cbm_name_builder_t *b, const char *folder) {
+    free(b->project);
+    b->project = folder ? _strdup(*folder ? folder : ".") : NULL;
+    return b->project || !folder;
+}
+
+bool cbm_name_builder_is_same(const cbm_name_builder_t *b, const cbm_name_index_t *old) {
+    uint64_t files = 0;
+    uint64_t taken_over = 0;
+    for (int i = 0; i < b->shard_count; i++) {
+        files += b->shards[i].file_count;
+        taken_over += b->shards[i].taken_over;
+    }
+    return old && taken_over == files && files == old->head->files && strcmp(b->root, old->root) == 0 &&
+           strcmp(b->project ? b->project : "", old->project) == 0;
 }

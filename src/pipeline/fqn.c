@@ -325,6 +325,12 @@ static bool path_is_root_syntax(const char *path) {
     return true;
 }
 
+/* A text without a separator is a name, even if a folder of that name is in the current directory:
+ * "--name proj" must not become the path of ./proj. */
+static bool looks_like_path(const char *text) {
+    return strpbrk(text, "/\\:") || strcmp(text, ".") == 0 || strcmp(text, "..") == 0;
+}
+
 char *cbm_project_name_from_path(const char *abs_path) {
     if (!abs_path || !abs_path[0]) {
         return strdup("root");
@@ -337,7 +343,7 @@ char *cbm_project_name_from_path(const char *abs_path) {
     const char *name_path = abs_path;
     /* Wide-path canonicalization — the ANSI _access/_fullpath pair corrupted
      * CJK paths on CJK-locale Windows (#973). */
-    if (cbm_canonical_path(abs_path, real, sizeof(real))) {
+    if (looks_like_path(abs_path) && cbm_canonical_path(abs_path, real, sizeof(real))) {
         cbm_normalize_path_sep(real);
         name_path = real;
     }

@@ -42,9 +42,11 @@ static inline slice_t token_text(const scanner_t *s, const token_t *t) {
     return slice(s, t->pos, t->end);
 }
 
+/* Looks at the start of the token only: every branch of a conditional may ask again. */
 static bool contains(const scanner_t *s, const token_t *t, const char *word) {
+    enum { FAR_ENOUGH = 4096 };
     size_t len = strlen(word);
-    const char *end = s->src + t->end;
+    const char *end = s->src + (t->end - t->pos < FAR_ENOUGH ? t->end : t->pos + FAR_ENOUGH);
     for (const char *p = s->src + t->pos; (p = find_char(p, end, word[0])) < end; p++) {
         if ((size_t)(end - p) >= len && memcmp(p, word, len) == 0) {
             return true;
@@ -216,9 +218,8 @@ static int32_t report(scanner_t *s, const decl_t *d, cbm_sym_kind_t kind, slice_
         while (i > 0 && s->scopes[i - 1].kind != IN_NAMESPACE) {
             i--;
         }
-        cbm_symbol_t *sym = &s->sink->items[index];
-        sym->parent = i ? s->scopes[i - 1].parent : -1;
-        sym->flags &= (uint16_t)~CBM_SYMF_NON_PUBLIC;
+        set_parent(s, index, i ? s->scopes[i - 1].parent : -1);
+        s->sink->items[index].flags &= (uint16_t)~CBM_SYMF_NON_PUBLIC;
     }
     return index;
 }
@@ -991,6 +992,10 @@ static void parse_declarators(scanner_t *s, decl_t *d, uint32_t i) {
             break;
         case T_NUMBER:
             return;
+        case T_SQUARES:
+            n.has_before = false; /* ALIGN_16 int16 A1[4]: no macro stands in front of the bracket */
+            i++;
+            break;
         default:
             i++;
         }
@@ -1070,6 +1075,8 @@ static void parse_last_lines(scanner_t *s) {
     }
 }
 
+static void note_unknown_call(scanner_t *s, const token_t *macro, const token_t *group);
+
 static void parse_declaration(scanner_t *s, end_t end) {
     decl_t d = {0, end, false, false, s->st.is_typedef, false, false, -1};
     slice_t none = {0};
@@ -1112,8 +1119,13 @@ static void parse_declaration(scanner_t *s, end_t end) {
             uint32_t before = s->sink->count;
             parse_declarators(s, &d, i);
             bool known = s->repeated >= 0; /* reported by an earlier branch: X() : #if A a(1) #else a(2) #endif { } */
-            if (end == END_BODY && s->sink->count == before && !known && !s->st.quiet) {
+            if (s->sink->count != before) {
+                return;
+            }
+            if (end == END_BODY && !known && !s->st.quiet) {
                 parse_last_lines(s);
+            } else if (end != END_BODY && s->st.count == 2 && t->kind == T_NAME && name->kind == T_PARENS) {
+                note_unknown_call(s, t, name); /* ITEM(Red, 1); */
             }
         }
     }
@@ -1125,6 +1137,7 @@ static void parse_enumerator(scanner_t *s) {
     d.unnamed = -1;
     uint32_t i = skip_specifiers(s, &d, 0);
     while (token(s, i)->kind == T_NAME && token(s, i + 1)->kind == T_PARENS) {
+        note_unknown_call(s, token(s, i), token(s, i + 1));
         i = skip_specifiers(s, &d, i + 2);
     }
     while (is_caps_name(token(s, i)) && token(s, i + 1)->kind == T_NAME && !is_caps_name(token(s, i + 1))) {

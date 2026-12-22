@@ -3,6 +3,8 @@
 
 #include "lang/cpp_internal.h"
 
+#include <time.h>
+
 enum { OUT_SIZE = 16384, PADDING = 32 };
 
 static cbm_sym_sink_t sink;
@@ -108,6 +110,8 @@ TEST(cpp_scan_members) {
          "class A|method A::A|method A::A|method A::~A|method A::operator==|method A::operator bool|"
          "method A::operator const T*|method A::operator()|method A::operator new|method A::operator=|"
          "method A::operator\"\"_x");
+    SAME("struct A { bool a : 1 { false }, b : 2 {1}; int c : W {1}; int d; };",
+         "struct A|field A::a|field A::b|field A::c|field A::d");
     SAME("struct A { int a : 3, b : 4; int c[3][4], *d; void (*cb)(int, void (*)(int)); int (A::*mp)(int) = 0;\n"
          "TMap<K, TArray<V>> m; static constexpr bool v = Same<A, B, C>::value; std::atomic<int> n{0}; auto l = [](int "
          "q) { return q; }; };",
@@ -239,6 +243,36 @@ TEST(cpp_scan_class_named_by_macro) {
     PASS();
 }
 
+TEST(cpp_scan_split_words_and_digraphs) {
+    SAME("int fo\\\no_bar;\n#define FO\\\r\nO 1\nvoid de\\\nf() { }\nint after;",
+         "variable foo_bar|macro FOO|function def|variable after");
+    ASSERT_EQ(find("def")->line, 5);
+    SAME("%:define A 1\nint a<:3:>;\nstruct S <% int b; void f() <% if (x) <% \"%>\"; %> %> TFoo<::Bar> c; %>;\nint "
+         "after;",
+         "macro A|variable a|struct S|field S::b|method S::f|field S::c|variable after");
+    ASSERT_EQ(find("after")->line, 4);
+    PASS();
+}
+
+/* "override" and "final" are keywords only behind a function or the head of a class. */
+TEST(cpp_scan_contextual_keywords) {
+    SAME("class override : public B { int x; }; class final { int y; }; struct G final : A { void f() override { } };",
+         "class override|field override::x|class final|field final::y|struct G|method G::f");
+    SAME("struct F { int final; bool override = true; void final(X& a); void g() final; int h() const override = 0; };",
+         "struct F|field F::final|field F::override|method F::final|method F::g|method F::h");
+    ASSERT_EQ(flags_of("g"), CBM_SYMF_VIRTUAL);
+    PASS();
+}
+
+TEST(cpp_scan_cpp_part_of_a_c_file) {
+    SAME_C("#ifdef __cplusplus\nnamespace N { class A { virtual void f(); }; }\n#endif\nint class;\n"
+           "#ifndef __cplusplus\nint new;\n#else\nclass B { };\n#endif\n"
+           "#if defined(__cplusplus) && __cplusplus >= 201103L\nclass C { };\n#else\nint delete;\n#endif\nint virtual;",
+           "namespace N|class N::A|method N::A::f|variable class|variable new|class B|class C|variable delete|"
+           "variable virtual");
+    PASS();
+}
+
 /* ---- Unreal Engine ---- */
 
 TEST(cpp_scan_reflection_markup) {
@@ -256,7 +290,53 @@ TEST(cpp_scan_reflection_markup) {
     PASS();
 }
 
+/* What only the header tool reads is marked: the real type is elsewhere. */
+TEST(cpp_scan_mirrors) {
+    SAME("#if !CPP //noexport class\nUSTRUCT(noexport)\nstruct FVector { double X; };\n#endif\nstruct A { };\n"
+         "#if CPP\nstruct B { };\n#else\nstruct C { };\n#endif\n#if CPP && WITH_EDITOR\nstruct D { };\n#else\n"
+         "struct E { };\n#endif\nUSTRUCT(noexport)\nstruct F { };",
+         "struct FVector|field FVector::X|struct A|struct B|struct C|struct D|struct E|struct F");
+    ASSERT_EQ(flags_of("FVector"), CBM_SYMF_DEFINITION | CBM_SYMF_REFLECTED | CBM_SYMF_MIRROR);
+    ASSERT_EQ(flags_of("X"), CBM_SYMF_DEFINITION | CBM_SYMF_MIRROR);
+    ASSERT_EQ(flags_of("C"), CBM_SYMF_DEFINITION | CBM_SYMF_MIRROR);
+    ASSERT_EQ(flags_of("A") | flags_of("B") | flags_of("D") | flags_of("E"), CBM_SYMF_DEFINITION);
+    ASSERT_EQ(flags_of("F"), CBM_SYMF_DEFINITION | CBM_SYMF_REFLECTED); /* compiled: the only definition */
+    PASS();
+}
+
+/* A list of calls of one unknown macro, each with another name in front, declares the names. */
+TEST(cpp_scan_lists_of_unknown_macros) {
+    SAME("ITEM(Red, 1)\nITEM(Green, 2)\n/* x */\nITEM(Blue)\nITEM(Black, 4);\nint after;",
+         "variable Red|variable Green|variable Blue|variable Black|variable after");
+    ASSERT_EQ(flags_of("Red"), CBM_SYMF_DEFINITION | CBM_SYMF_VIA_MACRO);
+    ASSERT_EQ(find("Blue")->line, 4);
+    SAME("enum E { ITEM(A) ITEM(B)\nITEM(C) Last }; struct S { ITEM(X, 1); ITEM(Y, 2); ITEM(Z, 3); };",
+         "enum E|enum_member E::A|enum_member E::B|enum_member E::C|enum_member E::Last|struct S|field S::X|field "
+         "S::Y|field S::Z");
+    SAME("ITEM(A)\nITEM(B)\nint a;\nITEM(C)\nITEM(D)", "variable a");     /* too few in a row */
+    SAME("SET(A, 1)\nSET(A, 2)\nSET(A, 3)\nSET(B, 1)", "");               /* always the same name */
+    SAME("DO(FName)\nDO(int32)\nDO(EKind)\nDO(size_t)\nDO(UObject)", ""); /* types that exist already */
+    SAME("IMPLEMENT_X(A)\nIMPLEMENT_X(B)\nIMPLEMENT_X(C)", "");
+    SAME("ITEM(A)\nITEM(B)\nITEM(C)\nNAME_OF(A)\nNAME_OF(B)\nNAME_OF(C)", "variable A|variable B|variable C");
+    PASS();
+}
+
+TEST(cpp_scan_lists_of_known_macros) {
+    SAME(
+        "UE5_MAIN_VERSION(First, 0)\nREGISTER_UNICODE_BLOCK_RANGE(0x0000, 0x001f, Control, \"a\", \"b\")\n"
+        "SHOWFLAG_FIXED_IN_SHIPPING(1, Tonemapper, SFG_X, NSLOCTEXT(\"a\", \"b\", \"c\"))\nUE_DEFINE_INPUT_KEY(Pad_X)\n"
+        "SHADER_COMPILER_FLAGS_ENTRY(PreferFlow)\nDEFINE_CONTROL_CHANNEL_MESSAGE(Hello, 0, uint8);\n"
+        "ColorConstant(Khaki, 1, 2, 3);\nstruct S { STEAM_CALLBACK(S, OnJoin, Join_t, Member); };\n"
+        "TF_DEBUG_CODES(\n CODE_A, // x\n CODE_B\n);",
+        "enum_member First|enum_member Control|field Tonemapper|variable Pad_X|enum_member CFLAG_PreferFlow|"
+        "enum_member NMT_Hello|function Khaki3f|function Khaki3b|struct S|method S::OnJoin|enum_member CODE_A|"
+        "enum_member CODE_B");
+    PASS();
+}
+
 TEST(cpp_scan_unknown_macros_in_declarations) {
+    SAME("struct K { my_ALIGN int16x A1[4]; int B[2] ALIGNED; FThing C GUARDED; };",
+         "struct K|field K::A1|field K::B|field K::C");
     SAME("PRAGMA_DISABLE\nclass X_API A { A(); };\nPRAGMA_ENABLE\nUNKNOWN(x)\nint a;\nUNKNOWN_TYPE(x) b;\nint c "
          "GUARDED_BY(m);\nX_API const FName NAME_A(\"a\");\nvoid f() UNKNOWN(1);\nQ_OBJECT\nint d MACRO;",
          "class A|method A::A|variable a|variable b|variable c|variable NAME_A|function f|variable d");
@@ -359,6 +439,84 @@ TEST(cpp_scan_recovers) {
     PASS();
 }
 
+/* Code that is just being typed must not hide the rest of the file. */
+TEST(cpp_scan_survives_typing) {
+    /* A bracket or a string that is not closed yet. */
+    SAME("class A {\n  void New(const FStr\n  void Old(int a);\n#if X\n  int m;\n#endif\n};\nint after;",
+         "class A|method A::New|method A::Old|field A::m|variable after");
+    SAME("  int f(int a,\n#include \"a.h\"\n#define M 1\nclass B { int m; };", "function f|macro M|class B|field B::m");
+    SAME("  Call(TEXT(\"abc);\n#if X\nint a;\n#endif\nvoid f() { }", "variable a|function f");
+    SAME("  UPROPERTY(EditAnywhere,\n  int Count;\n  struct S { int x; };", "variable Count|struct S|field S::x");
+    SAME("void f(int a {\n  int local;\n}\nint after;", "function f|variable after");
+    /* A class without its end: what stands beside it is no member. */
+    SAME("namespace N\n{\nclass New : public B\n{\npublic:\n  void Run(int a,\n\nUCLASS()\nclass Old\n{\n  int m;\n};\n"
+         "void Old::f() { }\n}\nint after;",
+         "namespace N|class N::New|method N::New::Run|class N::Old|field N::Old::m|method N::Old::f|variable after");
+    SAME("enum E {\n  One,\n  Two\nclass C { };", "enum E|enum_member E::One|enum_member E::Two|class C");
+    /* A ';' or a brace is missing. */
+    SAME("class A\nnamespace N { int a; }", "class A|namespace N|variable N::a");
+    SAME("class A\nclass B { int m; };", "class A|class B|field B::m");
+    SAME("namespace A::B\ntemplate<class T>\nclass C { int m; };\n}\nint after;",
+         "namespace A|namespace A::B|class A::B::C|field A::B::C::m|variable after");
+    SAME("using namespace X\nclass B { int m; };", "class B|field B::m");
+    SAME("{\nclass B { int m; };\n}\nint after;", "class B|field B::m|variable after");
+    /* Sound code is read as before. */
+    SAME("MACRO(a,\nint b)\nPACK(\nstruct S { int x; }\n);\nint after;", "struct S|field S::x|variable after");
+    PASS();
+}
+
+/* Half-edited code in macro arguments: an "#else" there brought back the state from before the call, for ever. */
+TEST(cpp_scan_ends) {
+    SAME("EOS_ENUM(EKind,\n#if A\n  One = 1,\n#else\n  Two = 2\n#endif\n);\nclass After {};",
+         "enum EKind|enum_member EKind::One|enum_member EKind::Two|class After");
+    SAME("EOS_ENUM(EKind,\n#if A\n  One = 1,\n#else\n  Two = 2\n);\nclass After {};",
+         "enum EKind|enum_member EKind::One|enum_member EKind::Two|class After");
+    static const char *const sources[] = {
+        "EOS_ENUM(d\n#if,k\n#el\n",
+        "TF(f{}(){({}}\n#if\n;#endif\n#if\n#endif\n#el\n",
+        "DEPRECATED0(t t(\n#el\n)\r#if\n",
+        "#if\ntypedef TE(Y\n#el\n;)#endif\n#if\n",
+        "EOS_ENUM(\n#ifT,}\n#el\n",
+        "#if\nEOS_ENUM({}k,a\n#el\n}#endif\n#if\n",
+        "UM(e();(\n#el\n)\n#if\n",
+        "//\n#if\n_X(class{namespace{\n\n;\n#el\nfriend operator(}\n#endif", /* gave a symbol a later one as parent */
+    };
+    for (size_t i = 0; i < sizeof sources / sizeof sources[0]; i++) {
+        ASSERT_NOT_NULL(outline(sources[i]));
+        for (uint32_t k = 0; k < sink.count; k++) {
+            ASSERT_LT(sink.items[k].parent, (int32_t)k);
+        }
+    }
+    PASS();
+}
+
+/* 1 MB of each took from 13 seconds to minutes when the text was read again and again. */
+TEST(cpp_scan_takes_linear_time) {
+    enum { SIZE = 1 << 20, LIMIT_MS = 3000 };
+    static const char *const sources[][2] = {
+        {"A(", "\n aR\"(\n#elif B\n)EOS_STRUCT(A,("}, {"enum E {\n", "EOS_STRUCT(A,(\nint a\n)"},
+        {"", "PACK(int a;\n#define X(a) a\n"},        {"DECLARE_DELEGATE(a\n#if A\n", ")\n#elif B\n"},
+        {"", "ITEM(a,1)ITEM(b,1)ITEM(c,1);int x;"},   {"@interface Q\n", "-R\"()A"},
+        {"", "class A {\nint f(int a,\n#if A\n"},
+    };
+    char *source = calloc(1, SIZE + PADDING);
+    ASSERT_NOT_NULL(source);
+    for (size_t i = 0; i < sizeof sources / sizeof sources[0]; i++) {
+        size_t first = strlen(sources[i][0]);
+        size_t len = strlen(sources[i][1]);
+        memcpy(source, sources[i][0], first);
+        for (size_t at = first; at < SIZE; at++) {
+            source[at] = sources[i][1][(at - first) % len];
+        }
+        cbm_sym_sink_reset(&sink);
+        clock_t start = clock();
+        cbm_lang_for_path("a.h")->scan("a.h", source, SIZE, &sink);
+        ASSERT_LT((clock() - start) * 1000 / CLOCKS_PER_SEC, LIMIT_MS);
+    }
+    free(source);
+    PASS();
+}
+
 TEST(cpp_scan_never_leaves_the_text) {
     static const char source[] =
         "#if A\nclass X : Y {\n#else\nclass X {\n#endif\n int m = R\"(x)\"; UPROPERTY(a) TMap<A, B> c; };\n"
@@ -408,6 +566,9 @@ TEST(cpp_scan_positions) {
 TEST(lang_module_for_path) {
     ASSERT_STR_EQ(cbm_lang_for_path("x/Foo.CPP")->name, "c++");
     ASSERT_NOT_NULL(cbm_lang_for_path("Map.h.inl"));
+    ASSERT_NOT_NULL(cbm_lang_for_path("App.mm"));
+    ASSERT_NOT_NULL(cbm_lang_for_path("Solver.ispc"));
+    ASSERT_NULL(cbm_lang_for_path("a.inc")); /* the text decides: see cbm_source_lang */
     ASSERT_NULL(cbm_lang_for_path("a.h/readme"));
     ASSERT_NULL(cbm_lang_for_path("a.py"));
     PASS();
@@ -427,14 +588,23 @@ SUITE(cpp_scan) {
     RUN_TEST(cpp_scan_plain_c);
     RUN_TEST(cpp_scan_macros);
     RUN_TEST(cpp_scan_branches);
+    RUN_TEST(cpp_scan_split_words_and_digraphs);
+    RUN_TEST(cpp_scan_contextual_keywords);
+    RUN_TEST(cpp_scan_cpp_part_of_a_c_file);
     RUN_TEST(cpp_scan_class_named_by_macro);
     RUN_TEST(cpp_scan_reflection_markup);
+    RUN_TEST(cpp_scan_mirrors);
+    RUN_TEST(cpp_scan_lists_of_unknown_macros);
+    RUN_TEST(cpp_scan_lists_of_known_macros);
     RUN_TEST(cpp_scan_unknown_macros_in_declarations);
     RUN_TEST(cpp_scan_delegates);
     RUN_TEST(cpp_scan_named_by_macro);
     RUN_TEST(cpp_scan_macro_scopes);
     RUN_TEST(cpp_scan_tests);
     RUN_TEST(cpp_scan_recovers);
+    RUN_TEST(cpp_scan_survives_typing);
+    RUN_TEST(cpp_scan_ends);
+    RUN_TEST(cpp_scan_takes_linear_time);
     RUN_TEST(cpp_scan_never_leaves_the_text);
     RUN_TEST(cpp_scan_positions);
     RUN_TEST(lang_module_for_path);

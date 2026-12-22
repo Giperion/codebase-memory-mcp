@@ -48,7 +48,7 @@ codebase-memory-mcp config reset auto_index
 |---|---|---|
 | `CBM_CACHE_DIR` | see above | Cache directory. |
 | `CBM_ALLOWED_ROOT` | unset | Only index paths inside this directory. |
-| `CBM_WORKERS` | number of logical cores | Indexing threads; `1` indexes sequentially. |
+| `CBM_WORKERS` | number of logical cores | Indexing threads; `1` indexes sequentially. Files are read for names by 16 at most unless this is set: more wait for each other in Windows. |
 | `CBM_MAX_FILE_BYTES` | 512 MiB | Larger source files are reported as skipped. |
 | `CBM_MEM_BUDGET_MB` | 25% to 50% of the RAM | Memory budget of one process. |
 | `CBM_INDEX_WORKER_TIMEOUT_S` | 900 | Stop an index worker that logs no progress for this long; it starts again without the file it was busy with. |

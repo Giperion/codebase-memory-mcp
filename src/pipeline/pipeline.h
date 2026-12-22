@@ -204,6 +204,7 @@ char *cbm_pipeline_resolve_relative_import(const char *source_rel, const char *m
 
 /* Derive project name from an absolute path.
  * Replaces / and : with -, collapses --, trims leading -.
+ * A text without a separator is taken as a name, not as a folder of the current directory.
  * Caller must free() the returned string. */
 char *cbm_project_name_from_path(const char *abs_path);
 

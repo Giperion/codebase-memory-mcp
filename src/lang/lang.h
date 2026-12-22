@@ -41,7 +41,8 @@ enum {
     CBM_SYMF_STATIC = 1u << 6,
     CBM_SYMF_VIRTUAL = 1u << 7,
     CBM_SYMF_TEMPLATE = 1u << 8,
-    CBM_SYMF_NON_PUBLIC = 1u << 9 /* private or protected member */
+    CBM_SYMF_NON_PUBLIC = 1u << 9, /* private or protected member */
+    CBM_SYMF_MIRROR = 1u << 10     /* read by a code generator only and never compiled: a copy of the real thing */
 };
 
 typedef struct {

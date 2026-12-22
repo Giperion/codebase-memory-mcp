@@ -18,23 +18,32 @@ typedef enum {
     CBM_THIRD_PARTY_NONE
 } cbm_third_party_t;
 
-typedef struct {
-    const char *root;
-    const char *const *extensions; /* wanted extensions with the dot, lower case, NULL-terminated */
-    const char *uproject; /* path of the game project whose plugins count, absolute or relative to root; NULL = none */
-    bool find_uproject;   /* without `uproject`: take the only one below root that is no template, sample or tool */
-    cbm_third_party_t third_party;
-    int threads; /* 0 = automatic */
-} cbm_file_list_opts_t;
-
 enum { CBM_FILEF_THIRD_PARTY = 1u << 0, CBM_FILEF_PLUGIN = 1u << 1, CBM_FILEF_PROJECT = 1u << 2 /* game project */ };
 
 typedef struct {
     const char *path; /* relative to root, forward slashes, UTF-8 */
     uint64_t size;
-    uint64_t mtime; /* FILETIME */
-    uint32_t flags; /* CBM_FILEF_* */
+    uint64_t mtime;   /* FILETIME */
+    uint32_t flags;   /* CBM_FILEF_* */
+    uint64_t changed; /* FILETIME of the last change of any kind; also moves when a program sets `mtime` back */
+    uint64_t id;      /* for OpenFileById(); 0 = unknown */
+    bool early;       /* was passed to on_files() */
 } cbm_listed_file_t;
+
+typedef struct {
+    const char *root;
+    const char *const *extensions; /* wanted extensions with the dot, lower case, NULL-terminated */
+    const char *const *own_code;   /* those of them not wanted in third-party folders unless `third_party` is all */
+    const char *uproject; /* path of the game project whose plugins count, absolute or relative to root; NULL = none */
+    bool find_uproject;   /* without `uproject`: take the only one below root that is no template, sample or tool */
+    cbm_third_party_t third_party;
+    int threads; /* 0 = automatic */
+    /* Called by several threads while the listing runs, once per folder, with files that will be in the list for
+     * certain: not those of plugins and third-party code that may turn out to be unused. Their flags lack
+     * CBM_FILEF_PROJECT. The paths stay valid as long as the list. */
+    void (*on_files)(void *context, const cbm_listed_file_t *files, size_t count);
+    void *on_files_context;
+} cbm_file_list_opts_t;
 
 typedef struct {
     const char *path;
@@ -51,7 +60,8 @@ typedef struct {
     size_t unused_plugin_files;      /* wanted files left out because their plugin is not used */
     size_t unused_third_party_files; /* the same for third party */
     const char *uproject;            /* the project that was used, absolute; NULL if none */
-    char **enabled_plugins;          /* names; NULL without a .uproject */
+    const char *project_dir; /* its folder, relative to root, "" for root itself; NULL if it is not below root */
+    char **enabled_plugins;  /* names; NULL without a .uproject */
     size_t enabled_plugin_count;
     char *warnings; /* text for the user, NULL if none: missing plugins, unreadable folders */
     void *memory;

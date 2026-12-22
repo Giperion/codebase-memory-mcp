@@ -13,17 +13,21 @@
 #define NI_MAGIC 0x31584449454D414Eull /* "NAMEIDX1" */
 
 enum {
-    NI_VERSION = 2, /* raise it with every change of the layout, of the name order or of cbm_name_letters() */
+    /* Raise it with every change of the layout, of the name order, of cbm_name_letters() or of what
+     * the scanners report: unchanged files are never scanned again. */
+    NI_VERSION = 4,
     NI_MAX_NAME = 4096,
     NI_MAX_DEPTH = 200, /* deeper scopes are attached here: only broken code gets there */
     NI_ALIGN = 64,
     NI_NONE = -1
 };
 
-/* Names are sorted by length, then case-insensitively, then by bytes. So a name needs no offset, and an exact name is
- * found by bisection. The symbols of one name are a group, best first, forward declarations last. */
+/* Names are sorted by length, then case-insensitively, then by bytes. So a name needs no offset,
+ * and an exact name is found by bisection. The symbols of one name are a group, best first, forward
+ * declarations last. */
 typedef enum {
-    NI_ROOT = 0,  /* char[]: the root folder */
+    NI_ROOT = 0,  /* char[]: the root folder, then the folder of the game project below it; "" if
+                     there is none */
     NI_LANGS,     /* ni_lang_t[] */
     NI_LENGTHS,   /* ni_length_t[]: one per length that occurs, plus an end marker */
     NI_LETTERS,   /* uint64_t[names]: cbm_name_letters() */
@@ -53,6 +57,8 @@ typedef struct {
     uint32_t version, sections;
     uint64_t file_size;
     uint64_t checksum; /* over this header and the sections up to NI_LENGTHS */
+    uint64_t body;     /* the same for the rest of the file: only checked before the data is copied to a
+                          new index */
     uint32_t names, scopes, symbols, files, langs, lengths;
     ni_span_t span[NI_SECTION_COUNT];
 } ni_header_t;
@@ -72,13 +78,14 @@ typedef struct {
 } ni_scope_t;
 
 typedef struct {
-    uint64_t size, mtime, path;
+    uint64_t size, mtime, changed, path;
     uint32_t flags, lang, first, count; /* first, count: in NI_FILE_SYMS */
 } ni_file_t;
 
 struct cbm_name_index {
     const ni_header_t *head;
     const char *root;
+    const char *project; /* folder below the root, "." for the root itself, "" for none */
     const ni_lang_t *langs;
     const ni_length_t *lengths;
     const uint64_t *letters;
@@ -102,31 +109,32 @@ static inline uint32_t ni_meta_kind(uint32_t meta) {
 }
 #define NI_META_REPEAT (1u << 31) /* the same name was listed twice already in this scope and file */
 
-/* ---- the part of the ranking that does not depend on the query, most important first ----
- * step:   3 bits, NI_STEP_*
- * detail: fine 3 bits: types, then aliases, macros, functions, constructors, values, namespaces
- *         fame 3 bits: how often the type, or the type a member belongs to, is declared forward; that is a good
- *                      measure of how central it is: UWorld and AActor beat test helpers with a method of that name
- *         size 2 bits: lines of a type; a stand-in of ten lines is not the TArray that was meant
- *         origin 2 bits: game project, engine, its editor and developer modules, plugin
- * Tests, samples and stand-alone programs count as third party here: they repeat names of the real code. */
+/* ---- the part of the ranking that does not depend on the query, see name_rank.h ---- */
 typedef enum {
     NI_STEP_DEFINITION = 0,
     NI_STEP_DECLARATION,
-    NI_STEP_THIRD_PARTY, /* definition; the next one is the declaration */
-    NI_STEP_VALUE = 4,   /* constructors, fields, variables, enum members, and namespaces */
+    NI_STEP_HIDDEN, /* types nobody else can use, code for other platforms */
+    NI_STEP_THIRD_PARTY,
+    NI_STEP_THIRD_PARTY_DECLARATION,
+    NI_STEP_MIRROR, /* CBM_SYMF_MIRROR */
+    NI_STEP_VALUE,  /* constructors, fields, variables, enum members, and namespaces */
     NI_STEP_THIRD_PARTY_VALUE,
     NI_STEP_FORWARD,
-    NI_STEP_THIRD_PARTY_FORWARD
+    NI_STEP_THIRD_PARTY_FORWARD,
+    NI_STEP_COUNT
 } ni_step_t;
-enum { NI_DETAIL_BITS = 10 };
+enum { NI_DETAIL_BITS = 12 };
 
 static inline uint32_t ni_order_step(uint32_t order) {
-    return order >> NI_DETAIL_BITS & 7;
+    return order >> NI_DETAIL_BITS;
 }
 static inline uint32_t ni_order_detail(uint32_t order) {
     return order & ((1u << NI_DETAIL_BITS) - 1);
 }
+/* A type that hundreds of files declare forward: UWorld, AActor. */
+bool ni_order_is_famous_type(uint32_t order);
+/* A member function, or a helper that no header offers. */
+bool ni_order_is_minor_function(uint32_t order, uint32_t kind);
 
 /* ---- access that is safe with any file content ---- */
 static inline uint32_t ni_find_length(const cbm_name_index_t *ix, uint32_t name) {
@@ -169,7 +177,10 @@ int32_t ni_find_file(const cbm_name_index_t *ix, const char *path);
 const char *ni_file_path(const cbm_name_index_t *ix, uint32_t file);
 int ni_compare_folded(const char *a, size_t a_len, const char *b, size_t b_len); /* then by bytes */
 uint64_t ni_checksum(const ni_header_t *head, const char *base);
+uint64_t ni_body_checksum(const ni_header_t *head, const char *base);
 bool ni_publish(const char *path, const void *data, uint64_t size); /* writes the file and replaces `path` */
+/* The whole file with a zero behind it; free() it. Does not disturb ni_publish(). */
+char *ni_read_file(const char *path, size_t *size);
 
 /* ---- the builder ---- */
 typedef struct {
@@ -190,10 +201,10 @@ typedef struct {
 
 typedef struct {
     const char *path;
-    uint64_t size, mtime;
+    uint64_t size, mtime, changed;
     uint32_t flags, lang, first, count;
-    uint8_t origin; /* for the ranking, see name_write.c */
-    bool aside;
+    uint8_t place, origin; /* for the ranking, see name_rank.h */
+    bool aside, foreign;   /* foreign: for another platform or for ISPC */
 } ni_new_file_t;
 
 typedef struct {
@@ -207,6 +218,7 @@ typedef struct {
     uint32_t name_count, name_cap, name_slot_count;
     uint32_t scope_count, scope_cap, scope_slot_count;
     uint32_t symbol_count, symbol_cap, file_count, file_cap, own_cap, inner_cap;
+    uint32_t taken_over; /* files with the same data as in the old index */
     bool failed;
 } ni_shard_t;
 
@@ -215,7 +227,7 @@ enum { NI_MAX_LANGS = 32 };
 struct cbm_name_builder {
     ni_shard_t *shards;
     int shard_count;
-    char *root;
+    char *root, *project;
     SRWLOCK lang_lock;
     ni_lang_t langs[NI_MAX_LANGS];
     uint32_t lang_count;

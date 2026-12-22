@@ -40,7 +40,10 @@ static void scan_cpp(const char *path, const char *source, size_t len, cbm_sym_s
     }
 }
 
-static const char *const extensions[] = {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp",  ".tpp",
-                                         ".c", ".cc", ".cpp", ".cxx", ".ixx", ".cppm", NULL};
+/* ISPC kernels are close enough to C, and C++ calls their exported functions by name. ".m" and ".mm" are Objective-C
+ * (cpp_objc.h). ".inc" is missing because only the text tells its language. */
+static const char *const extensions[] = {".h",    ".hh",  ".hpp", ".hxx",  ".hpp11", ".inl", ".ipp",
+                                         ".tpp",  ".tcc", ".c",   ".cc",   ".cpp",   ".cxx", ".ixx",
+                                         ".cppm", ".m",   ".mm",  ".ispc", ".isph",  NULL};
 
 const cbm_lang_module_t cbm_lang_cpp = {"c++", extensions, "::", scan_cpp};

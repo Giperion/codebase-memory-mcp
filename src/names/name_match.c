@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* A match behind the prefix letter costs 1. */
 enum { GAP_NEXT_WORD = 1, GAP_IN_WORD = 2, GAP_LATER_WORD = 3, NOT_FIRST_WORD = 2, LEVELS_BACK = 3 };
 
 static bool is_upper(char c) {
@@ -34,6 +35,22 @@ uint64_t cbm_name_letters(const char *text, size_t len) {
     return bits;
 }
 
+/* In UTF-8 the small letters are as long as the capitals: 0xC3 is Latin-1, 0xD0 and 0xD1 are Cyrillic. */
+static void fold_wide(const char *text, size_t len, char *out) {
+    memmove(out, text, len);
+    for (size_t i = 0; i + 1 < len; i++) {
+        uint8_t lead = (uint8_t)text[i];
+        uint8_t next = (uint8_t)text[i + 1];
+        if (lead == 0xC3 && next >= 0x80 && next <= 0x9E && next != 0x97) {
+            out[i + 1] = (char)(next + 0x20);
+        } else if (lead == 0xD0 && next >= 0x80 && next < 0xB0) {
+            out[i] = (char)(next >= 0x90 && next < 0xA0 ? 0xD0 : 0xD1);
+            out[i + 1] = (char)(next < 0x90 ? next + 0x10 : next < 0xA0 ? next + 0x20 : next - 0x20);
+        }
+        i += lead >= 0xC0;
+    }
+}
+
 bool cbm_name_pattern_init(cbm_name_pattern_t *pattern, const char *text, size_t len) {
     *pattern = (cbm_name_pattern_t){.text = text, .len = (uint32_t)len, .lower = malloc(len + 1)};
     if (!pattern->lower) {
@@ -42,6 +59,14 @@ bool cbm_name_pattern_init(cbm_name_pattern_t *pattern, const char *text, size_t
     for (size_t i = 0; i < len; i++) {
         pattern->lower[i] = cbm_name_lower(text[i]);
         pattern->has_upper |= is_upper(text[i]);
+        pattern->wide |= (text[i] & 0x80) != 0;
+    }
+    if (pattern->wide) {
+        fold_wide(text, len, pattern->lower);
+        for (size_t i = 0; i < len; i++) {
+            pattern->has_upper |= pattern->lower[i] != text[i];
+            pattern->lower[i] = cbm_name_lower(pattern->lower[i]);
+        }
     }
     pattern->lower[len] = 0;
     pattern->letters = cbm_name_letters(text, len);
@@ -154,12 +179,12 @@ static uint32_t abbreviation_cost(const uint64_t *found, uint32_t count, const n
     for (int i = 0; i <= LEVELS_BACK; i++) {
         memset(reached[i], 0, count * sizeof(reached[i][0]));
     }
-    for (uint32_t cost = 0; cost < CBM_NM_MAX_COST; cost++) {
+    for (uint32_t cost = found[0] & 1 ? 0 : found[0] & n->first ? 1 : NOT_FIRST_WORD; cost < CBM_NM_MAX_COST; cost++) {
         uint64_t *now = reached[cost & LEVELS_BACK];
         const uint64_t *less1 = reached[(cost - GAP_NEXT_WORD) & LEVELS_BACK];
         const uint64_t *less2 = reached[(cost - GAP_IN_WORD) & LEVELS_BACK];
         const uint64_t *less3 = reached[(cost - GAP_LATER_WORD) & LEVELS_BACK];
-        uint64_t before = now[0] = found[0] & (cost >= NOT_FIRST_WORD ? n->starts : n->first);
+        uint64_t before = now[0] = found[0] & (cost >= NOT_FIRST_WORD ? n->starts : cost ? n->first : 1);
         for (uint32_t i = 1; i < count; i++) {
             uint64_t reach = before << 1;
             reach |= next_word(less1[i - 1], n->starts, n->all);
@@ -209,7 +234,7 @@ static bool all_initials(const uint64_t *found, uint32_t count, const name_bits_
 }
 
 uint8_t cbm_name_match(const cbm_name_pattern_t *p, const char *name, uint32_t len) {
-    if (len > 64) {
+    if (len > 64 || p->wide) {
         return cbm_name_match_slow(p, name, len);
     }
     if (p->len > len || p->len == 0) {
@@ -276,7 +301,7 @@ static bool has_in_order(const cbm_name_pattern_t *p, const char *name, uint32_t
     for (uint32_t k = 0; k < len && i < p->len; k++) {
         i += cbm_name_lower(name[k]) == p->lower[i];
     }
-    return i == p->len;
+    return i == p->len || p->wide;
 }
 
 static uint8_t slow_part_at(const cbm_name_pattern_t *p, const slow_name_t *n, uint32_t at) {
@@ -326,7 +351,7 @@ static uint32_t slow_cost(const cbm_name_pattern_t *p, slow_name_t *n, bool word
     uint16_t *next = n->rows[1];
     for (uint32_t k = 0; k < n->len; k++) {
         bool can_start = words_only ? k <= n->prefix : n->starts[k];
-        cost[k] = n->lower[k] == p->lower[0] && can_start ? (k <= n->prefix ? 0 : NOT_FIRST_WORD) : NO_COST;
+        cost[k] = n->lower[k] == p->lower[0] && can_start ? (k <= n->prefix ? k : NOT_FIRST_WORD) : NO_COST;
     }
     for (uint32_t i = 1; i < p->len; i++) {
         slow_step(n, p->lower[i], words_only, cost, next);
@@ -384,8 +409,12 @@ uint8_t cbm_name_match_slow(const cbm_name_pattern_t *p, const char *name, uint3
     uint16_t *rows = (uint16_t *)memory;
     slow_name_t n = {name, memory + 4 * len, (bool *)memory + 5 * len, {rows, rows + len}, len, 0};
     n.prefix = cbm_name_prefix_len(name, len);
+    memcpy(n.lower, name, len);
+    if (p->wide) {
+        fold_wide(name, len, n.lower);
+    }
     for (uint32_t i = 0; i < len; i++) {
-        n.lower[i] = cbm_name_lower(name[i]);
+        n.lower[i] = cbm_name_lower(n.lower[i]);
         n.starts[i] = starts_word(name, i, len, n.prefix);
     }
     uint8_t penalty = slow_match(p, &n);

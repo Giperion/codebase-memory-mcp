@@ -14,21 +14,30 @@ cbm_name_builder_t *cbm_name_builder_new(int shards, const char *root);
 /* Copies what it needs; the sink can be reset afterwards. */
 bool cbm_name_builder_add(cbm_name_builder_t *b, int shard, const cbm_listed_file_t *file,
                           const cbm_lang_module_t *lang, const cbm_symbol_t *symbols, uint32_t count);
-/* Takes over an unchanged file from the previous index without scanning it again. */
-bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_index_t *old, const char *path);
+/* Takes over the symbols of a file from the previous index without scanning it again; its marks (project, plugin, third
+ * party) are the new ones. */
+bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_index_t *old,
+                            const cbm_listed_file_t *file);
+/* The folder of the game project, relative to the root: all files below it get CBM_FILEF_PROJECT. NULL = none. */
+bool cbm_name_builder_set_project(cbm_name_builder_t *b, const char *folder);
+/* True if the new index would say the same as the old one. */
+bool cbm_name_builder_is_same(const cbm_name_builder_t *b, const cbm_name_index_t *old);
 /* Writes a temporary file next to `path` and renames it over `path`; readers of the old file are not disturbed. */
 bool cbm_name_builder_finish(cbm_name_builder_t *b, const char *path);
 void cbm_name_builder_free(cbm_name_builder_t *b);
 
 /* ---- reading ---- */
 cbm_name_index_t *cbm_name_index_open(const char *path); /* NULL if missing, damaged or of another version */
+/* Reads the whole file and compares its checksum. Opening does not, for the sake of the searches; so check an index
+ * before its data goes on into a new one. */
+bool cbm_name_index_verify(const cbm_name_index_t *ix);
 void cbm_name_index_close(cbm_name_index_t *ix);
 /* Deletes the file even while other processes have it open; they keep what they see. True if there is none. */
 bool cbm_name_index_delete(const char *path);
 size_t cbm_name_index_symbol_count(const cbm_name_index_t *ix);
 size_t cbm_name_index_file_count(const cbm_name_index_t *ix);
-/* True if the index has the file with the same size and time. */
-bool cbm_name_index_file_current(const cbm_name_index_t *ix, const char *path, uint64_t size, uint64_t mtime);
+/* True if the index has the file with the same size and times. */
+bool cbm_name_index_file_current(const cbm_name_index_t *ix, const cbm_listed_file_t *file);
 
 typedef struct {
     const char *text;        /* fragment: "TaskGr", "gtwrld", "FTaskGraph::Wait", "array" */

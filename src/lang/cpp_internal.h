@@ -59,7 +59,8 @@ enum {
     ARG_NONE = 101,
     /* Members of the symbol of the first row: */
     ARG_TUPLES = 102, /* the name in every "(type, name, ...)" */
-    ARG_PAIRS = 103   /* every second argument from number `qual` on: "type, name, type, name" */
+    ARG_PAIRS = 103,  /* every second argument from number `qual` on: "type, name, type, name" */
+    ARG_EACH = 104    /* all of them, without a symbol around: "name, name, name" */
 };
 
 /* One row of the macro table. Rows with equal patterns stand together and all of them apply. */
@@ -76,6 +77,15 @@ typedef struct {
 
 /* First row for the macro, NULL if the table does not know it. `*rows` = number of rows that apply. */
 const cpp_macro_t *cpp_macro_find(const char *text, uint32_t len, int *rows);
+
+/* An unknown macro whose name says that its arguments exist already: IMPLEMENT_..., REGISTER_..., MOCK_... */
+bool cpp_macro_uses_names(const char *text, uint32_t len);
+
+/* The table knows the name although it is not written in capital letters. */
+bool cpp_macro_is_mixed_case(const char *text, uint32_t len);
+
+/* 0 where a code generator reads the source instead of a compiler: "#if !CPP" */
+extern const char cpp_compiled_macro[];
 
 /* Builds the lookup tables once; safe from any thread. */
 void cpp_tables_init(void);

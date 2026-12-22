@@ -65,6 +65,9 @@ static const token_t *last_token(const scanner_t *s) {
 
 #include "lang/cpp_objc.h"
 
+static void pop_scope(scanner_t *s);
+#include "lang/cpp_repair.h"
+
 /* ---- brackets ---- */
 
 static void close_group(scanner_t *s, const char *end) {
@@ -93,8 +96,9 @@ static void close_group(scanner_t *s, const char *end) {
 /* The bracket is never closed. Goes on at the first ';' in it. */
 static void abandon_group(scanner_t *s, const char *p) {
     uint32_t recover = s->st.recover;
+    s->broken = true;
     if (recover && recover != UINT32_MAX) {
-        s->budget -= p - (s->src + recover);
+        spend(s, p - (s->src + recover));
         p = s->src + recover;
     }
     close_group(s, p);
@@ -155,9 +159,11 @@ static void skip_group(scanner_t *s) {
 
 static void open_group(scanner_t *s, char open) {
     state_t *st = &s->st;
+    const char *bracket = s->p;
     bool attribute = open == '[' && s->p[1] == '[';
     const token_t *t = push_token(s, open == '(' ? T_PARENS : attribute ? T_ATTRIBUTE : T_SQUARES, s->p, s->p + 1);
     st->group = t ? (int32_t)st->count - 1 : -1;
+    st->group_frames = s->frames;
     st->mode = IN_GROUP;
     st->open = open;
     st->close = open == '(' ? ')' : ']';
@@ -165,7 +171,15 @@ static void open_group(scanner_t *s, char open) {
     st->braces = 0;
     st->recover = 0;
     s->p++;
-    skip_group(s);
+    if (!s->recovering || is_closed(s, bracket)) {
+        skip_group(s);
+        return;
+    }
+    close_group(s, behind_open_bracket(s, bracket));
+    if (st->count && (is_name_start(*s->p) || *s->p == '#')) {
+        finish_lost(s);
+    }
+    s->line_start = starts_line(s, s->p);
 }
 
 /* ---- bodies and initialisers ---- */
@@ -335,7 +349,7 @@ static void open_type(scanner_t *s, uint32_t key, const head_t *h, decl_t *d) {
     new_declaration(s);
 }
 
-/* "namespace A::B {" gives a symbol for each part and one scope. */
+/* "namespace A::B {" gives a symbol for each part and one scope. s->p is at the brace, or where it is missing. */
 static void open_namespace(scanner_t *s, uint32_t key) {
     int32_t outer = scope_symbol(s);
     int32_t own = -1;
@@ -352,13 +366,13 @@ static void open_namespace(scanner_t *s, uint32_t key) {
         }
         int32_t index = add_symbol(s, CBM_SYM_NAMESPACE, token_text(s, t), none, CBM_SYMF_DEFINITION);
         if (index >= 0) {
-            s->sink->items[index].parent = own >= 0 ? own : outer;
+            set_parent(s, index, own >= 0 ? own : outer);
             own = index;
         }
     }
     scope_t *scope = push_scope(s, IN_NAMESPACE, own, '}');
     scope->indent = s->recovering ? line_indent(s, s->p) : 0;
-    s->p++;
+    s->p += *s->p == '{';
     new_declaration(s);
 }
 
@@ -443,6 +457,13 @@ static void open_brace(scanner_t *s) {
         start_braces(s);
         return;
     }
+    if (!st->count && !in_class(s) && st->scopes < MAX_SCOPES && holds_declarations(s)) {
+        s->broken = true; /* its head is missing: "namespace X" or "class X" */
+        if (s->recovering) {
+            open_transparent(s);
+            return;
+        }
+    }
     if (!st->count || st->scopes == MAX_SCOPES) {
         start_body(s, -1, -1);
         return;
@@ -483,8 +504,9 @@ static void open_brace(scanner_t *s) {
         open_type(s, st->count - 2, &h, &d);
     } else if (is_namespace_macro(s)) {
         open_transparent(s);
-    } else if (st->count > 1 && (last->kind == T_NAME || last->kind == T_SQUARES || last->kind == T_ANGLES)) {
-        start_braces(s); /* int Count{0}; */
+    } else if (st->count > 1 &&
+               (last->kind == T_NAME || last->kind == T_SQUARES || last->kind == T_ANGLES || last->kind == T_NUMBER)) {
+        start_braces(s); /* int Count{0}; bool bBit : 1 {false}; */
     } else {
         start_body(s, -1, -1);
     }
@@ -578,10 +600,30 @@ static void close_paren(scanner_t *s) {
 /* A line starts with a word that cannot continue the declaration before it: that one lacks its ';'. */
 static void separate_line(scanner_t *s, cpp_kw_t kw) {
     const state_t *st = &s->st;
-    if (!s->line_start || !st->count || !(st->has_group || st->has_equals) || st->angles || st->quiet) {
+    if (!s->line_start || !st->count || st->angles || st->quiet) {
         return;
     }
     const token_t *last = last_token(s);
+    if (last->kind == T_NAME && !s->plain_c) {
+        uint32_t at = st->count - 2;
+        while (at > 1 && at < st->count && token(s, at)->kind == T_SCOPE) {
+            at -= 2; /* A::B */
+        }
+        const token_t *key = token(s, at);
+        bool head = is_kw(key, KW_NAMESPACE) && !is_kw(token(s, at - 1), KW_USING);
+        if (is_type_key(key) || is_kw(key, KW_NAMESPACE)) { /* class X <line end> class Y { */
+            if (head && s->recovering && st->scopes < MAX_SCOPES) {
+                open_namespace(s, at); /* its brace is missing */
+            } else {
+                finish_lost(s);
+            }
+            s->broken |= head;
+            return;
+        }
+    }
+    if (!st->has_group && !st->has_equals) {
+        return;
+    }
     bool complete = last->kind == T_PARENS || last->kind == T_NAME || last->kind == T_NUMBER ||
                     last->kind == T_SQUARES || last->kind == T_BRACES || is_kw(last, KW_TRAIL) || is_kw(last, KW_CV);
     if (complete && !is_kw(token(s, 0), KW_REQUIRES) && !(s->plain_c && kw != KW_TYPEDEF)) {
@@ -685,6 +727,25 @@ static bool is_string_prefix(const char *p, size_t len) {
                         (len == 2 && p[0] == 'u' && p[1] == '8'));
 }
 
+/* "override" and "final" are ordinary names where they cannot end a function or the head of a class. */
+static RARE bool is_ordinary_name(scanner_t *s, const char *end) {
+    const state_t *st = &s->st;
+    const token_t *last = last_token(s);
+    bool ignored = false;
+    if (st->angles || in_enum(s) || *skip_space(s, end, &ignored) == '(' || is_type_key(last)) {
+        return !st->angles;
+    }
+    if (st->has_group || !st->count || is_caps_name(last)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < st->count; i++) {
+        if (is_type_key(token(s, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static inline void read_word(scanner_t *s) {
     const char *p = s->p;
     block_t v = load_block(p);
@@ -699,11 +760,18 @@ static inline void read_word(scanner_t *s) {
         end = name_end(p + STRIDE, s->end);
         caps = is_caps(p, (uint32_t)(end - p));
     }
+    if (*end == '\\') { /* it may go on in the next line; a keyword is not expected to */
+        end = word_end(s, p, s->end);
+        caps = is_caps(p, (uint32_t)(end - p));
+    }
     if ((*end == '"' || *end == '\'') && is_string_prefix(p, (size_t)(end - p))) {
         s->p = end; /* the quote is read next */
         return;
     }
     cpp_kw_t kw = caps && *p != '_' ? KW_NONE : cpp_keyword(p, (uint32_t)(end - p), s->plain_c);
+    if (kw == KW_TRAIL && is_ordinary_name(s, end)) {
+        kw = KW_NONE;
+    }
     if (kw != KW_NONE && read_keyword(s, kw, p, end)) {
         return;
     }
@@ -740,12 +808,26 @@ static bool is_less_than(const char *p) {
     return p[-1] == ' ' && (p[-2] == ')' || (p[1] == ' ' && is_digit(p[2])));
 }
 
+/* "<%", "<:" but not "<::", "%:": the source is read again with these replaced. */
+static bool is_digraph(const char *p) {
+    return p[0] == '<' ? p[1] == '%' || (p[1] == ':' && p[2] != ':') : p[0] == '%' && p[1] == ':';
+}
+
+static void stop_for_digraphs(scanner_t *s) {
+    s->digraphs = true;
+    s->p = s->end;
+}
+
 static void read_less(scanner_t *s) {
     state_t *st = &s->st;
     char next = s->p[1];
     if (st->angles) {
         st->angles += next != '<' && next != '=' && !is_less_than(s->p);
         s->p += next == '<' || next == '=' ? 2 : 1;
+        return;
+    }
+    if (is_digraph(s->p) && !s->translated) {
+        stop_for_digraphs(s);
         return;
     }
     const token_t *last = last_token(s);
@@ -918,6 +1000,13 @@ static void read_character(scanner_t *s) {
     case '\\':
         s->p++;
         break;
+    case '%':
+        if (s->line_start && is_digraph(s->p) && !s->translated) {
+            stop_for_digraphs(s);
+            break;
+        }
+        push_punct(s, c, 1);
+        break;
     default:
         push_punct(s, c, 1);
     }
@@ -933,6 +1022,9 @@ static void read_declarations(scanner_t *s) {
         }
         char c = *s->p;
         if (is_name_start(c)) {
+            if (s->recovering && s->line_start && (!s->st.count || in_enum(s))) {
+                end_open_types(s);
+            }
             read_word(s);
         } else if (is_digit(c)) {
             read_number(s);
@@ -956,6 +1048,7 @@ static void read_all(scanner_t *s) {
         }
     }
     if (s->st.mode == IN_GROUP) {
+        s->broken = true;
         close_group(s, s->end);
     }
     if (s->st.mode != IN_DECLARATION) {
@@ -983,7 +1076,7 @@ static void remove_unnamed(cbm_sym_sink_t *sink, uint32_t first) {
     for (uint32_t i = first; i < sink->count; i++) {
         cbm_symbol_t sym = items[i];
         if (sym.parent >= (int32_t)first) {
-            sym.parent = moved[(uint32_t)sym.parent - first]; /* parents always come before their members */
+            sym.parent = sym.parent < (int32_t)i ? moved[(uint32_t)sym.parent - first] : -1;
         }
         moved[i - first] = sym.name_len ? (int32_t)kept : sym.parent;
         if (sym.name_len) {
@@ -1015,32 +1108,71 @@ static bool has_extension(const char *path, const char *ext) {
     return len >= n && _stricmp(path + len - n, ext) == 0;
 }
 
-bool CPP_SCAN(const char *path, const char *source, size_t len, cbm_sym_sink_t *sink, bool recover) {
-    enum { MIN_BUDGET = 1 << 16 };
-    scanner_t *s = get_scanner(sink);
-    if (!s) {
-        return true;
+/* A copy of the source with "{ " for "<%" and so on: every position stays the same. */
+static RARE const char *translate_digraphs(scanner_t *s) {
+    enum { PADDING = 32 };
+    static const char digraphs[] = "<%{%>}<:[:>]%:#";
+    size_t len = (size_t)(s->end - s->src);
+    const char *copy = cbm_sym_sink_text(s->sink, s->src, len + PADDING);
+    if (!copy) {
+        return NULL;
     }
+    s->src = copy;
+    s->end = copy + len;
+    s->unclosed_raw = 0;
+    for (const char *p = copy; p < s->end;) {
+        if (*p == '"' || *p == '\'' || *p == '/') {
+            p = skip_literal_or_comment(s, p);
+            continue;
+        }
+        for (const char *d = digraphs; *d; d += 3) {
+            if (p[0] == d[0] && p[1] == d[1] && !(d[1] == ':' && p[2] == ':')) {
+                char *out = (char *)(uintptr_t)p;
+                out[0] = d[2];
+                out[1] = ' ';
+                p++;
+                break;
+            }
+        }
+        p++;
+    }
+    return copy;
+}
+
+static bool scan_text(scanner_t *s, const char *path, const char *source, size_t len, cbm_sym_sink_t *sink,
+                      bool recover, bool translated) {
+    enum { MIN_BUDGET = 1 << 16, READINGS = 8 };
     memset((char *)s + offsetof(scanner_t, path), 0, offsetof(scanner_t, tokens) - offsetof(scanner_t, path));
     s->path = path;
     s->src = s->p = source;
     s->end = source + len;
     s->sink = sink;
     s->recovering = recover;
+    s->translated = translated;
     s->plain_c = path && strlen(path) > 2 && strcmp(path + strlen(path) - 2, ".c") == 0;
     s->header = !path || !(s->plain_c || has_extension(path, ".cpp") || has_extension(path, ".cc") ||
                            has_extension(path, ".cxx"));
     s->line = 1;
     s->line_start = true;
-    s->budget = (int64_t)len * 2 + MIN_BUDGET;
+    s->budget = (int64_t)len * READINGS + MIN_BUDGET;
     if (len >= 3 && memcmp(source, "\xEF\xBB\xBF", 3) == 0) {
         s->p += 3;
     }
     uint32_t first = sink->count;
     new_declaration(s);
     read_all(s);
+    if (s->digraphs) {
+        sink->count = first;
+        source = translate_digraphs(s);
+        return !source || scan_text(s, path, source, len, sink, recover, true);
+    }
     if (s->unnamed) {
         remove_unnamed(sink, first);
     }
     return !s->broken;
+}
+
+bool CPP_SCAN(const char *path, const char *source, size_t len, cbm_sym_sink_t *sink, bool recover) {
+    scanner_t *s = get_scanner(sink);
+    return !s || scan_text(s, path, source, len, sink, recover, false);
 }

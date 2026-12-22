@@ -3,9 +3,9 @@
 #include "discover/discover.h"
 #include "discover/ue_project.h"
 #include "foundation/arena.h"
-#include "foundation/compat_thread.h"
 #include "foundation/platform.h"
 #include "foundation/win_utf8.h"
+#include "names/pool.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -15,7 +15,7 @@
 int cbm_gitignore_match_result(const cbm_gitignore_t *gi, const char *rel_path, bool is_dir);
 
 /* More threads only queue up in the file system: measured on 45 000 folders. */
-enum { MAX_WALKERS = 8, READ_BUFFER = 64 * 1024, MAX_EXTENSIONS = 256 };
+enum { MAX_WALKERS = 16, READ_BUFFER = 64 * 1024, MAX_EXTENSIONS = 256 };
 
 typedef enum {
     DIR_THIRD_PARTY = 1 << 0,
@@ -41,16 +41,18 @@ typedef struct dir dir_t;
 typedef struct {
     const char *path; /* relative to the root of the tree */
     const char *name; /* the end of `path` */
-    uint64_t size;
-    uint64_t mtime;
-    dir_t *dir; /* NULL for a file */
+    uint64_t size, mtime, changed;
+    uint64_t id; /* of the file system; 0 = unknown */
+    dir_t *dir;  /* NULL for a file */
     bool wanted;
+    bool early;
     bool descriptor;
 } entry_t;
 
 struct dir {
     const char *path;
     size_t path_len;
+    uint64_t id;
     entry_t *entries; /* sorted so that a walk in this order is sorted by path */
     size_t count;
     const ignore_t *ignore;
@@ -69,6 +71,8 @@ typedef struct {
     size_t stack_count, stack_cap;
     entry_t *found;
     size_t found_count, found_cap;
+    cbm_listed_file_t *early;
+    size_t early_cap;
     char *buffer;
     wchar_t *wide_path;
     ignore_t *ignores;
@@ -83,13 +87,18 @@ typedef struct {
 typedef struct {
     const char *root; /* absolute, forward slashes, no slash at the end */
     wchar_t *wide_root;
-    const char *const *extensions;
+    HANDLE volume;        /* the open root folder: tells OpenFileById() which volume is meant */
+    volatile LONG no_ids; /* the file system does not know ids, or cannot open by id */
+    const char *const *extensions, *const *own_code;
     size_t extension_lens[MAX_EXTENSIONS];
     size_t extension_count;
     const char *keep; /* folder of the chosen project, relative: neither it nor its parents are left out */
     const cbm_gitignore_t *cbmignore;
     walker_t *walkers;
     int walker_count;
+    void (*on_files)(void *context, const cbm_listed_file_t *files, size_t count);
+    void *on_files_context;
+    uint32_t uncertain; /* files in folders with these flags may be left out later */
     dir_t *top;
     volatile LONG64 pending; /* folders waiting or being read */
 } tree_t;
@@ -313,15 +322,22 @@ static bool is_wanted(const tree_t *tree, const char *name, size_t len) {
     return false;
 }
 
+/* An extension that only counts in the own code? */
+static bool is_foreign(const tree_t *tree, const dir_t *dir, const char *name) {
+    const char *dot =
+        tree->own_code && (dir->flags & (DIR_THIRD_PARTY | DIR_KEPT)) == DIR_THIRD_PARTY ? strrchr(name, '.') : NULL;
+    return dot && in_list(dot, tree->own_code);
+}
+
 static void leave_out(walker_t *w, const char *path, const char *reason) {
     w->failed |= !add_string(&w->left_out, path) || !add_string(&w->left_out, reason);
 }
 
 static void take_item(const tree_t *tree, walker_t *w, const dir_t *dir, const FILE_FULL_DIR_INFO *item,
-                      siblings_t *beside) {
+                      const wchar_t *wide_name, uint64_t id, siblings_t *beside) {
     enum { MAX_NAME_BYTES = 1024 }; /* 255 characters of up to 3 bytes */
     char name[MAX_NAME_BYTES];
-    size_t len = to_utf8(item->FileName, item->FileNameLength / sizeof(wchar_t), name, sizeof(name));
+    size_t len = to_utf8(wide_name, item->FileNameLength / sizeof(wchar_t), name, sizeof(name));
     bool link = (item->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(item->EaSize);
     if (!len || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
         return;
@@ -338,6 +354,10 @@ static void take_item(const tree_t *tree, walker_t *w, const dir_t *dir, const F
         leave_out(w, path, "generated");
         return;
     }
+    if (path && wanted && is_foreign(tree, dir, name)) {
+        leave_out(w, path, "third_party");
+        return;
+    }
     entry_t *entry = path ? add_entry(w) : NULL;
     if (!entry) {
         w->failed = true;
@@ -347,6 +367,8 @@ static void take_item(const tree_t *tree, walker_t *w, const dir_t *dir, const F
     entry->name = path + strlen(path) - len;
     entry->size = (uint64_t)item->EndOfFile.QuadPart;
     entry->mtime = (uint64_t)item->LastWriteTime.QuadPart;
+    entry->changed = (uint64_t)item->ChangeTime.QuadPart;
+    entry->id = id;
     entry->wanted = wanted;
     entry->descriptor = descriptor;
     if (is_dir) {
@@ -355,7 +377,18 @@ static void take_item(const tree_t *tree, walker_t *w, const dir_t *dir, const F
     }
 }
 
-static HANDLE open_dir(const tree_t *tree, walker_t *w, const dir_t *dir) {
+enum { SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
+
+/* Twice as fast as by path: Windows need not look up every folder on the way. */
+static HANDLE open_by_id(const tree_t *tree, const dir_t *dir) {
+    FILE_ID_DESCRIPTOR id = {.dwSize = sizeof(id), .Type = FileIdType, .FileId.QuadPart = (LONGLONG)dir->id};
+    if (!dir->id || tree->no_ids || tree->volume == INVALID_HANDLE_VALUE) {
+        return INVALID_HANDLE_VALUE;
+    }
+    return OpenFileById(tree->volume, &id, FILE_LIST_DIRECTORY, SHARE_ALL, NULL, FILE_FLAG_BACKUP_SEMANTICS);
+}
+
+static HANDLE open_by_path(const tree_t *tree, walker_t *w, const dir_t *dir) {
     enum { MAX_WIDE_PATH = 32767 };
     size_t root_len = wcslen(tree->wide_root);
     if (!w->wide_path) {
@@ -371,8 +404,19 @@ static HANDLE open_dir(const tree_t *tree, walker_t *w, const dir_t *dir) {
     int len = dir->path_len ? MultiByteToWideChar(CP_UTF8, 0, dir->path, (int)dir->path_len, rest, room) : 0;
     rest[len] = L'\0';
     cbm_win_path_normalize_wide_separators(rest);
-    return CreateFileW(w->wide_path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    return CreateFileW(w->wide_path, FILE_LIST_DIRECTORY, SHARE_ALL, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+                       NULL);
+}
+
+static HANDLE open_dir(tree_t *tree, walker_t *w, const dir_t *dir) {
+    HANDLE handle = open_by_id(tree, dir);
+    if (handle == INVALID_HANDLE_VALUE) {
+        handle = open_by_path(tree, w, dir);
+        if (handle != INVALID_HANDLE_VALUE && dir->id) {
+            InterlockedExchange(&tree->no_ids, 1);
+        }
+    }
+    return handle;
 }
 
 static void note_problem(walker_t *w, const dir_t *dir, DWORD error) {
@@ -383,19 +427,37 @@ static void note_problem(walker_t *w, const dir_t *dir, DWORD error) {
     }
 }
 
-static siblings_t read_items(const tree_t *tree, walker_t *w, const dir_t *dir) {
+/* The next entries of a folder. Not every file system can tell their ids: then without. */
+static bool read_buffer(tree_t *tree, walker_t *w, HANDLE handle, bool *with_ids) {
+    if (*with_ids) {
+        if (GetFileInformationByHandleEx(handle, FileIdBothDirectoryInfo, w->buffer, READ_BUFFER)) {
+            return true;
+        }
+        if (GetLastError() == ERROR_NO_MORE_FILES) {
+            return false;
+        }
+        *with_ids = false;
+        InterlockedExchange(&tree->no_ids, 1);
+    }
+    return GetFileInformationByHandleEx(handle, FileFullDirectoryInfo, w->buffer, READ_BUFFER);
+}
+
+static siblings_t read_items(tree_t *tree, walker_t *w, const dir_t *dir) {
     siblings_t beside = {0};
+    bool with_ids = !tree->no_ids;
     HANDLE handle = open_dir(tree, w, dir);
     if (handle == INVALID_HANDLE_VALUE) {
         note_problem(w, dir, GetLastError());
         w->failed |= dir == tree->top;
         return beside;
     }
-    while (GetFileInformationByHandleEx(handle, FileFullDirectoryInfo, w->buffer, READ_BUFFER)) {
+    while (read_buffer(tree, w, handle, &with_ids)) {
         const char *at = w->buffer;
         for (;;) {
-            const FILE_FULL_DIR_INFO *item = (const void *)at;
-            take_item(tree, w, dir, item, &beside);
+            const FILE_FULL_DIR_INFO *item = (const void *)at; /* the other structure begins with the same fields */
+            const FILE_ID_BOTH_DIR_INFO *more = (const void *)at;
+            take_item(tree, w, dir, item, with_ids ? more->FileName : item->FileName,
+                      with_ids ? (uint64_t)more->FileId.QuadPart : 0, &beside);
             if (!item->NextEntryOffset) {
                 break;
             }
@@ -492,11 +554,53 @@ static void update_from_siblings(const tree_t *tree, walker_t *w, dir_t *dir, co
 static void init_subdir(dir_t *sub, const dir_t *parent, const entry_t *entry) {
     size_t name_len = strlen(entry->name);
     sub->path = entry->path;
+    sub->id = entry->id;
     sub->path_len = (size_t)(entry->name - entry->path) + name_len;
     sub->ignore = parent->ignore;
     sub->flags = parent->flags & DIR_INHERITED;
     if (cbm_is_third_party_name(entry->name, name_len)) {
         sub->flags |= DIR_THIRD_PARTY;
+    }
+}
+
+static uint32_t file_flags(uint32_t dir_flags) {
+    return (dir_flags & DIR_THIRD_PARTY ? CBM_FILEF_THIRD_PARTY : 0) | (dir_flags & DIR_PLUGIN ? CBM_FILEF_PLUGIN : 0) |
+           (dir_flags & DIR_PROJECT ? CBM_FILEF_PROJECT : 0);
+}
+
+static cbm_listed_file_t listed_file(const tree_t *tree, const entry_t *entry, uint32_t dir_flags) {
+    return (cbm_listed_file_t){.path = entry->path,
+                               .size = entry->size,
+                               .mtime = entry->mtime,
+                               .changed = entry->changed,
+                               .flags = file_flags(dir_flags),
+                               .id = tree->no_ids ? 0 : entry->id,
+                               .early = entry->early};
+}
+
+/* May the files of this folder be left out after the walk? */
+static bool is_certain(uint32_t dir_flags, uint32_t uncertain) {
+    return (dir_flags & DIR_KEPT) || !(dir_flags & uncertain);
+}
+
+static void pass_on_files(const tree_t *tree, walker_t *w, const dir_t *dir) {
+    if (!tree->on_files || !is_certain(dir->flags, tree->uncertain)) {
+        return;
+    }
+    if (w->early_cap < dir->count) {
+        free(w->early);
+        w->early = malloc(2 * dir->count * sizeof(*w->early));
+        w->early_cap = w->early ? 2 * dir->count : 0;
+    }
+    size_t count = 0;
+    for (size_t i = 0; w->early && i < dir->count; i++) {
+        if (dir->entries[i].wanted) {
+            dir->entries[i].early = true;
+            w->early[count++] = listed_file(tree, &dir->entries[i], dir->flags);
+        }
+    }
+    if (count) {
+        tree->on_files(tree->on_files_context, w->early, count);
     }
 }
 
@@ -542,29 +646,24 @@ static void read_dir(tree_t *tree, walker_t *w, dir_t *dir) {
     }
     for (size_t i = kept; i-- > 0;) {
         if (dir->entries[i].dir) {
+            dir->entries[i].dir->flags |= dir->flags & DIR_INHERITED; /* a .uplugin was perhaps found later */
             push_dir(tree, w, dir->entries[i].dir);
         }
     }
+    pass_on_files(tree, w, dir);
 }
 
-typedef struct {
-    tree_t *tree;
-    int index;
-} walk_arg_t;
-
-static void *walk_thread(void *arg) {
-    walk_arg_t *walk = arg;
-    tree_t *tree = walk->tree;
+static void walk_part(int index, void *context) {
+    tree_t *tree = context;
     while (InterlockedCompareExchange64(&tree->pending, 0, 0) > 0) {
-        dir_t *dir = pop_dir(tree, walk->index);
+        dir_t *dir = pop_dir(tree, index);
         if (!dir) {
             SwitchToThread();
             continue;
         }
-        read_dir(tree, &tree->walkers[walk->index], dir);
+        read_dir(tree, &tree->walkers[index], dir);
         InterlockedDecrement64(&tree->pending);
     }
-    return NULL;
 }
 
 static int walker_count(int wanted) {
@@ -603,6 +702,8 @@ static bool walk(tree_t *tree, const char *const *extensions, int threads) {
     if (!tree->walkers || !tree->wide_root) {
         return false;
     }
+    tree->volume = CreateFileW(tree->wide_root, FILE_LIST_DIRECTORY, SHARE_ALL, NULL, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS, NULL);
     for (int i = 0; i < tree->walker_count; i++) {
         cbm_arena_init_lazy(&tree->walkers[i].arena, (size_t)256 * 1024);
         tree->walkers[i].buffer = malloc(READ_BUFFER);
@@ -616,21 +717,12 @@ static bool walk(tree_t *tree, const char *const *extensions, int threads) {
     }
     tree->top->path = "";
     push_dir(tree, &tree->walkers[0], tree->top);
-    cbm_thread_t handles[64];
-    walk_arg_t args[64];
-    int started = 1;
-    for (int i = 0; i < tree->walker_count; i++) {
-        args[i] = (walk_arg_t){.tree = tree, .index = i};
+    cbm_pool_for(tree->walker_count, tree->walker_count, walk_part, tree);
+    if (tree->volume != INVALID_HANDLE_VALUE) {
+        CloseHandle(tree->volume);
     }
-    while (started < tree->walker_count && cbm_thread_create(&handles[started], 0, walk_thread, &args[started]) == 0) {
-        started++;
-    }
-    walk_thread(&args[0]);
     bool ok = true;
     for (int i = 0; i < tree->walker_count; i++) {
-        if (i > 0 && i < started) {
-            cbm_thread_join(&handles[i]);
-        }
         ok &= !tree->walkers[i].failed;
     }
     return ok;
@@ -644,6 +736,7 @@ static void free_tree(tree_t *tree) {
         }
         free(w->stack);
         free(w->found);
+        free(w->early);
         free(w->buffer);
         free(w->wide_path);
         free(w->problems);
@@ -796,6 +889,7 @@ static bool apply_project(cbm_ue_project_t *project, const cbm_file_list_opts_t 
     dir_t *project_dir = is_below(dir, root) ? find_dir(top, dir + strlen(root) + (dir[strlen(root)] == '/')) : NULL;
     if (project_dir) {
         project_dir->flags |= DIR_PROJECT;
+        out->project_dir = project_dir->path;
     }
     if (usage.warnings[0]) {
         add_line(&out->warnings, "%.*s", (int)strlen(usage.warnings) - 1, usage.warnings);
@@ -813,18 +907,15 @@ static size_t count_files(const dir_t *dir) {
     return count;
 }
 
-static uint32_t file_flags(uint32_t dir_flags) {
-    return (dir_flags & DIR_THIRD_PARTY ? CBM_FILEF_THIRD_PARTY : 0) | (dir_flags & DIR_PLUGIN ? CBM_FILEF_PLUGIN : 0) |
-           (dir_flags & DIR_PROJECT ? CBM_FILEF_PROJECT : 0);
-}
-
-static bool emit(const dir_t *dir, uint32_t flags, bool no_third_party, strings_t *skipped, cbm_file_list_t *out) {
+static bool emit(const tree_t *tree, const dir_t *dir, uint32_t flags, bool no_third_party, strings_t *skipped,
+                 cbm_file_list_t *out) {
     flags |= dir->flags;
-    size_t *unused = !(flags & DIR_KEPT) && (dir->flags & DIR_UNUSED_PLUGIN) ? &out->unused_plugin_files
-                     : !(flags & DIR_KEPT) &&
-                             ((dir->flags & DIR_UNUSED_THIRD_PARTY) || (no_third_party && (flags & DIR_THIRD_PARTY)))
-                         ? &out->unused_third_party_files
-                         : NULL;
+    bool certain = is_certain(flags, DIR_PLUGIN | DIR_THIRD_PARTY);
+    size_t *unused = certain                                       ? NULL
+                     : dir->flags & DIR_UNUSED_PLUGIN              ? &out->unused_plugin_files
+                     : dir->flags & DIR_UNUSED_THIRD_PARTY         ? &out->unused_third_party_files
+                     : no_third_party && (flags & DIR_THIRD_PARTY) ? &out->unused_third_party_files
+                                                                   : NULL;
     if (unused) {
         *unused += count_files(dir);
         return add_string(skipped, dir->path);
@@ -833,10 +924,9 @@ static bool emit(const dir_t *dir, uint32_t flags, bool no_third_party, strings_
     for (size_t i = 0; ok && i < dir->count; i++) {
         const entry_t *entry = &dir->entries[i];
         if (entry->dir) {
-            ok = emit(entry->dir, flags & DIR_INHERITED, no_third_party, skipped, out);
+            ok = emit(tree, entry->dir, flags & DIR_INHERITED, no_third_party, skipped, out);
         } else if (entry->wanted) {
-            out->files[out->count++] = (cbm_listed_file_t){
-                .path = entry->path, .size = entry->size, .mtime = entry->mtime, .flags = file_flags(flags)};
+            out->files[out->count++] = listed_file(tree, entry, flags);
         }
     }
     return ok;
@@ -927,7 +1017,8 @@ static bool finish_list(const cbm_file_list_opts_t *opts, const tree_t *tree, cb
         return false;
     }
     strings_t skipped = {0};
-    bool ok = emit(tree->top, 0, opts->third_party == CBM_THIRD_PARTY_NONE, &skipped, out) && add_left_out(tree, out);
+    bool ok =
+        emit(tree, tree->top, 0, opts->third_party == CBM_THIRD_PARTY_NONE, &skipped, out) && add_left_out(tree, out);
     for (int i = 0; ok && i < tree->walker_count; i++) {
         const strings_t *dirs = &tree->walkers[i].skipped_dirs;
         for (size_t k = 0; ok && k < dirs->count; k++) {
@@ -969,6 +1060,14 @@ bool cbm_file_list_build(const cbm_file_list_opts_t *opts, cbm_file_list_t *out)
     }
     cbm_gitignore_t *cbmignore = cbm_gitignore_load(cbm_arena_sprintf(&memory->arena, "%s/.cbmignore", root));
     tree->cbmignore = cbmignore;
+    bool selects = opts->uproject || opts->find_uproject;
+    tree->on_files = opts->on_files;
+    tree->on_files_context = opts->on_files_context;
+    tree->own_code = opts->third_party == CBM_THIRD_PARTY_ALL ? NULL : opts->own_code;
+    tree->uncertain = (selects ? DIR_PLUGIN : 0) | (opts->third_party == CBM_THIRD_PARTY_NONE ||
+                                                            (selects && opts->third_party == CBM_THIRD_PARTY_USED)
+                                                        ? DIR_THIRD_PARTY
+                                                        : 0);
     bool ok = walk(tree, opts->extensions, opts->threads);
     cbm_gitignore_free(cbmignore);
     tree->cbmignore = NULL;

@@ -35,7 +35,8 @@ void cbm_source_free(cbm_source_t *source) {
 }
 
 const char *cbm_source_status_text(cbm_source_status_t status) {
-    static const char *const texts[] = {"", "cannot be read", "larger than CBM_MAX_FILE_BYTES", "out of memory"};
+    static const char *const texts[] = {"", "cannot be read", "larger than CBM_MAX_FILE_BYTES",
+                                        "no text: many zero bytes", "out of memory"};
     return texts[status];
 }
 
@@ -68,10 +69,32 @@ static cbm_source_status_t read_all(cbm_source_t *source, HANDLE file, uint64_t 
     return CBM_SOURCE_OK;
 }
 
-static cbm_source_status_t from_utf16(cbm_source_t *source) {
-    size_t count = source->len / sizeof(wchar_t) - 1;
-    wchar_t *wide = (wchar_t *)(void *)(source->text + sizeof(wchar_t));
-    if (source->text[0] == '\xFE') {
+typedef enum { PLAIN = 0, UTF16_LITTLE, UTF16_BIG, NO_TEXT } encoding_t;
+
+/* Source text is mostly ASCII, so in UTF-16 every other byte is zero. In UTF-8 a zero byte is an
+ * accident. */
+static encoding_t guess_encoding(const cbm_source_t *source) {
+    enum { LOOK_AT = 4096 };
+    size_t pairs = (source->len < LOOK_AT ? source->len : LOOK_AT) / 2;
+    size_t zeros[2] = {0, 0};
+    if (!pairs || !memchr(source->text, 0, pairs * 2)) {
+        return PLAIN;
+    }
+    for (size_t i = 0; i < pairs * 2; i++) {
+        zeros[i & 1] += source->text[i] == 0;
+    }
+    for (int high = 0; high < 2; high++) {
+        if (zeros[high] * 4 > pairs * 3 && zeros[!high] * 50 < pairs) {
+            return high ? UTF16_LITTLE : UTF16_BIG;
+        }
+    }
+    return (zeros[0] + zeros[1]) * 10 > pairs * 2 ? NO_TEXT : PLAIN;
+}
+
+static cbm_source_status_t from_utf16(cbm_source_t *source, size_t mark, bool big_endian) {
+    size_t count = source->len / sizeof(wchar_t) - mark;
+    wchar_t *wide = (wchar_t *)(void *)(source->text + mark * sizeof(wchar_t));
+    if (big_endian) {
         for (size_t i = 0; i < count; i++) {
             wide[i] = _byteswap_ushort(wide[i]);
         }
@@ -90,11 +113,10 @@ static cbm_source_status_t from_utf16(cbm_source_t *source) {
     return CBM_SOURCE_OK;
 }
 
-cbm_source_status_t cbm_source_read(cbm_source_t *source, const wchar_t *path, uint64_t size) {
+/* Closes the file. */
+static cbm_source_status_t read_text(cbm_source_t *source, HANDLE file, uint64_t size) {
     source->text = NULL;
     source->len = 0;
-    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                              OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (file == INVALID_HANDLE_VALUE) {
         return CBM_SOURCE_UNREADABLE;
     }
@@ -104,24 +126,117 @@ cbm_source_status_t cbm_source_read(cbm_source_t *source, const wchar_t *path, u
         return status;
     }
     if (memcmp(source->text, "\xFF\xFE", 2) == 0 || memcmp(source->text, "\xFE\xFF", 2) == 0) {
-        return from_utf16(source);
+        return from_utf16(source, 1, source->text[0] == '\xFE');
     }
     if (source->len >= 3 && memcmp(source->text, "\xEF\xBB\xBF", 3) == 0) {
         source->text += 3;
         source->len -= 3;
+        return CBM_SOURCE_OK;
     }
-    return CBM_SOURCE_OK;
+    encoding_t encoding = guess_encoding(source);
+    if (encoding == UTF16_LITTLE || encoding == UTF16_BIG) {
+        return from_utf16(source, 0, encoding == UTF16_BIG);
+    }
+    return encoding == NO_TEXT ? CBM_SOURCE_NO_TEXT : CBM_SOURCE_OK;
+}
+
+enum { SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
+
+cbm_source_status_t cbm_source_read(cbm_source_t *source, const wchar_t *path, uint64_t size) {
+    return read_text(
+        source, CreateFileW(path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL), size);
+}
+
+cbm_source_status_t cbm_source_read_id(cbm_source_t *source, void *volume, uint64_t id, uint64_t size) {
+    FILE_ID_DESCRIPTOR file = {.dwSize = sizeof(file), .Type = FileIdType, .FileId.QuadPart = (LONGLONG)id};
+    return read_text(source, OpenFileById(volume, &file, GENERIC_READ, SHARE_ALL, NULL, FILE_FLAG_SEQUENTIAL_SCAN),
+                     size);
+}
+
+static bool holds(const char *const *list, const char *wanted) {
+    while (*list && strcmp(*list, wanted) != 0) {
+        list++;
+    }
+    return *list != NULL;
 }
 
 const char **cbm_source_extensions(void) {
     static const CBMLanguage languages[] = {CBM_LANG_C, CBM_LANG_CPP};
-    return cbm_language_extensions(languages, sizeof(languages) / sizeof(languages[0]));
+    const char **known = cbm_language_extensions(languages, sizeof(languages) / sizeof(languages[0]));
+    size_t used = 0, more = 1;
+    while (known && known[used]) {
+        used++;
+    }
+    for (size_t m = 0; cbm_lang_modules[m]; m++) {
+        for (const char *const *e = cbm_lang_modules[m]->extensions; *e; e++) {
+            more++;
+        }
+    }
+    const char **all = known ? realloc((void *)known, (used + more) * sizeof(*all)) : NULL;
+    if (!all) {
+        free((void *)known);
+        return NULL;
+    }
+    for (size_t m = 0; cbm_lang_modules[m]; m++) { /* they read more than the graph stage: ".mm", ".ispc" */
+        for (const char *const *e = cbm_lang_modules[m]->extensions; *e; e++) {
+            if (!holds(all, *e)) {
+                all[used++] = *e;
+                all[used] = NULL;
+            }
+        }
+    }
+    return all;
+}
+
+/* The first text that is neither blank nor a comment. */
+static const char *skip_comments(const char *text) {
+    for (;;) {
+        text += strspn(text, " \t\r\n\f\v");
+        const char *end = strncmp(text, "//", 2) == 0   ? strchr(text, '\n')
+                          : strncmp(text, "/*", 2) == 0 ? strstr(text + 2, "*/")
+                                                        : text;
+        if (end == text) {
+            return text;
+        }
+        if (!end) {
+            return text + strlen(text);
+        }
+        text = end + (*end == '\n' ? 1 : 2);
+    }
+}
+
+/* An .inc file may be written in any language. C and C++ show themselves where the text begins:
+ * with a directive, or with a word that starts no line elsewhere. Not "# define": in other
+ * languages that is a comment. */
+static bool begins_like_cpp(const char *text) {
+    static const char *const words[] = {"#define", "#if",   "#ifdef", "#ifndef",   "#include", "#undef",    "#pragma",
+                                        "#error",  "#line", "static", "constexpr", "inline",   "namespace", "template",
+                                        "typedef", "using", "extern", "struct",    "class",    "enum",      NULL};
+    text = skip_comments(text);
+    size_t len = *text == '#';
+    len += strspn(text + len, "abcdefghijklmnopqrstuvwxyz");
+    for (size_t i = 0; words[i]; i++) {
+        if (strlen(words[i]) == len && memcmp(text, words[i], len) == 0) {
+            return strchr(" \t\r\n(\"<", text[len]) != NULL && text[len];
+        }
+    }
+    return false;
+}
+
+/* ".m" is Objective-C, but MATLAB and Mathematica use it too. */
+static bool is_other_m_file(const char *path, const char *text) {
+    size_t len = strlen(path);
+    if (len < 2 || _stricmp(path + len - 2, ".m") != 0) {
+        return false;
+    }
+    text = skip_comments(text);
+    return *text && *text != '#' && *text != '@' && !begins_like_cpp(text);
 }
 
 const cbm_lang_module_t *cbm_source_lang(const char *path, const cbm_source_t *source) {
     const cbm_lang_module_t *lang = cbm_lang_for_path(path);
     if (lang) {
-        return lang;
+        return is_other_m_file(path, source->text) ? NULL : lang;
     }
     const char *name = path;
     for (const char *p = path; *p; p++) {
@@ -129,12 +244,13 @@ const cbm_lang_module_t *cbm_source_lang(const char *path, const cbm_source_t *s
     }
     CBMLanguage known = cbm_language_for_filename(name);
     const char *dot = strrchr(name, '.');
-    if (known == CBM_LANG_COUNT && dot && _stricmp(dot, ".inc") == 0) {
+    if (known == CBM_LANG_COUNT && dot && _stricmp(dot, ".inc") == 0 && *skip_comments(source->text) != '<') { /* PHP */
         char start[4096];
         size_t len = source->len < sizeof(start) - 1 ? source->len : sizeof(start) - 1;
         memcpy(start, source->text, len);
         start[len] = '\0';
         known = cbm_language_for_inc_text(start);
+        known = known == CBM_LANG_COUNT && begins_like_cpp(source->text) ? CBM_LANG_CPP : known;
     }
     return known == CBM_LANG_C || known == CBM_LANG_CPP ? cbm_lang_for_path("x.cpp") : NULL;
 }

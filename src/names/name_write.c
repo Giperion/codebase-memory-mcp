@@ -2,8 +2,8 @@
 #include "names/name_internal.h"
 
 #include "names/name_match.h"
-#include "foundation/platform.h"
-#include "pipeline/worker_pool.h"
+#include "names/name_rank.h"
+#include "names/pool.h"
 
 enum {
     NAME_PARTS = 256, /* names are made unique per part of the hash range */
@@ -11,8 +11,7 @@ enum {
     SORT_CHUNK = 8192,
     SMALL_LEVEL = 20000,
     REPEATS_SHOWN = 2, /* overloads listed among the best hits per scope and file */
-    REPEAT_LOOKBACK = 32,
-    FAME_GLOBAL = 4 /* a function outside of any type: LoadObject() */
+    REPEAT_LOOKBACK = 32
 };
 
 typedef struct {
@@ -70,7 +69,7 @@ typedef struct {
     uint32_t scope_count, level_scopes, depth;
 
     symbol_row_t *symbols;
-    volatile LONG *forwards; /* per name: forward declarations */
+    ni_fame_t *fame; /* per name */
     uint32_t symbol_count;
     uint32_t symbol_first[SYMBOL_PARTS + 1];
 
@@ -78,8 +77,8 @@ typedef struct {
     uint64_t out_size;
 } join_t;
 
-static void parallel(int count, cbm_parallel_fn fn, void *ctx) {
-    cbm_parallel_for(count, fn, ctx, (cbm_parallel_for_opts_t){0});
+static void parallel(int count, void (*run)(int index, void *context), void *ctx) {
+    cbm_pool_for(count, 0, run, ctx);
 }
 
 /* ---- parallel merge sort ---- */
@@ -398,8 +397,8 @@ static bool join_level(join_t *j) {
         j->level_first[i] = count;
         count += j->maps[i].depth_first[j->depth + 1] - j->maps[i].depth_first[j->depth];
     }
-    cbm_parallel_for_opts_t threads = {.max_workers = count < SMALL_LEVEL ? 1 : 0};
-    cbm_parallel_for(j->shards, collect_level, j, threads);
+    int threads = count < SMALL_LEVEL ? 1 : 0;
+    cbm_pool_for(j->shards, threads, collect_level, j);
     if (!parallel_sort(j->scope_keys, count, sizeof(uint64_t), compare_keys)) {
         return false;
     }
@@ -412,7 +411,7 @@ static bool join_level(join_t *j) {
         }
     }
     j->level_scopes = unique;
-    cbm_parallel_for(j->shards, number_level, j, threads);
+    cbm_pool_for(j->shards, threads, number_level, j);
     j->scope_count += unique;
     return true;
 }
@@ -447,43 +446,6 @@ static bool join_scopes(join_t *j) {
 
 /* ---- symbols ---- */
 
-enum { FINE_TYPE = 0, FINE_ALIAS, FINE_MACRO, FINE_FUNCTION, FINE_CONSTRUCTOR, FINE_VALUE, FINE_NAMESPACE };
-
-static uint32_t fine_rank(uint32_t kind, bool constructor) {
-    switch (kind) {
-    case CBM_SYM_CLASS:
-    case CBM_SYM_STRUCT:
-    case CBM_SYM_UNION:
-    case CBM_SYM_INTERFACE:
-    case CBM_SYM_ENUM:
-        return FINE_TYPE;
-    case CBM_SYM_ALIAS:
-    case CBM_SYM_DELEGATE:
-        return FINE_ALIAS;
-    case CBM_SYM_MACRO:
-        return FINE_MACRO;
-    case CBM_SYM_FUNCTION:
-    case CBM_SYM_METHOD:
-    case CBM_SYM_TEST:
-        return constructor ? FINE_CONSTRUCTOR : FINE_FUNCTION;
-    case CBM_SYM_NAMESPACE:
-        return FINE_NAMESPACE;
-    default:
-        return FINE_VALUE;
-    }
-}
-
-static uint32_t step_of(uint32_t fine, uint32_t flags, bool third_party) {
-    if (flags & CBM_SYMF_FORWARD) {
-        return NI_STEP_FORWARD + third_party;
-    }
-    if (fine >= FINE_CONSTRUCTOR) {
-        return NI_STEP_VALUE + third_party; /* a constructor tells no more than its class */
-    }
-    bool declared = fine == FINE_FUNCTION && !(flags & CBM_SYMF_DEFINITION);
-    return (third_party ? NI_STEP_THIRD_PARTY : NI_STEP_DEFINITION) + declared;
-}
-
 static uint32_t symbol_part_of(const join_t *j, uint32_t name) {
     return (uint32_t)((uint64_t)name * SYMBOL_PARTS / j->name_count);
 }
@@ -492,64 +454,14 @@ static void count_symbols(int i, void *ctx) {
     join_t *j = ctx;
     const ni_shard_t *s = &j->b->shards[i];
     for (uint32_t n = 0; n < s->symbol_count; n++) {
-        uint32_t name = j->maps[i].names[s->symbols[n].name];
-        j->maps[i].symbol_part[symbol_part_of(j, name)]++;
-        if (s->symbols[n].flags & CBM_SYMF_FORWARD) {
-            InterlockedIncrementNoFence(&j->forwards[name]);
+        j->maps[i].symbol_part[symbol_part_of(j, j->maps[i].names[s->symbols[n].name])]++;
+    }
+    for (uint32_t f = 0; f < s->file_count; f++) {
+        ni_rank_file(&s->files[f], j->b->project);
+        for (uint32_t n = s->files[f].first; n < s->files[f].first + s->files[f].count; n++) {
+            ni_count_fame(&s->files[f], &s->symbols[n], &j->fame[j->maps[i].names[s->symbols[n].name]]);
         }
     }
-}
-
-/* 0 for the most famous: 512 forward declarations and more, 7 for less than 8. */
-static uint32_t fame_of(const join_t *j, uint32_t name) {
-    uint32_t declared = (uint32_t)j->forwards[name] >> 3;
-    uint32_t bits = declared ? 32 - (uint32_t)__builtin_clz(declared) : 0;
-    return bits < 7 ? 7 - bits : 0;
-}
-
-/* A type named by a macro (#define UE_STRING_CLASS FString): the lines are those of the macro. */
-enum { UNKNOWN_SIZE_RANK = 1 };
-
-static uint32_t size_rank(const ni_new_symbol_t *symbol) {
-    if (symbol->flags & CBM_SYMF_VIA_MACRO) {
-        return UNKNOWN_SIZE_RANK;
-    }
-    uint32_t lines = symbol->end_line > symbol->line ? symbol->end_line - symbol->line : 0;
-    return lines >= 500 ? 0 : lines >= 100 ? 1 : lines >= 20 ? 2 : 3;
-}
-
-/* Is one of the folders of the path called `name`? With `first` only the outermost one. */
-static bool in_folder(const char *path, const char *name, bool first) {
-    size_t len = strlen(name);
-    for (const char *slash; (slash = strchr(path, '/')) != NULL && !first; path = slash + 1) {
-        if ((size_t)(slash - path) == len && _strnicmp(path, name, len) == 0) {
-            return true;
-        }
-    }
-    return first && _strnicmp(path, name, len) == 0 && path[len] == '/';
-}
-
-/* Code that repeats names of the real code: tests, samples, programs with their own copies of the basic types. */
-static bool is_aside(const char *path) {
-    static const char *const names[] = {"Tests", "Test", "Extras", "Programs", "Samples", "Examples"};
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        if (in_folder(path, names[i], false)) {
-            return true;
-        }
-    }
-    return in_folder(path, "Templates", true);
-}
-
-enum { ORIGIN_PROJECT = 0, ORIGIN_ENGINE, ORIGIN_TOOLS, ORIGIN_PLUGIN };
-
-static void rank_file(ni_new_file_t *file) {
-    bool project = file->flags & CBM_FILEF_PROJECT;
-    file->aside = (file->flags & CBM_FILEF_THIRD_PARTY) || (!project && is_aside(file->path));
-    file->origin = project                          ? ORIGIN_PROJECT
-                   : file->flags & CBM_FILEF_PLUGIN ? ORIGIN_PLUGIN
-                   : in_folder(file->path, "Developer", false) || in_folder(file->path, "Editor", false)
-                       ? ORIGIN_TOOLS
-                       : ORIGIN_ENGINE;
 }
 
 static symbol_row_t symbol_row(const join_t *j, int shard, const ni_new_file_t *file, uint32_t file_id,
@@ -558,13 +470,9 @@ static symbol_row_t symbol_row(const join_t *j, int shard, const ni_new_file_t *
     const ni_new_symbol_t *in = &s->symbols[file->first + ordinal];
     const ni_new_scope_t *scope = &s->scopes[in->scope];
     const uint32_t *names = j->maps[shard].names;
-    uint32_t fine = fine_rank(in->kind, in->scope && scope->name == in->name);
-    uint32_t fame = fine == FINE_TYPE ? fame_of(j, names[in->name])
-                    : in->scope       ? fame_of(j, names[scope->name])
-                                      : FAME_GLOBAL;
-    uint32_t size = fine == FINE_TYPE ? size_rank(in) : fine == FINE_CONSTRUCTOR && !(in->flags & CBM_SYMF_DEFINITION);
-    uint32_t order = step_of(fine, in->flags, file->aside) << NI_DETAIL_BITS;
-    order |= fine << 7 | fame << 4 | size << 2 | file->origin;
+    bool nested = in->scope != 0;
+    uint32_t order = ni_rank_symbol(file, in, &s->names[in->name], nested ? &s->names[scope->name] : NULL,
+                                    &j->fame[names[in->name]], nested ? &j->fame[names[scope->name]] : NULL);
     return (symbol_row_t){.order = (uint64_t)names[in->name] << 32 | order,
                           .place = (uint64_t)file_id << 32 | in->line,
                           .scope = j->maps[shard].scopes[in->scope],
@@ -577,7 +485,6 @@ static void place_symbols(int i, void *ctx) {
     join_t *j = ctx;
     const ni_shard_t *s = &j->b->shards[i];
     for (uint32_t f = 0; f < s->file_count; f++) {
-        rank_file(&s->files[f]);
         for (uint32_t n = 0; n < s->files[f].count; n++) {
             symbol_row_t row = symbol_row(j, i, &s->files[f], j->maps[i].files[f], n);
             j->symbols[j->maps[i].symbol_part[symbol_part_of(j, (uint32_t)(row.order >> 32))]++] = row;
@@ -603,8 +510,8 @@ static bool join_symbols(join_t *j) {
         total += j->b->shards[i].symbol_count;
     }
     j->symbols = total < UINT32_MAX ? malloc((total + 1) * sizeof(*j->symbols)) : NULL;
-    j->forwards = calloc(j->name_count + 1ull, sizeof(*j->forwards));
-    if (!j->symbols || !j->forwards) {
+    j->fame = calloc(j->name_count + 1ull, sizeof(*j->fame));
+    if (!j->symbols || !j->fame) {
         return false;
     }
     if (total) {
@@ -630,6 +537,10 @@ static uint32_t count_lengths(const join_t *j) {
     return count;
 }
 
+static const char *project_of(const join_t *j) {
+    return j->b->project ? j->b->project : "";
+}
+
 static bool lay_out(join_t *j) {
     uint64_t text = 0;
     for (uint32_t i = 0; i < j->name_count; i++) {
@@ -646,7 +557,7 @@ static bool lay_out(join_t *j) {
                         .lengths = count_lengths(j)};
     uint64_t names = 4ull * j->name_count;
     uint64_t symbols = 4ull * j->symbol_count;
-    const uint64_t sizes[NI_SECTION_COUNT] = {[NI_ROOT] = strlen(j->b->root) + 1,
+    const uint64_t sizes[NI_SECTION_COUNT] = {[NI_ROOT] = strlen(j->b->root) + 1 + strlen(project_of(j)) + 1,
                                               [NI_LANGS] = head.langs * sizeof(ni_lang_t),
                                               [NI_LENGTHS] = (head.lengths + 1ull) * sizeof(ni_length_t),
                                               [NI_LETTERS] = 2 * names,
@@ -691,14 +602,31 @@ static void write_lengths(join_t *j) {
     *next = (ni_length_t){0, j->name_count, text};
 }
 
+/* Sorted by name: which thread met a language first must not show. `ids`: number in the builder -> number in the file.
+ */
+static void write_langs(join_t *j, uint32_t *ids) {
+    ni_lang_t *langs = section(j, NI_LANGS);
+    uint32_t count = j->b->lang_count;
+    for (uint32_t i = 0; i < count; i++) {
+        ids[i] = 0;
+        for (uint32_t k = 0; k < count; k++) {
+            ids[i] += strcmp(j->b->langs[k].name, j->b->langs[i].name) < 0;
+        }
+        langs[ids[i]] = j->b->langs[i];
+    }
+}
+
 static void write_files(join_t *j) {
+    uint32_t lang_ids[NI_MAX_LANGS];
+    write_langs(j, lang_ids);
     ni_file_t *files = section(j, NI_FILES);
     char *paths = section(j, NI_PATHS);
     uint64_t path = 0;
     uint32_t symbols = 0;
     for (uint32_t i = 0; i < j->file_count; i++) {
         const ni_new_file_t *in = &j->b->shards[j->files[i].shard].files[j->files[i].local];
-        files[i] = (ni_file_t){in->size, in->mtime, path, in->flags, in->lang, symbols, in->count};
+        files[i] =
+            (ni_file_t){in->size, in->mtime, in->changed, path, in->flags, lang_ids[in->lang], symbols, in->count};
         size_t bytes = strlen(in->path) + 1;
         memcpy(paths + path, in->path, bytes);
         path += bytes;
@@ -784,13 +712,15 @@ static void write_part(int part, void *ctx) {
 
 static void write_index(join_t *j) {
     ni_header_t *head = (ni_header_t *)j->out;
-    memcpy(section(j, NI_ROOT), j->b->root, head->span[NI_ROOT].size);
-    memcpy(section(j, NI_LANGS), j->b->langs, head->span[NI_LANGS].size);
+    char *root = section(j, NI_ROOT);
+    memcpy(root, j->b->root, strlen(j->b->root) + 1);
+    memcpy(root + strlen(j->b->root) + 1, project_of(j), strlen(project_of(j)) + 1);
     memcpy(section(j, NI_SCOPES), j->scopes, head->span[NI_SCOPES].size);
     write_lengths(j);
     write_files(j);
     parallel(SYMBOL_PARTS, write_part, j);
     ((uint32_t *)section(j, NI_GROUPS))[j->name_count] = j->symbol_count;
+    head->body = ni_body_checksum(head, j->out);
     head->checksum = ni_checksum(head, j->out);
 }
 
@@ -826,7 +756,7 @@ static void free_join(join_t *j) {
     free(j->scope_keys);
     free(j->level_first);
     free(j->symbols);
-    free((void *)j->forwards);
+    free(j->fame);
     if (j->out) {
         VirtualFree(j->out, 0, MEM_RELEASE);
     }

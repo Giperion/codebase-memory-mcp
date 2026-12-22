@@ -33,16 +33,26 @@ codebase-memory-mcp find_symbol TaskGr --project ue6
 ```
 
 `find_symbol` takes any part of a name (`TaskGr`), an abbreviation (`gtwrld`), a scope (`UWorld::Tick`, `UWorld::` for
-all members) or several words, and filters by `--kind`, `--path` and `--limit`.
+all members) or several words, and filters by `--kind`, `--path` and `--limit`. Case does not matter, for Cyrillic and
+Latin-1 letters either. Of equal names the public one in a header comes first; private helpers, code for other platforms
+than Windows and third-party code follow.
 
 | Option of `index_repository` | Meaning |
 |---|---|
 | `mode` | `symbols`: names only. `full` (default): names, then the graph with macros. `moderate`, `fast`: a graph of fewer files without macros. |
 | `uproject` | Unreal Engine: the `.uproject` whose plugins are indexed. `auto` (default) takes the only game project in the tree, `none` indexes all plugins. |
-| `third_party` | `used` (default): what the project uses; without a project everything. `all` or `none`. |
+| `third_party` | `used` (default): what the project uses; without a project everything but ISPC kernels. `all` or `none`. |
+| `rescan` | `true`: scan the names of all files again, see below. |
+| `name` | Name of the project; by default it is made from the path. |
 
-`uproject` and `third_party` are remembered per project and hold for both stages. Only changed files are scanned again.
-A file that crashes or hangs one of the stages is left out and named in the answer.
+`uproject` and `third_party` are remembered per project and hold for both stages.
+The names also come from Objective-C (`.m`, `.mm`) and ISPC (`.ispc`, `.isph`) files; the graph leaves these out.
+A file that crashes or hangs one of the stages, or that is no text, is left out and named in the answer.
+
+Only changed files are scanned for names again: those with another size, time of writing or time of change (NTFS keeps the
+latter even if a program sets the time of writing back). One kind of change stays unseen: a file with several hard links
+that was written through another link, because the folder entry then keeps the old values. `--rescan true` scans everything.
+The graph compares the contents of the files.
 
 `codebase-memory-mcp symbols <files or @list>` prints what the scanner finds in single files, as TSV, without an index.
 

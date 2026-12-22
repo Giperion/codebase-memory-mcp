@@ -438,6 +438,8 @@ static const tool_def_t TOOLS[] = {
      "Remembered.\"},"
      "\"third_party\":{\"type\":\"string\",\"enum\":[\"used\",\"all\",\"none\"],\"description\":"
      "\"Third-party code: used (by the project), all or none. Remembered.\"},"
+     "\"rescan\":{\"type\":\"boolean\",\"default\":false,\"description\":"
+     "\"Scan the names of all files again, not only of those with a new size or time.\"},"
      "\"name\":{\"type\":\"string\",\"description\":"
      "\"Name override; Non-ASCII bytes are encoded; unsafe characters normalized.\"},"
      "\"index_worktree\":{\"type\":\"boolean\",\"default\":false,\"description\":"
@@ -9148,10 +9150,16 @@ static bool index_target_project_check_collision(const char *target_project, con
     return same_root;
 }
 
-static bool index_project_name_check_collision(const char *project_source, const char *repo_path,
+/* The project key of an index call: an explicit name is a name, whatever folders exist. */
+static char *index_project_key(const char *name, const char *repo_path) {
+    return name && name[0] ? cbm_project_name_sanitize(name)
+                           : cbm_project_name_from_path(repo_path);
+}
+
+static bool index_project_name_check_collision(const char *name, const char *repo_path,
                                                char **error_out) {
     *error_out = NULL;
-    char *target_project = cbm_project_name_from_path(project_source);
+    char *target_project = index_project_key(name, repo_path);
     if (!target_project) {
         *error_out = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, "could not resolve index project name");
         return false;
@@ -9211,7 +9219,7 @@ static const char *mcp_allowed_root(char *buf, size_t buf_sz) {
 static char *index_status_project_key(const char *args, char *error_out, size_t error_size) {
     char *name = cbm_mcp_get_string_arg(args, "name");
     if (name && name[0]) {
-        char *key = cbm_project_name_from_path(name);
+        char *key = index_project_key(name, NULL);
         safe_free(name);
         return key;
     }
@@ -9247,8 +9255,7 @@ static char *index_status_project_key(const char *args, char *error_out, size_t 
         safe_free(repo_path);
         return NULL;
     }
-    const char *key_source = owner ? owner : repo_path;
-    char *key = key_source ? cbm_project_name_from_path(key_source) : NULL;
+    char *key = owner || repo_path ? index_project_key(owner, repo_path) : NULL;
     safe_free(owner);
     safe_free(repo_path);
     if (!key) {
@@ -9386,9 +9393,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
      * database. */
     if (repo_path && repo_path[0]) {
         char *collision_error = NULL;
-        const char *project_source =
-            (name_override && name_override[0]) ? name_override : repo_path;
-        if (!index_project_name_check_collision(project_source, repo_path, &collision_error)) {
+        if (!index_project_name_check_collision(name_override, repo_path, &collision_error)) {
             index_args_free(repo_path, mode_str, name_override);
             char *result = cbm_mcp_text_result(
                 collision_error ? collision_error : "project name belongs to another repository",
@@ -9398,8 +9403,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
         }
     }
 
-    char *project =
-        cbm_project_name_from_path(name_override && name_override[0] ? name_override : repo_path);
+    char *project = index_project_key(name_override, repo_path);
     if (!project) {
         index_args_free(repo_path, mode_str, name_override);
         return cbm_mcp_text_result("could not resolve index project name", true);
@@ -9485,7 +9489,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
         free(repo_path);
         return cbm_mcp_text_result("failed to create pipeline", true);
     }
-    if (name_override && name_override[0] && !cbm_pipeline_set_project_name(p, name_override)) {
+    if (name_override && name_override[0] && !cbm_pipeline_set_project_name(p, project)) {
         cbm_pipeline_free(p);
         cbm_names_run_free(&names);
         project_write_lock_release(write_lock);

@@ -1,7 +1,10 @@
 /* The index file: mapping it, checking it, replacing it while others read it. */
 #include "names/name_internal.h"
 
+#include <stdatomic.h>
+
 #include "names/name_match.h"
+#include "names/pool.h"
 
 int ni_compare_folded(const char *a, size_t a_len, const char *b, size_t b_len) {
     size_t len = a_len < b_len ? a_len : b_len;
@@ -30,10 +33,57 @@ uint64_t ni_checksum(const ni_header_t *head, const char *base) {
         hash = (hash ^ ((const uint8_t *)&copy)[i]) * 0x100000001B3ull;
     }
     uint64_t end = head->span[NI_LENGTHS].offset + head->span[NI_LENGTHS].size;
-    for (uint64_t i = head->span[NI_ROOT].offset; i < end; i++) {
+    for (uint64_t i = sizeof(copy); i < end; i++) {
         hash = (hash ^ (uint8_t)base[i]) * 0x100000001B3ull;
     }
     return hash;
+}
+
+/* ---- the rest: read as a whole, so it is worth to be fast ---- */
+
+enum { CHECK_BLOCK = 1024 * 1024 };
+
+typedef struct {
+    const char *data;
+    uint64_t size;
+    _Atomic uint64_t sum;
+} body_t;
+
+static uint64_t mix(uint64_t a, uint64_t b) {
+    unsigned __int128 product = (unsigned __int128)a * b;
+    return (uint64_t)product ^ (uint64_t)(product >> 64);
+}
+
+static void check_block(int index, void *context) {
+    body_t *body = context;
+    uint64_t from = (uint64_t)index * CHECK_BLOCK;
+    uint64_t size = body->size - from < CHECK_BLOCK ? body->size - from : CHECK_BLOCK;
+    uint64_t lanes[4] = {from + 1, size, 0x9E3779B97F4A7C15ull, 0xE7037ED1A0B428DBull};
+    char last[32] = {0};
+    for (uint64_t at = 0; at < size; at += sizeof(last)) {
+        const char *data = body->data + from + at;
+        if (size - at < sizeof(last)) {
+            memcpy(last, data, size - at);
+            data = last;
+        }
+        for (int i = 0; i < 4; i++) {
+            uint64_t word;
+            memcpy(&word, data + 8 * i, 8);
+            lanes[i] = mix(lanes[i] ^ word, 0xA0761D6478BD642Full);
+        }
+    }
+    atomic_fetch_add(&body->sum, mix(lanes[0] ^ lanes[1], 0x8EBC6AF09C88C6E3ull ^ lanes[2] ^ lanes[3]));
+}
+
+uint64_t ni_body_checksum(const ni_header_t *head, const char *base) {
+    uint64_t from = head->span[NI_LENGTHS].offset + head->span[NI_LENGTHS].size;
+    body_t body = {base + from, head->file_size - from, 0};
+    cbm_pool_for((int)((body.size + CHECK_BLOCK - 1) / CHECK_BLOCK), 0, check_block, &body);
+    return body.sum;
+}
+
+bool cbm_name_index_verify(const cbm_name_index_t *ix) {
+    return ix && ni_body_checksum(ix->head, (const char *)ix->head) == ix->head->body;
 }
 
 static bool sizes_fit(const ni_header_t *head) {
@@ -87,7 +137,8 @@ static bool lengths_fit(const ni_header_t *head, const ni_length_t *l) {
 static bool texts_end(const ni_header_t *head, const char *base) {
     const ni_span_t *root = &head->span[NI_ROOT];
     const ni_span_t *paths = &head->span[NI_PATHS];
-    if (!root->size || !paths->size || base[root->offset + root->size - 1] || base[paths->offset + paths->size - 1]) {
+    if (!root->size || !paths->size || base[root->offset + root->size - 1] || base[paths->offset + paths->size - 1] ||
+        strlen(base + root->offset) + 1 >= root->size) { /* it holds two texts */
         return false;
     }
     const ni_lang_t *langs = (const ni_lang_t *)(base + head->span[NI_LANGS].offset);
@@ -142,6 +193,30 @@ static const char *map_file(const char *path, uint64_t *size) {
     return base;
 }
 
+char *ni_read_file(const char *path, size_t *size) {
+    wchar_t *wide = cbm_path_to_wide(path);
+    HANDLE file = wide ? open_shared(wide) : INVALID_HANDLE_VALUE;
+    free(wide);
+    LARGE_INTEGER bytes;
+    DWORD done = 0;
+    char *data = NULL;
+    if (file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &bytes) && bytes.QuadPart < INT32_MAX) {
+        data = malloc((size_t)bytes.QuadPart + 1);
+    }
+    if (data && !ReadFile(file, data, (DWORD)bytes.QuadPart, &done, NULL)) {
+        free(data);
+        data = NULL;
+    }
+    if (data) {
+        data[done] = '\0';
+    }
+    if (file != INVALID_HANDLE_VALUE) {
+        CloseHandle(file);
+    }
+    *size = done;
+    return data;
+}
+
 #define SECTION(ix, base, id) (const void *)((base) + (ix)->head->span[id].offset)
 
 cbm_name_index_t *cbm_name_index_open(const char *path) {
@@ -157,6 +232,7 @@ cbm_name_index_t *cbm_name_index_open(const char *path) {
     }
     ix->head = (const ni_header_t *)base;
     ix->root = SECTION(ix, base, NI_ROOT);
+    ix->project = ix->root + strlen(ix->root) + 1;
     ix->langs = SECTION(ix, base, NI_LANGS);
     ix->lengths = SECTION(ix, base, NI_LENGTHS);
     ix->letters = SECTION(ix, base, NI_LETTERS);
@@ -218,9 +294,10 @@ int32_t ni_find_file(const cbm_name_index_t *ix, const char *path) {
     return NI_NONE;
 }
 
-bool cbm_name_index_file_current(const cbm_name_index_t *ix, const char *path, uint64_t size, uint64_t mtime) {
-    int32_t file = ix && path ? ni_find_file(ix, path) : NI_NONE;
-    return file >= 0 && ix->files[file].size == size && ix->files[file].mtime == mtime;
+bool cbm_name_index_file_current(const cbm_name_index_t *ix, const cbm_listed_file_t *file) {
+    int32_t index = ix && file ? ni_find_file(ix, file->path) : NI_NONE;
+    const ni_file_t *known = index >= 0 ? &ix->files[index] : NULL;
+    return known && known->size == file->size && known->mtime == file->mtime && known->changed == file->changed;
 }
 
 /* ---- replacing ----

@@ -122,7 +122,7 @@ static void set_time(cbm_name_project_t *project) {
     project->indexed_at = _strdup(text);
 }
 
-static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, cbm_third_party_t third_party,
+static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, cbm_third_party_t third_party, bool rescan,
                       const atomic_int *cancelled) {
     char index_path[CBM_SZ_4K];
     if (!cbm_name_project_index_path(run->project.name, index_path, sizeof(index_path))) {
@@ -140,9 +140,8 @@ static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, cbm_
         .uproject = is_auto || is_none ? NULL : run->project.uproject,
         .find_uproject = is_auto,
         .third_party = third_party,
-        .reuse = last->program && strcmp(last->program, cbm_name_program_id()) == 0 &&
+        .reuse = !rescan && last->program && strcmp(last->program, cbm_name_program_id()) == 0 &&
                  same_path(last->root, run->project.root),
-        .reuse_uproject = last->uproject_used,
         .cancelled = cancelled,
     };
     long workers = 0;
@@ -183,7 +182,7 @@ void cbm_names_run(cbm_names_run_t *run, const char *args, const char *project, 
         run->refusal = format_text("third_party must be used, all or none, not '%s'", p->third_party);
     } else {
         cbm_normalize_path_sep(p->uproject);
-        run->published = run_stage(run, &last, third_party, cancelled);
+        run->published = run_stage(run, &last, third_party, cbm_mcp_get_bool_arg(args, "rescan"), cancelled);
         take_graph_skips(p, &last, args);
     }
     if (run->published) {
@@ -474,9 +473,12 @@ static void add_hits(yyjson_mut_doc *doc, yyjson_mut_val *root, const cbm_name_r
     }
 }
 
-static const char *nothing_found_hint(const cbm_name_project_t *project, bool filtered) {
+static const char *nothing_found_hint(const cbm_name_project_t *project, const char *text, bool filtered) {
     if (filtered) {
         return "Nothing matches with these filters; try without kind, path and lang.";
+    }
+    if (text && strstr(text, "::")) {
+        return "Nothing in that scope; try the name alone. Names from a list in an included file have no scope.";
     }
     if (project->unused_plugin_files || project->unused_third_party_files) {
         return "Not in the indexed files. Unused plugins and third-party code are left out: index_repository with "
@@ -496,8 +498,9 @@ static char *answer(const cbm_name_project_t *project, const cbm_name_query_t *q
     if (result->count) {
         add_hits(doc, root, result);
     } else {
-        yyjson_mut_obj_add_str(doc, root, "hint",
-                               nothing_found_hint(project, query->kinds || query->path_prefix || query->lang));
+        yyjson_mut_obj_add_str(
+            doc, root, "hint",
+            nothing_found_hint(project, query->text, query->kinds || query->path_prefix || query->lang));
     }
     char *json = cbm_mcp_doc_to_str(doc);
     yyjson_mut_doc_free(doc);

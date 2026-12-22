@@ -173,6 +173,20 @@ static const char *peek(scanner_t *s, bool *new_line) {
     return skip_space(s, s->p, new_line ? new_line : &ignored);
 }
 
+/* The end of the name at `p`, also over "\<line end>" in the middle of it. */
+static RARE const char *word_end(scanner_t *s, const char *p, const char *end) {
+    const char *q = name_end(p, end);
+    while (q < end && *q == '\\') {
+        const char *next = q + (q[1] == '\r' ? 2 : 1);
+        if (*next != '\n' || next + 1 >= end || !is_name_char(next[1])) {
+            break;
+        }
+        s->split_names = true;
+        q = name_end(next + 1, end);
+    }
+    return q;
+}
+
 /* ---- a small lexer for text inside brackets ---- */
 
 typedef struct {
@@ -180,12 +194,12 @@ typedef struct {
     const char *p, *end;
 } reader_t;
 
-/* The next token between brackets; nested brackets count as one. False at the end. */
-static bool read_token(reader_t *r, token_t *t) {
+static bool read_token_until(reader_t *r, token_t *t) {
     scanner_t *s = r->s;
     bool ignored = false;
     const char *p = skip_space(s, r->p, &ignored);
     if (p >= r->end) {
+        r->p = r->end;
         return false;
     }
     memset(t, 0, sizeof *t);
@@ -193,7 +207,7 @@ static bool read_token(reader_t *r, token_t *t) {
     t->kind = T_PUNCT;
     t->ch = *p;
     if (is_name_start(*p)) {
-        const char *q = name_end(p, r->end);
+        const char *q = word_end(s, p, r->end);
         t->kw = (uint8_t)cpp_keyword(p, (uint32_t)(q - p), s->plain_c);
         t->kind = t->kw ? T_KEYWORD : T_NAME;
         p = q;
@@ -225,6 +239,20 @@ static bool read_token(reader_t *r, token_t *t) {
     t->end = offset_of(s, p);
     r->p = p;
     return true;
+}
+
+/* The next token between brackets; nested brackets count as one. False at the end. */
+static bool read_token(reader_t *r, token_t *t) {
+    scanner_t *s = r->s;
+    const char *from = r->p;
+    const char *end = s->end;
+    uint32_t unclosed_raw = s->unclosed_raw;
+    s->end = r->end; /* an unclosed comment or string ends here, too */
+    bool found = s->budget >= 0 && read_token_until(r, t);
+    s->end = end;
+    s->budget -= s->unclosed_raw > unclosed_raw ? r->end - from : r->p - from; /* it was looked for up to the end */
+    s->unclosed_raw = unclosed_raw;
+    return found;
 }
 
 static reader_t read_inside(scanner_t *s, const token_t *group) {

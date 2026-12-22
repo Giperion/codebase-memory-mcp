@@ -1,10 +1,11 @@
-/* The first stage of an index and the tools on top of it: what is scanned and reused, files that break a scanner or the
- * graph stage, find_symbol, projects that have names but no graph. */
+/* The first stage of an index and the tools on top of it: what is scanned and reused, files that
+ * break a scanner or the graph stage, find_symbol, projects that have names but no graph. */
 #include "test_framework.h"
 #include "test_helpers.h"
 
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "foundation/compat_thread.h"
 #include "foundation/constants.h"
 #include "foundation/platform.h"
 #include "foundation/subprocess.h"
@@ -12,8 +13,11 @@
 #include "mcp/mcp.h"
 #include "names/name_index.h"
 #include "names/name_project.h"
+#include "names/name_source.h"
 #include "names/name_stage.h"
+#include "names/pool.h"
 
+#include <direct.h>
 #include <yyjson/yyjson.h>
 
 /* ---- a small tree and its own cache ---- */
@@ -87,6 +91,60 @@ static const char *find(const fixture_t *fx, const char *text) {
     return at;
 }
 
+/* ---- the threads ---- */
+
+typedef struct {
+    atomic_int calls[200];
+    atomic_int inner, started;
+    HANDLE never;
+} pool_test_t;
+
+static void pool_inner(int index, void *context) {
+    atomic_fetch_add(&((pool_test_t *)context)->inner, 1);
+}
+
+static void pool_outer(int index, void *context) {
+    pool_test_t *test = context;
+    atomic_fetch_add(&test->calls[index], 1);
+    cbm_pool_for(3, 0, pool_inner, test);
+}
+
+static void pool_hangs(void *context) {
+    pool_test_t *test = context;
+    atomic_fetch_add(&test->started, 1);
+    WaitForSingleObject(test->never, INFINITE);
+    atomic_fetch_sub(&test->started, 1);
+}
+
+TEST(names_pool_runs_everything_once_even_beside_hanging_threads) {
+    enum { ROUNDS = 300, HANGING = 40 };
+    static pool_test_t test;
+    memset(&test, 0, sizeof(test));
+    test.never = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < HANGING; i++) {
+        ASSERT_TRUE(cbm_pool_start(pool_hangs, &test));
+    }
+    for (int round = 0; round < ROUNDS; round++) {
+        cbm_pool_for(200, round % 40, pool_outer, &test);
+    }
+    cbm_pool_for(0, 0, pool_outer, &test);
+    for (int i = 0; i < 200; i++) {
+        ASSERT_EQ(atomic_load(&test.calls[i]), ROUNDS);
+    }
+    ASSERT_EQ(atomic_load(&test.inner), 3 * 200 * ROUNDS);
+    for (int wait = 0; atomic_load(&test.started) < HANGING && wait < 5000; wait++) {
+        Sleep(1);
+    }
+    ASSERT_EQ(atomic_load(&test.started), HANGING);
+    SetEvent(test.never);
+    for (int wait = 0; atomic_load(&test.started) && wait < 5000; wait++) {
+        Sleep(1);
+    }
+    ASSERT_EQ(atomic_load(&test.started), 0);
+    CloseHandle(test.never);
+    PASS();
+}
+
 /* ---- the stage ---- */
 
 TEST(names_stage_scans_once_and_reuses_what_did_not_change) {
@@ -113,6 +171,278 @@ TEST(names_stage_scans_once_and_reuses_what_did_not_change) {
     ASSERT_STR_EQ(find(&fx, "HelperTwo"), "Source/World.cpp:2");
     ASSERT_STR_EQ(find(&fx, "zip_open"), "");
     ASSERT_STR_EQ(find(&fx, "uworld"), "Source/World.h:1");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* All bytes of the index file; free() them. */
+static char *index_bytes(const fixture_t *fx, size_t *size) {
+    int64_t bytes = cbm_file_size(fx->index);
+    char *data = calloc(1, bytes > 0 ? (size_t)bytes : 1);
+    FILE *file = cbm_fopen(fx->index, "rb");
+    *size = data && file ? fread(data, 1, bytes > 0 ? (size_t)bytes : 0, file) : 0;
+    if (file) {
+        fclose(file);
+    }
+    return data;
+}
+
+/* Is the index as it was, and as a run that scans everything would write it? */
+static bool is_like_a_fresh_one(const fixture_t *fx) {
+    cbm_name_report_t r;
+    size_t size = 0, fresh_size = 0;
+    char *now = index_bytes(fx, &size);
+    bool done = run_stage(fx, false, &r);
+    cbm_name_report_free(&r);
+    char *fresh = index_bytes(fx, &fresh_size);
+    bool same = done && now && fresh && size && size == fresh_size && memcmp(now, fresh, size) == 0;
+    free(now);
+    free(fresh);
+    return same;
+}
+
+/* A program that restores the time of a file it changed cannot hide the change. */
+TEST(names_stage_sees_a_change_behind_a_restored_time) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    ASSERT_TRUE(run_stage(&fx, true, &r));
+    cbm_name_report_free(&r);
+    wchar_t path[CBM_SZ_1K];
+    swprintf_s(path, CBM_SZ_1K, L"%hs/Source/World.h", fx.root);
+    FILETIME time;
+    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    ASSERT_NEQ(file, INVALID_HANDLE_VALUE);
+    ASSERT_TRUE(GetFileTime(file, NULL, NULL, &time));
+    DWORD done = 0;
+    ASSERT_TRUE(WriteFile(file, "class UEarth", 12, &done, NULL)); /* was "class UWorld" */
+    ASSERT_TRUE(SetFileTime(file, NULL, NULL, &time));
+    CloseHandle(file);
+    ASSERT_TRUE(run_stage(&fx, true, &r));
+    ASSERT_EQ(r.scanned, 1);
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "UEarth"), "Source/World.h:1");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* A folder becomes a plugin, a project appears: nothing is scanned, and yet the index is the one of
+ * a fresh run. */
+TEST(names_stage_takes_the_marks_of_unchanged_files_from_the_listing) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    put(&fx, "Extra/World.h", "struct FOther { void Tick() {} };\n");
+    put(&fx, "Game/Source/Game.h", "struct FGame { void Tick() {} };\n");
+    ASSERT_TRUE(run_stage(&fx, true, &r));
+    cbm_name_report_free(&r);
+    put(&fx, "Extra/Extra.uplugin", "{}");
+    ASSERT_TRUE(run_stage(&fx, true, &r));
+    ASSERT_EQ(r.scanned, 0);
+    ASSERT_EQ(r.reused, 5);
+    cbm_name_report_free(&r);
+    ASSERT_TRUE(is_like_a_fresh_one(&fx));
+
+    put(&fx, "Game/Game.uproject", "{\"Plugins\": [{\"Name\": \"Extra\", \"Enabled\": true}]}");
+    cbm_name_stage_opts_t opts = {
+        .root = fx.root, .index_path = fx.index, .reuse = true, .uproject = "Game/Game.uproject", .threads = 4};
+    ASSERT_TRUE(cbm_name_stage_run(&opts, &r));
+    ASSERT_EQ(r.scanned, 0);
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "FGame::Tick"), "Game/Source/Game.h:1");
+    ASSERT_STR_EQ(find(&fx, "tick"), "Game/Source/Game.h:1"); /* the own project first */
+    size_t size = 0, fresh_size = 0;
+    char *now = index_bytes(&fx, &size);
+    opts.reuse = false;
+    ASSERT_TRUE(cbm_name_stage_run(&opts, &r));
+    cbm_name_report_free(&r);
+    char *fresh = index_bytes(&fx, &fresh_size);
+    ASSERT_EQ(size, fresh_size);
+    ASSERT_EQ(memcmp(now, fresh, size), 0);
+    free(now);
+    free(fresh);
+    close_fixture(&fx);
+    PASS();
+}
+
+/* Damage inside of the file is seen before anything is copied from it. */
+TEST(names_stage_does_not_copy_from_a_damaged_index) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    size_t size = 0;
+    char *data = index_bytes(&fx, &size);
+    char *name = NULL; /* the class, somewhere in the section with all names */
+    for (size_t i = 0; i + 6 < size && !name; i++) {
+        name = memcmp(data + i, "UWorld", 6) == 0 ? data + i : NULL;
+    }
+    ASSERT_NOT_NULL(name);
+    memset(name, 0xFF, 6);
+    FILE *file = cbm_fopen(fx.index, "wb");
+    ASSERT_NOT_NULL(file);
+    fwrite(data, 1, size, file);
+    fclose(file);
+    free(data);
+    ASSERT_STR_EQ(find(&fx, "UWorld"), ""); /* a search does not notice */
+    ASSERT_TRUE(run_stage(&fx, true, &r));
+    ASSERT_EQ(r.scanned, 3);
+    ASSERT_EQ(r.reused, 0);
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "UWorld"), "Source/World.h:1");
+    close_fixture(&fx);
+    PASS();
+}
+
+static bool put_bytes(const fixture_t *fx, const char *path, const void *data, size_t size) {
+    char full[CBM_SZ_2K];
+    snprintf(full, sizeof(full), "%s/%s", fx->root, path);
+    FILE *file = cbm_fopen(full, "wb");
+    bool done = file && fwrite(data, 1, size, file) == size;
+    return file && fclose(file) == 0 && done;
+}
+
+TEST(names_stage_reads_utf16_without_a_mark) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    static const wchar_t little[] = L"/* \x041A\x043E\x0434 */\nclass LittleEndian {};\n";
+    static const wchar_t text[] = L"// text\nclass BigEndian {};\n";
+    wchar_t big[64];
+    size_t count = wcslen(text);
+    for (size_t i = 0; i < count; i++) {
+        big[i] = _byteswap_ushort(text[i]);
+    }
+    char binary[600] = "class Binary {};\n";
+    for (size_t i = 100; i < sizeof(binary); i++) {
+        binary[i] = (char)(i % 3 ? i : 0);
+    }
+    ASSERT_TRUE(put_bytes(&fx, "little.h", little, wcslen(little) * sizeof(wchar_t)));
+    ASSERT_TRUE(put_bytes(&fx, "big.h", big, count * sizeof(wchar_t)));
+    ASSERT_TRUE(put_bytes(&fx, "binary.h", binary, sizeof(binary)));
+    ASSERT_TRUE(put_bytes(&fx, "accident.h", "class Accident\0 {};\nclass Behind {};\nint a, b, c, d;\n", 54));
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    ASSERT_EQ(r.failure_count, 1);
+    ASSERT_STR_EQ(r.failures[0].path, "binary.h");
+    ASSERT_NOT_NULL(strstr(r.failures[0].reason, "zero bytes"));
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "LittleEndian"), "little.h:2");
+    ASSERT_STR_EQ(find(&fx, "BigEndian"), "big.h:2");
+    ASSERT_STR_EQ(find(&fx, "Behind"), "accident.h:2");
+
+    /* A file that is no text any more loses its symbols. */
+    ASSERT_TRUE(put_bytes(&fx, "big.h", binary, sizeof(binary)));
+    ASSERT_TRUE(run_stage(&fx, true, &r));
+    ASSERT_EQ(r.failure_count, 2);
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "BigEndian"), "");
+    ASSERT_TRUE(is_like_a_fresh_one(&fx));
+    close_fixture(&fx);
+    PASS();
+}
+
+TEST(names_stage_tells_inc_files_in_cpp_from_others) {
+    static const struct {
+        const char *file, *text, *name;
+        bool found;
+    } cases[] = {
+        {"port_def.inc", "// Copyright\n\n/* About\n * this */\n#ifndef FROM_PORT\n#define FROM_PORT 1\n#endif\n",
+         "FROM_PORT", true},
+        {"int128.inc", "constexpr uint64_t Int128Low64(int128 v) { return v.lo_; }\n", "Int128Low64", true},
+        {"table.inc", "static\nF32 DecibelTable[ 2 ] =\n{ 1.0F, 2.0F };\n", "DecibelTable", true},
+        {"pascal.inc", "{$IFNDEF X}\n{$DEFINE FromPascal}\n{$ENDIF}\nconst FromPascal = 1;\n", "FromPascal", false},
+        {"os400.inc", "      /if not defined(ZLIB_H_)\n      /define FromOs400\n", "FromOs400", false},
+        {"recipe2.inc", "# define FromRecipe\nSUMMARY = \"x\"\nstatic FromRecipe() {}\n", "FromRecipe", false},
+        {"page.inc", "<?php\nclass FromPhp {}\n", "FromPhp", false},
+        {"comment.inc", "/* never closed", "closed", false},
+        {"empty.inc", "", "empty", false},
+        {"app.m", "// Copyright\n#import <UIKit/UIKit.h>\n@interface FromObjC\n@end\n", "FromObjC", true},
+        {"grid.m", "(* ::Package:: *)\nBeginPackage[\"x\"]\nFromWolfram::usage = \"y\";\n", "FromWolfram", false},
+        {"matrix.m", "% help\nfunction y = FromMatlab(x)\nstruct FromMatlab {};\n", "FromMatlab", false},
+    };
+    enum { CASES = sizeof(cases) / sizeof(cases[0]) };
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    for (size_t i = 0; i < CASES; i++) {
+        put(&fx, cases[i].file, cases[i].text);
+    }
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    ASSERT_EQ(r.failure_count, 0);
+    cbm_name_report_free(&r);
+    for (size_t i = 0; i < CASES; i++) {
+        const char *at = find(&fx, cases[i].name);
+        if (cases[i].found ? strncmp(at, cases[i].file, strlen(cases[i].file)) != 0 : at[0]) {
+            printf("%s: %s ", cases[i].file, at);
+            FAIL("scanned with the wrong language");
+        }
+    }
+    close_fixture(&fx);
+    PASS();
+}
+
+/* The scanners read more extensions than the graph stage knows. */
+TEST(names_stage_lists_every_extension_of_the_scanners) {
+    static const char *const files[] = {"a.mm", "b.m", "c.tcc", "d.hpp11", "e.ispc", "f.isph", "g.cpp", NULL};
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    for (int i = 0; files[i]; i++) {
+        char text[64];
+        snprintf(text, sizeof(text), "struct Only%c { int Value; };\n", files[i][0]);
+        put(&fx, files[i], text);
+    }
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    ASSERT_EQ(r.files, 3 + 7);
+    cbm_name_report_free(&r);
+    for (int i = 0; files[i]; i++) {
+        char name[16];
+        snprintf(name, sizeof(name), "Only%c", files[i][0]);
+        ASSERT_EQ(strncmp(find(&fx, name), files[i], strlen(files[i])), 0);
+    }
+    const char **extensions = cbm_source_extensions();
+    for (int i = 0; extensions[i]; i++) {
+        for (int k = 0; k < i; k++) {
+            ASSERT_STR_NEQ(extensions[i], extensions[k]);
+        }
+    }
+    free((void *)extensions);
+
+    /* ISPC kernels of a library only if everything is wanted. */
+    put(&fx, "Source/ThirdParty/zip/kernel.ispc", "export void ZipKernel() {}\n");
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "ZipKernel"), "");
+    cbm_name_stage_opts_t all = {.root = fx.root, .index_path = fx.index, .third_party = CBM_THIRD_PARTY_ALL};
+    ASSERT_TRUE(cbm_name_stage_run(&all, &r));
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "ZipKernel"), "Source/ThirdParty/zip/kernel.ispc:1");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* As in UnrealString.h: three classes share one body, and a macro names the class in it. */
+TEST(find_symbol_finds_members_of_a_class_named_by_a_macro) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    put(&fx, "Shared.h.inl",
+        "class UE_STRING_CLASS {\npublic:\n    int Len() const { return 0; }\n    int "
+        "Printf();\n};\n");
+    put(&fx, "Wide.h",
+        "#pragma once\n#define UE_STRING_CLASS FString\n#include \"Shared.h.inl\"\n#undef "
+        "UE_STRING_CLASS\n");
+    put(&fx, "Narrow.h",
+        "#pragma once\n#define UE_STRING_CLASS FAnsi\n#include \"Shared.h.inl\"\n#undef "
+        "UE_STRING_CLASS\n");
+    put(&fx, "Other.h", "struct FOther { int Printf(); };\nstruct FText {};\n");
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "FString::Printf"), "Shared.h.inl:4");
+    ASSERT_STR_EQ(find(&fx, "fansi::len"), "Shared.h.inl:3");
+    ASSERT_STR_EQ(find(&fx, "FText::Printf"), "");
+    ASSERT_STR_EQ(find(&fx, "FOther::Printf"), "Other.h:1");
     close_fixture(&fx);
     PASS();
 }
@@ -144,7 +474,8 @@ TEST(names_stage_reads_other_encodings_and_inc_files) {
     PASS();
 }
 
-/* A file that breaks the scanner costs only itself, and not even that if an earlier index has it. */
+/* A file that breaks the scanner costs only itself, and not even that if an earlier index has it.
+ */
 static int check_broken_file(const char *kind) {
     fixture_t fx;
     cbm_name_report_t r;
@@ -195,6 +526,90 @@ TEST(names_stage_survives_a_crash_in_the_scanner) {
 
 TEST(names_stage_goes_on_when_the_scanner_hangs) {
     ASSERT_EQ(check_broken_file("hang"), 0);
+    PASS();
+}
+
+/* The thread of a file that is given up may be at the end of it, or at the next one already.
+ * Whatever happens: a file is either reported or in the index. */
+TEST(names_stage_never_gives_up_the_wrong_file) {
+    enum { FILES = 150, FUNCTIONS = 8000 };
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    char *text = malloc(FUNCTIONS * 40);
+    ASSERT_NOT_NULL(text);
+    for (int i = 0; i < FILES; i++) {
+        size_t len = (size_t)sprintf(text, "int Number%d() { return 1; }\n", i);
+        for (int k = 0; k < (i % 3 ? 50 : FUNCTIONS); k++) {
+            len += (size_t)sprintf(text + len, "int Filler%d(int a) { return a; }\n", k);
+        }
+        char name[32];
+        snprintf(name, sizeof(name), "Many/F%d.cpp", i);
+        put(&fx, name, text);
+    }
+    free(text);
+    size_t given_up = 0;
+    for (int round = 0; round < 20; round++) {
+        cbm_name_stage_opts_t opts = {.root = fx.root, .index_path = fx.index, .file_limit_ms = -1, .threads = 4};
+        ASSERT_TRUE(cbm_name_stage_run(&opts, &r));
+        bool reported[FILES] = {false};
+        for (size_t i = 0; i < r.failure_count; i++) {
+            int file = -1;
+            if (sscanf(r.failures[i].path, "Many/F%d.cpp", &file) == 1) {
+                ASSERT_FALSE(reported[file]);
+                reported[file] = true;
+                given_up++;
+            }
+        }
+        cbm_name_report_free(&r);
+        for (int i = 0; i < FILES; i++) {
+            char name[32], place[32];
+            snprintf(name, sizeof(name), "Number%d", i);
+            snprintf(place, sizeof(place), "Many/F%d.cpp:1", i);
+            ASSERT_EQ(strcmp(find(&fx, name), place) == 0, !reported[i]);
+        }
+    }
+    printf("(%zu given up) ", given_up);
+    close_fixture(&fx);
+    PASS();
+}
+
+static void *save_again_and_again(void *context) {
+    cbm_name_project_t project = {.name = "busy", .root = "K:/x", .mode = "symbols"};
+    for (int i = 0; i < 200; i++) {
+        project.files = i;
+        if (!cbm_name_project_save(&project)) {
+            atomic_store((atomic_int *)context, -1);
+            return NULL;
+        }
+    }
+    atomic_store((atomic_int *)context, 1);
+    return NULL;
+}
+
+/* A search that comes while an index is published must find the description of the project. */
+TEST(names_project_is_readable_while_it_is_replaced) {
+    fixture_t fx;
+    ASSERT_TRUE(open_fixture(&fx));
+    ASSERT_EQ(cbm_mkdir_p(TH_PATH(fx.base, "cache"), 0755), true);
+    cbm_name_project_t project = {.name = "busy", .root = "K:/x"};
+    ASSERT_TRUE(cbm_name_project_save(&project));
+    atomic_int state = 0;
+    cbm_thread_t writer;
+    ASSERT_EQ(cbm_thread_create(&writer, 0, save_again_and_again, &state), 0);
+    int failed = 0, loaded = 0;
+    while (!atomic_load(&state)) {
+        cbm_name_project_t now;
+        bool done = cbm_name_project_load("busy", &now);
+        failed += !done;
+        loaded += done;
+        cbm_name_project_free(&now);
+    }
+    cbm_thread_join(&writer);
+    ASSERT_EQ(atomic_load(&state), 1);
+    ASSERT_EQ(failed, 0);
+    ASSERT_GT(loaded, 0);
+    close_fixture(&fx);
     PASS();
 }
 
@@ -261,6 +676,7 @@ TEST(find_symbol_works_without_a_graph) {
     ASSERT_TRUE(answers(srv, "find_symbol", "{\"name\":\"UWorld::Tick\",\"kind\":\"method\"}", "Source/World.cpp:3"));
     ASSERT_TRUE(answers(srv, "find_symbol", "{\"name\":\"tick\",\"kind\":\"type\"}", "total: 0"));
     ASSERT_TRUE(answers(srv, "find_symbol", "{\"name\":\"tick\",\"kind\":\"klass\"}", "unknown kind"));
+    ASSERT_TRUE(answers(srv, "find_symbol", "{\"name\":\"FOther::Tick\"}", "Nothing in that scope"));
     ASSERT_TRUE(answers(srv, "find_symbol", "{\"project\":\"small\"}", "name is required"));
     ASSERT_TRUE(answers(srv, "find_symbol", "{\"name\":\"zip\",\"path\":\"Source/ThirdParty/\"}", "zip.h:1"));
     ASSERT_TRUE(answers(srv, "find_symbol", "{\"name\":\"worl\",\"format\":\"json\"}", "\"at\":\"Source/World.h:1\""));
@@ -291,6 +707,52 @@ TEST(find_symbol_sees_a_new_index_at_once) {
     put(&fx, "Source/World.h", "\n\nclass UWorldTwo {};\n");
     free(index_as(srv, &fx, ",\"mode\":\"symbols\""));
     ASSERT_TRUE(answers(srv, "find_symbol", "{\"name\":\"worldtwo\"}", "Source/World.h:3"));
+    cbm_mcp_server_free(srv);
+    close_fixture(&fx);
+    PASS();
+}
+
+TEST(index_repository_rescans_on_demand) {
+    fixture_t fx;
+    ASSERT_TRUE(open_fixture(&fx));
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    static const char *const calls[][2] = {{"", "\"scanned\":3"},
+                                           {"", "\"scanned\":0,\"reused\":3"},
+                                           {",\"rescan\":true", "\"scanned\":3,\"reused\":0"},
+                                           {",\"rescan\":false", "\"scanned\":0,\"reused\":3"}};
+    for (int i = 0; i < 4; i++) {
+        char more[64];
+        snprintf(more, sizeof(more), ",\"mode\":\"symbols\"%s", calls[i][0]);
+        char *text = index_as(srv, &fx, more);
+        ASSERT_NOT_NULL(strstr(text, calls[i][1]));
+        free(text);
+    }
+    cbm_mcp_server_free(srv);
+    close_fixture(&fx);
+    PASS();
+}
+
+/* "small" is a name, also where a folder of that name is in the current directory. */
+TEST(index_repository_takes_a_name_as_a_name) {
+    fixture_t fx;
+    ASSERT_TRUE(open_fixture(&fx));
+    char folder[CBM_SZ_1K], *here = _getcwd(NULL, 0);
+    snprintf(folder, sizeof(folder), "%s/small", fx.base);
+    ASSERT_EQ(th_mkdir_p(folder), 0);
+    ASSERT_EQ(_chdir(fx.base), 0);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    char *names = index_as(srv, &fx, ",\"mode\":\"symbols\"");
+    char *graph = index_as(srv, &fx, "");
+    bool status = answers(srv, "index_status", "{\"project\":\"small\"}", "small");
+    bool found = answers(srv, "search_graph", "{\"project\":\"small\",\"name_pattern\":\"Helper\"}", "World.cpp");
+    int back = _chdir(here);
+    free(here);
+    ASSERT_EQ(back, 0);
+    ASSERT_NOT_NULL(strstr(names, "\"project\":\"small\""));
+    ASSERT_NOT_NULL(strstr(graph, "\"project\":\"small\""));
+    ASSERT_TRUE(status && found);
+    free(names);
+    free(graph);
     cbm_mcp_server_free(srv);
     close_fixture(&fx);
     PASS();
@@ -332,7 +794,8 @@ TEST(index_options_are_remembered_and_hold_for_the_graph) {
 
 /* ---- files that break the graph stage ---- */
 
-/* The program itself as far as this matters: it indexes in a worker process and prints the answer. */
+/* The program itself as far as this matters: it indexes in a worker process and prints the answer.
+ */
 TEST_ROLE(names_indexing_host) {
     if (argc != 3) {
         return 2;
@@ -396,7 +859,8 @@ static int check_quarantine(const char *kind, const char *phase, int more_files)
     ASSERT_TRUE(answers(srv, "find_symbol", "{\"name\":\"FromBad\"}", "Source/Bad.cpp:1"));
     ASSERT_TRUE(answers(srv, "search_graph", "{\"project\":\"small\",\"name_pattern\":\"Helper\"}", "World.cpp"));
 
-    /* Remembered: with the same fault the next run does not even try. It does once the file has changed. */
+    /* Remembered: with the same fault the next run does not even try. It does once the file has
+     * changed. */
     text = index_in_worker(&fx, fault);
     ASSERT_NOT_NULL(strstr(text, "\"status\":\"indexed\""));
     free(text);
@@ -428,12 +892,24 @@ TEST(graph_stage_goes_on_without_a_file_that_hangs_it) {
 
 SUITE(names_stage) {
     RUN_TEST(names_stage_scans_once_and_reuses_what_did_not_change);
+    RUN_TEST(names_pool_runs_everything_once_even_beside_hanging_threads);
+    RUN_TEST(names_stage_sees_a_change_behind_a_restored_time);
+    RUN_TEST(names_stage_takes_the_marks_of_unchanged_files_from_the_listing);
+    RUN_TEST(names_stage_does_not_copy_from_a_damaged_index);
+    RUN_TEST(names_stage_reads_utf16_without_a_mark);
+    RUN_TEST(names_stage_tells_inc_files_in_cpp_from_others);
+    RUN_TEST(names_stage_lists_every_extension_of_the_scanners);
+    RUN_TEST(find_symbol_finds_members_of_a_class_named_by_a_macro);
     RUN_TEST(names_stage_reads_other_encodings_and_inc_files);
     RUN_TEST(names_stage_survives_a_crash_in_the_scanner);
     RUN_TEST(names_stage_goes_on_when_the_scanner_hangs);
+    RUN_TEST(names_stage_never_gives_up_the_wrong_file);
+    RUN_TEST(names_project_is_readable_while_it_is_replaced);
     RUN_TEST(names_stage_keeps_the_old_index_when_cancelled);
     RUN_TEST(find_symbol_works_without_a_graph);
     RUN_TEST(find_symbol_sees_a_new_index_at_once);
+    RUN_TEST(index_repository_rescans_on_demand);
+    RUN_TEST(index_repository_takes_a_name_as_a_name);
     RUN_TEST(index_options_are_remembered_and_hold_for_the_graph);
     RUN_TEST(graph_stage_goes_on_without_a_file_that_crashes_it);
     RUN_TEST(graph_stage_finds_the_crashing_file_among_parallel_ones);

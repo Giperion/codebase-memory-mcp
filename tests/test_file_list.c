@@ -51,6 +51,9 @@ TEST(file_list_sorted_by_path) {
     ASSERT_NOT_NULL(file);
     ASSERT_EQ(file->size, 7);
     ASSERT_TRUE(file->mtime > 0);
+    ASSERT_TRUE(file->changed >= file->mtime);
+    ASSERT_TRUE(file->id != 0);
+    ASSERT_FALSE(file->early);
     ASSERT_EQ(file->flags, 0);
     ASSERT_NULL(list.warnings);
     ASSERT_NULL(list.enabled_plugins);
@@ -213,6 +216,70 @@ TEST(file_list_threads_agree) {
     PASS();
 }
 
+/* What on_files() got: every path with a blank behind it. */
+typedef struct {
+    SRWLOCK lock;
+    char paths[4096];
+    size_t count;
+    uint32_t flags;
+} early_t;
+
+static void take_early(void *context, const cbm_listed_file_t *files, size_t count) {
+    early_t *early = context;
+    AcquireSRWLockExclusive(&early->lock);
+    for (size_t i = 0; i < count; i++) {
+        size_t used = strlen(early->paths);
+        snprintf(early->paths + used, sizeof(early->paths) - used, "%s ", files[i].path);
+        early->flags |= files[i].flags;
+        early->count += files[i].early && files[i].size == 7 && files[i].changed;
+    }
+    ReleaseSRWLockExclusive(&early->lock);
+}
+
+/* Files come early if nothing can leave them out any more, and `early` says which. */
+TEST(file_list_passes_on_files_while_it_runs) {
+    static const char *const files[] = {"a.h",    "x/b.h", "x/ThirdParty/c.h", "P/P.uplugin", "P/Source/d.h",
+                                        "x/no.h", NULL};
+    char *root = make_tree(files);
+    th_write_file(TH_PATH(root, ".cbmignore"), "no.h\n");
+    for (int third_party_none = 0; third_party_none < 2; third_party_none++) {
+        early_t early = {.lock = SRWLOCK_INIT};
+        cbm_file_list_opts_t opts = {.root = root,
+                                     .extensions = EXTENSIONS,
+                                     .third_party = third_party_none ? CBM_THIRD_PARTY_NONE : CBM_THIRD_PARTY_USED,
+                                     .on_files = take_early,
+                                     .on_files_context = &early};
+        cbm_file_list_t list;
+        ASSERT_TRUE(cbm_file_list_build(&opts, &list));
+        ASSERT_EQ(list.count, third_party_none ? 3 : 4);
+        ASSERT_EQ(early.count, list.count);
+        ASSERT_EQ(early.flags & CBM_FILEF_PLUGIN, CBM_FILEF_PLUGIN); /* known although the .uplugin is in its parent */
+        for (size_t i = 0; i < list.count; i++) {
+            ASSERT_TRUE(list.files[i].early);
+            ASSERT_NOT_NULL(strstr(early.paths, list.files[i].path));
+        }
+        cbm_file_list_free(&list);
+    }
+    /* With a project to be found, plugins and third-party code have to wait. */
+    early_t early = {.lock = SRWLOCK_INIT};
+    cbm_file_list_opts_t opts = {.root = root,
+                                 .extensions = EXTENSIONS,
+                                 .find_uproject = true,
+                                 .on_files = take_early,
+                                 .on_files_context = &early};
+    cbm_file_list_t list;
+    ASSERT_TRUE(cbm_file_list_build(&opts, &list));
+    ASSERT_EQ(list.count, 4);
+    ASSERT_EQ(early.count, 2);
+    ASSERT_NOT_NULL(strstr(early.paths, "a.h "));
+    ASSERT_NOT_NULL(strstr(early.paths, "x/b.h "));
+    ASSERT_FALSE(find_file(&list, "P/Source/d.h")->early);
+    ASSERT_FALSE(find_file(&list, "x/ThirdParty/c.h")->early);
+    cbm_file_list_free(&list);
+    th_cleanup(root);
+    PASS();
+}
+
 TEST(file_list_third_party_flag) {
     static const char *const files[] = {"lib/a.h",
                                         "src/ThirdParty/x/a.h",
@@ -258,6 +325,7 @@ SUITE(file_list) {
     RUN_TEST(file_list_does_not_follow_links);
     RUN_TEST(file_list_long_and_unicode_paths);
     RUN_TEST(file_list_threads_agree);
+    RUN_TEST(file_list_passes_on_files_while_it_runs);
     RUN_TEST(file_list_third_party_flag);
     RUN_TEST(file_list_bad_root);
 }

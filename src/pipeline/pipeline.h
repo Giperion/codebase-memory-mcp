@@ -54,6 +54,10 @@ cbm_pipeline_t *cbm_pipeline_new(const char *repo_path, const char *db_path, cbm
  * CPU headroom; foreground pipelines retain the initial-index all-core policy. */
 void cbm_pipeline_set_background(cbm_pipeline_t *p, bool background);
 
+/* Index the files the name index lists instead of those of the pipeline's own walk. The selection
+ * and its strings are borrowed until the pipeline is freed. */
+void cbm_pipeline_set_selection(cbm_pipeline_t *p, const cbm_source_selection_t *selection);
+
 /* Resolve the worker policy for this pipeline, including environment
  * overrides. */
 int cbm_pipeline_worker_count(const cbm_pipeline_t *p);

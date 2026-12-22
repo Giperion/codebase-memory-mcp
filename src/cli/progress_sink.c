@@ -393,6 +393,23 @@ static void on_extract_progress(const char *line) {
     }
 }
 
+static void on_names_listed(const char *line) {
+    char files[CBM_SZ_32] = {0};
+    (void)extract_kv(line, "files", files, (int)sizeof(files));
+    (void)fprintf(s_out, "Names: scanning %s files\n", files);
+    (void)fflush(s_out);
+}
+
+static void on_names_published(const char *line) {
+    char symbols[CBM_SZ_32] = {0};
+    char times[CBM_SZ_64] = {0};
+    (void)extract_kv(line, "symbols", symbols, (int)sizeof(symbols));
+    (void)extract_kv(line, "list_scan_write_ms", times, (int)sizeof(times));
+    (void)fprintf(s_out, "Names: %s symbols, find_symbol is ready (list+scan+write %s ms)\n",
+                  symbols, times);
+    (void)fflush(s_out);
+}
+
 /* Event dispatch table. */
 typedef struct {
     const char *msg;
@@ -400,6 +417,8 @@ typedef struct {
 } event_handler_t;
 
 static const event_handler_t handlers[] = {
+    {"names.listed", on_names_listed},
+    {"names.published", on_names_published},
     {"pipeline.discover", on_discover},
     {"pipeline.route", on_route},
     {"pass.start", on_pass_start},

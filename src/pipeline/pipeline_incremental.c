@@ -632,11 +632,6 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
     }
     *out = NULL;
     *out_count = 0;
-    cbm_discover_opts_t opts = {
-        .mode = (cbm_index_mode_t)cbm_pipeline_get_mode(p),
-        .ignore_file = NULL,
-        .max_file_size = 0,
-    };
     cbm_file_info_t *fresh_files = NULL;
     int fresh_file_count = 0;
     char **fresh_excluded = NULL;
@@ -650,9 +645,9 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
     int rc = cbm_git_context_resolve(repo_path, &fresh_git_ctx);
     if (rc == 0) {
         cbm_set_user_lang_config(fresh_userconfig);
-        rc = cbm_discover_ex2(repo_path, &opts, &fresh_files, &fresh_file_count, &fresh_excluded,
-                              &fresh_excluded_count, &fresh_ignored, &fresh_ignored_count,
-                              &fresh_ignored_total);
+        rc = cbm_pipeline_discover(p, (cbm_index_mode_t)cbm_pipeline_get_mode(p), &fresh_files,
+                                   &fresh_file_count, &fresh_excluded, &fresh_excluded_count,
+                                   &fresh_ignored, &fresh_ignored_count, &fresh_ignored_total);
     }
     if (rc == 0) {
         rc = cbm_pipeline_build_semantic_manifest(
@@ -666,6 +661,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
     cbm_discover_free_excluded(fresh_excluded, fresh_excluded_count);
     cbm_discover_free_ignored(fresh_ignored, fresh_ignored_count);
     return rc;
+}
+
+/* Files left out are reported anew by every run; an old report must not be carried over. */
+static bool coverage_is_of_this_run(const char *kind) {
+    return kind && (strncmp(kind, "not_indexed", 11) == 0 || strcmp(kind, "crash") == 0 ||
+                    strcmp(kind, "hang") == 0);
 }
 
 /* ── File classification ─────────────────────────────────────────── */
@@ -765,13 +766,14 @@ static bool *classify_files(cbm_file_info_t *files, int file_count, cbm_file_has
  * deleted should be classified as deleted from the indexer's perspective
  * because the indexer follows symlinks during discovery — a stale symlink
  * has no source to parse. */
-static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int file_count,
+static int find_deleted_files(const cbm_pipeline_t *p, cbm_file_info_t *files, int file_count,
                               cbm_file_hash_t *stored, int stored_count, char ***out_deleted,
                               cbm_file_hash_t **out_mode_skipped, int *out_mode_skipped_count) {
     *out_deleted = NULL;
     *out_mode_skipped = NULL;
     *out_mode_skipped_count = 0;
 
+    const char *repo_path = cbm_pipeline_repo_path(p);
     if (!repo_path) {
         /* Misconfigured pipeline. Preserve everything rather than risk
          * silently re-introducing the destructive overwrite this function
@@ -822,7 +824,9 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
             preserve = true;
         } else {
             struct stat st;
-            if (stat(abs_path, &st) == 0) {
+            if (cbm_pipeline_deselects(p, stored[i].rel_path)) {
+                preserve = false;
+            } else if (stat(abs_path, &st) == 0) {
                 /* File exists on disk — mode-skipped, not deleted. */
                 preserve = true;
             } else if (errno != ENOENT && errno != ENOTDIR) {
@@ -2527,8 +2531,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     if (cov) {
         for (int i = 0; i < old_cov_count; i++) {
-            bool by_design = old_cov[i].kind && strncmp(old_cov[i].kind, "not_indexed", 11) == 0;
-            if (!by_design && old_cov[i].rel_path &&
+            if (!coverage_is_of_this_run(old_cov[i].kind) && old_cov[i].rel_path &&
                 !cbm_ht_get(stale_surface_set, old_cov[i].rel_path)) {
                 cov[cov_n++] = old_cov[i];
             }
@@ -2864,9 +2867,8 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     char **deleted = NULL;
     cbm_file_hash_t *mode_skipped = NULL;
     int mode_skipped_count = 0;
-    int deleted_count =
-        find_deleted_files(cbm_pipeline_repo_path(p), files, file_count, stored, stored_count,
-                           &deleted, &mode_skipped, &mode_skipped_count);
+    int deleted_count = find_deleted_files(p, files, file_count, stored, stored_count, &deleted,
+                                           &mode_skipped, &mode_skipped_count);
 
     cbm_log_info("incremental.classify", "changed", itoa_buf(n_changed), "unchanged",
                  itoa_buf(n_unchanged), "deleted", itoa_buf(deleted_count), "mode_skipped",
@@ -3169,8 +3171,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
             cbm_ht_set(changed_set, changed_files[i].rel_path, &changed_files[i]);
         }
         for (int i = 0; i < old_cov_count; i++) {
-            bool by_design = old_cov[i].kind && strncmp(old_cov[i].kind, "not_indexed", 11) == 0;
-            if (!by_design && old_cov[i].rel_path &&
+            if (!coverage_is_of_this_run(old_cov[i].kind) && old_cov[i].rel_path &&
                 !cbm_ht_get(changed_set, old_cov[i].rel_path)) {
                 cov[cov_n++] = old_cov[i];
             }

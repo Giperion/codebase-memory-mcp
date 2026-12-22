@@ -29,6 +29,7 @@
 #include "lsp/rust_cargo.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/constants.h"
+#include "foundation/crash_marker.h"
 #include "foundation/hash_table.h"
 #include "foundation/log.h"
 #include "foundation/platform.h"
@@ -1416,9 +1417,11 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
                                  &imp_keys, &imp_vals, &imp_count);
 
         bool had_error = cache[i]->has_error;
+        cbm_crash_marker_enter(files[i].rel_path);
         cbm_pxc_dispatch_file(lang, cache[i], source, source_len, files[i].rel_path, def_modules[i],
                               &cross_registries, module_def_index, all_defs, def_count, imp_keys,
                               imp_vals, imp_count, NULL, NULL);
+        cbm_crash_marker_leave();
         if (!had_error && cache[i]->has_error && ctx->pipeline)
             cbm_pipeline_add_file_error(ctx->pipeline, files[i].rel_path, cache[i]->error_msg,
                                         "lsp_skipped");

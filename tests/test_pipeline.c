@@ -12143,7 +12143,7 @@ TEST(pipeline_nested_fixture_graph_has_endpoints) {
  * repo root, matches the excluded dir itself and its subtree, but never
  * sibling names sharing a prefix. Regression guard for issue #792. */
 TEST(pipeline_relpath_excluded_boundary) {
-    char *excluded[] = {(char *)"vendor_big", (char *)"packages/big"};
+    char *excluded[] = {(char *)"packages/big", (char *)"vendor_big"}; /* sorted */
 
     /* Exact match and subtree paths are excluded. */
     ASSERT_TRUE(cbm_pipeline_relpath_is_excluded("vendor_big", excluded, 2));

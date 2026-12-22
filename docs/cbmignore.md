@@ -15,6 +15,8 @@ Unlike `.gitignore`, it has no effect on git itself — it only shapes what the
 indexer sees. Commit it to share indexing excludes with your team, or list it
 in `.gitignore` to keep personal excludes untracked.
 
+Both stages, the name index and the call graph, read the same files.
+
 To verify it works: directory subtrees skipped during discovery are reported
 in the `index_repository` response under `excluded`
 (`{"dirs": [up to 25 paths], "count": <total>, "truncated": <bool>}`).
@@ -62,53 +64,27 @@ snapshots/
 !main.c
 ```
 
-## Precedence
+## Order of the rules
 
-Discovery applies its filters in a fixed order. In general, the first layer
-that rejects a path wins, except `.cbmignore` negations (layer 4) can un-skip
-ordinary built-in skip directories from layer 1 and rescue paths from layer 5.
-For directories:
+For a folder, the first rule that applies decides:
 
-1. **Built-in skip list** — `.git`, `node_modules`, `dist`, `target`,
-   `vendor`, tool caches, etc. (60+ names; the fast/moderate index modes add
-  more, e.g. `docs`, `examples`, `testdata`). A folder called `env` is
-  skipped only when it is a Python environment (it holds `pyvenv.cfg`,
-  `bin/activate`, `Scripts/activate` or `conda-meta/history`). A `.cbmignore` negation
-  (for example `!target/` or `!deploy/`) can un-skip these directories, except the
-  non-negatable safety core: `.git`, `node_modules`, `.worktrees`, and
-  `.claude-worktrees`.
-2. **Repo `.gitignore`** — `<repo>/.gitignore` merged with
-   `<git-common-dir>/info/exclude` (worktree-aware); later patterns win on
-   conflict. Honored even when the indexed directory is not a git repo root.
-3. **Nested `.gitignore` files** — picked up during the walk and matched
-   relative to their own directory.
-4. **`.cbmignore`** — a positive match skips the path; a negated match can
-  un-skip built-in skip dirs from layer 1 (except the safety core) and can
-  also rescue paths from layer 5.
-5. **Git global excludes** — `core.excludesFile` from `~/.gitconfig` or the
-   XDG git config (default `$XDG_CONFIG_HOME/git/ignore`); consulted only
-   when the project is a git repo with a config.
+1. `.git` is never read.
+2. `.cbmignore`: a match leaves the folder out, a negated match (`!Saved/`) brings it back, whatever
+   the rules below say.
+3. Folders of tools: names that start with a dot, `node_modules`, `__pycache__`, `CMakeFiles` ...
+4. Output of a build: `Intermediate`, `Binaries`, `Saved` and `DerivedDataCache` (below a folder
+   `Source` or `src` only beside a `.uproject` or `.uplugin`), `obj` and `bin` beside a `.csproj`,
+   `target` beside a `Cargo.toml`.
+5. `.gitignore`, outside Unreal Engine trees only: that of the engine hides game projects and
+   downloaded sources. The answer of `index_repository` names what it left out under `warnings`.
 
-For files, built-in suffix filters (`.png`, `.o`, `.db`, …; fast modes add
-archives, media, lockfiles, `.min.js`, …) and fast-mode filename/substring
-filters run **before** the ignore files, and a maximum-file-size cap runs
-after them; none of these are overridable from `.cbmignore`. Symlinks are
-always skipped.
+Plugins and third-party code that the chosen Unreal project does not use are left out afterwards,
+see `uproject` and `third_party` in the [README](../README.md); a folder brought back by rule 2 stays.
 
-## Negation (`!`) — current behavior
+A file is left out when `.cbmignore` matches it or when its name says that it is generated
+(`*.generated.h`, `*.gen.cpp`, `*.g.cs` ...). A `.gitignore` rule for single files has no effect. The modes
+`moderate` and `fast` leave more files out of the graph (`docs`, `examples`, `testdata` ...), not out
+of the names. Links are not followed.
 
-- **Within `.cbmignore`**: standard gitignore semantics. Patterns are
-  evaluated top to bottom and the last matching pattern wins, so
-  `!pattern` re-includes something an earlier line excluded.
-- **Parent pruning** (same caveat as git): when a directory is excluded, the
-  walk never descends into it — you cannot re-include a file whose parent
-  directory is excluded. Negate the directory itself if you need its
-  contents.
-- **Across layers**: a `.cbmignore` negation overrides the **git global
-  excludes** layer and can also un-skip ordinary built-in skip directories.
-  Example: your `~/.config/git/ignore` ignores `*.inl`, but this project's
-  should be indexed — add `!*.inl` to `.cbmignore`. Negation still cannot
-  override the safety core built-in dirs (`.git`, `node_modules`,
-  `.worktrees`, `.claude-worktrees`), the repo `.gitignore`/`info/exclude`,
-  nested `.gitignore` files, the built-in suffix/filename filters, or the
-  size cap.
+Within `.cbmignore` the last matching pattern wins, so `!pattern` brings back something an earlier
+line excluded. A file whose folder is left out cannot be brought back; negate the folder.

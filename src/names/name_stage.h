@@ -1,0 +1,47 @@
+/* The first stage of an index: list the files, scan each of them once, write the name index. */
+#ifndef CBM_NAME_STAGE_H
+#define CBM_NAME_STAGE_H
+
+#include "discover/file_list.h"
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    const char *root;
+    const char *index_path; /* the file to write */
+    const char *uproject;   /* these three as in cbm_file_list_opts_t */
+    bool find_uproject;
+    cbm_third_party_t third_party;
+    bool reuse;                  /* take over unchanged files from the index that is at index_path now, */
+    const char *reuse_uproject;  /* unless it was built for another project than this one */
+    int threads;                 /* 0 = automatic */
+    int file_limit_ms;           /* time for one file, 0 = automatic; longer means that the scanner hangs */
+    const atomic_int *cancelled; /* or NULL */
+} cbm_name_stage_opts_t;
+
+typedef struct {
+    char *path;
+    const char *reason;
+} cbm_name_failure_t;
+
+typedef struct {
+    size_t files, symbols, scanned, reused;
+    size_t unused_plugin_files, unused_third_party_files;
+    uint64_t source_bytes, index_bytes;
+    int list_ms, scan_ms, write_ms;
+    char *uproject;    /* the project that was used, absolute; NULL if none */
+    char *warnings;    /* of the file listing, for the user; NULL if none */
+    const char *error; /* why the stage failed */
+    bool cancelled;
+    cbm_name_failure_t *failures; /* files that could not be read or that broke the scanner */
+    size_t failure_count;
+} cbm_name_report_t;
+
+/* False: no new index, the old one is untouched. The report must be freed in any case. */
+bool cbm_name_stage_run(const cbm_name_stage_opts_t *opts, cbm_name_report_t *report);
+void cbm_name_report_free(cbm_name_report_t *report);
+
+#endif

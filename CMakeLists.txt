@@ -34,7 +34,7 @@ set_source_files_properties(vendored/sqlite3/sqlite3.c PROPERTIES COMPILE_DEFINI
 
 # --- our code ----------------------------------------------------------------
 file(GLOB CORE CONFIGURE_DEPENDS src/cli/*.c src/discover/*.c src/foundation/*.c src/git/*.c src/graph_buffer/*.c
-  src/mcp/*.c src/pipeline/*.c src/store/*.c src/watcher/*.c ${X}/*.c)
+  src/lang/*.c src/mcp/*.c src/names/*.c src/pipeline/*.c src/store/*.c src/watcher/*.c ${X}/*.c)
 list(FILTER CORE EXCLUDE REGEX "/(ts_runtime|grammar_[a-z_]+)\\.c$")
 list(APPEND CORE ${X}/preprocessor.cpp)
 
@@ -63,3 +63,10 @@ target_link_libraries(tests PRIVATE mimalloc core_tests)
 target_compile_options(tests PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare)
 target_link_options(tests PRIVATE LINKER:/STACK:8388608)
 add_dependencies(tests codebase-memory-mcp) # test_exe.c runs it
+
+# --- reference symbols from clangd, to judge the scanners: "cmake --build --preset release --target oracle" ------
+file(GLOB ORACLE CONFIGURE_DEPENDS tests/oracle/*.cpp)
+add_executable(oracle EXCLUDE_FROM_ALL ${ORACLE} vendored/yyjson/yyjson.c vendored/sqlite3/sqlite3.c)
+target_include_directories(oracle PRIVATE vendored)
+target_link_libraries(oracle PRIVATE psapi)
+set_source_files_properties(${ORACLE} PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")

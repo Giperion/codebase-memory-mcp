@@ -34,6 +34,7 @@ enum {
 #define SLEN(s) (sizeof(s) - 1)
 #include "mcp/mcp.h"
 #include "mcp/mcp_internal.h"
+#include "mcp/mcp_names.h"
 #include "store/graph_mem.h"
 #include "store/store.h"
 #include <sqlite3.h>
@@ -165,6 +166,10 @@ static char *yy_doc_write_output(yyjson_mut_doc *doc, bool escape_reserved) {
 /* Tool payloads are the first encoding boundary. */
 static char *yy_doc_to_str(yyjson_mut_doc *doc) {
     return yy_doc_write_output(doc, true);
+}
+
+char *cbm_mcp_doc_to_str(yyjson_mut_doc *doc) {
+    return yy_doc_to_str(doc);
 }
 
 /* Payloads embedded in a JSON-RPC envelope have already crossed that boundary. */
@@ -416,16 +421,23 @@ typedef struct {
 static const tool_def_t TOOLS[] = {
     {"index_repository",
      "Index a repository, or update its existing index. Reports coverage gaps. Waits for the "
-     "whole index by default; a large repo can exceed a client's per-call deadline. async:true "
+     "whole index by default; a large repo can exceed a client's per-call deadline. Names come "
+     "first (seconds, then find_symbol works), the call graph after them. async:true "
      "starts (or joins) the index in this server and returns at once; poll with status:true (same "
      "repo_path) until state is succeeded, failed or cancelled. async needs an MCP session: the "
      "job ends with the server.",
      "{\"type\":\"object\",\"properties\":{\"repo_path\":{\"type\":\"string\",\"description\":"
      "\"Repository path\"},"
      "\"mode\":{\"type\":\"string\","
-     "\"enum\":[\"full\",\"moderate\",\"fast\"],"
+     "\"enum\":[\"full\",\"moderate\",\"fast\",\"symbols\"],"
      "\"default\":\"full\",\"description\":\"full: all files and #define macros; "
-     "moderate, fast: filtered files, no macros.\"},"
+     "moderate, fast: a graph of filtered files, no macros; symbols: names only, no graph.\"},"
+     "\"uproject\":{\"type\":\"string\",\"description\":\"Unreal Engine: path of the .uproject "
+     "whose "
+     "plugins are indexed, auto (the only game project below repo_path) or none (all plugins). "
+     "Remembered.\"},"
+     "\"third_party\":{\"type\":\"string\",\"enum\":[\"used\",\"all\",\"none\"],\"description\":"
+     "\"Third-party code: used (by the project), all or none. Remembered.\"},"
      "\"name\":{\"type\":\"string\",\"description\":"
      "\"Name override; Non-ASCII bytes are encoded; unsafe characters normalized.\"},"
      "\"index_worktree\":{\"type\":\"boolean\",\"default\":false,\"description\":"
@@ -439,12 +451,36 @@ static const tool_def_t TOOLS[] = {
      "instead of indexing. Pass the same repo_path (and name, if any) as the index call.\"}"
      "},\"required\":[\"repo_path\"]}"},
 
+    {"find_symbol",
+     "Find a class, function, field, enum or macro in milliseconds from any part of its name, best "
+     "match first, as path:line. Use it first for every 'where is X' and for half-remembered "
+     "names, "
+     "instead of grep or search_graph. C and C++.",
+     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":"
+     "\"Fragment (TaskGr), abbreviation (gtwrld = GetWorld), scoped (UWorld::Tick; UWorld:: lists "
+     "its "
+     "members) or words (static mesh component). Any case; prefixes like U, F may be omitted.\"},"
+     "\"kind\":{\"type\":\"string\",\"description\":\"type, class, struct, enum, enum_member, "
+     "alias, "
+     "delegate, function, field, variable, macro or namespace; several with commas.\"},"
+     "\"path\":{\"type\":\"string\",\"description\":\"Only below this folder, e.g. "
+     "Engine/Source/Runtime/.\"},"
+     "\"lang\":{\"type\":\"string\"},"
+     "\"limit\":{\"type\":\"integer\",\"default\":20,\"minimum\":1,\"maximum\":200},"
+     "\"project\":{\"type\":\"string\",\"description\":\"May be omitted in the project's folder or "
+     "when "
+     "there is only one.\"},"
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
+     "\"required\":[\"name\"]}"},
+
     {"search_graph",
-     "Find symbols via BM25 query or regex name/qn filters. Rows keep "
+     "Graph queries: symbols by label, degree, relationship or name/qn regex. To find a name use "
+     "find_symbol. Rows keep "
      "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
-     "Known name, no label: omit query, use anchored name_pattern ^Name$.",
+     "The qn is what trace_path and get_code_snippet take; known name: name_pattern ^Name$.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
-     "\"query\":{\"type\":\"string\",\"description\":\"BM25 full-text. Without label, Variable, "
+     "\"query\":{\"type\":\"string\",\"description\":\"Slow BM25 full-text over whole words, no "
+     "fragments: not for names (find_symbol). Without label, Variable, "
      "File, Folder, Project are excluded.\"},"
      "\"label\":{\"type\":\"string\"},"
      "\"name_pattern\":{\"type\":\"string\",\"description\":\"Symbol name regex; any label. "
@@ -520,7 +556,8 @@ static const tool_def_t TOOLS[] = {
 
     {"get_file_outline",
      "Declaration outline of one exact repository-relative file: optional exact label filter, "
-     "source order, exact total/offset/limit paging; file/folder/container nodes excluded.",
+     "source order, exact total/offset/limit paging; file/folder/container nodes excluded. A file "
+     "missing in the graph is answered from the name index.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
      "\"file_path\":{\"type\":\"string\",\"description\":\"Exact repository-relative "
      "file path\"},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},"
@@ -548,7 +585,8 @@ static const tool_def_t TOOLS[] = {
      "\"project\"]}"},
 
     {"index_status",
-     "Project readiness, counts, root, watch state and coverage gaps. diagnostics adds coverage "
+     "Project readiness, counts, root, watch state and coverage gaps; names is the state of the "
+     "name index (find_symbol), the rest that of the graph. diagnostics adds coverage "
      "rows; verbose adds Git paths. Best-effort only; verify cited paths with "
      "check_index_coverage.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
@@ -601,14 +639,15 @@ typedef struct {
  * Only handlers that write user-visible state -- index_repository,
  * delete_project -- may clear readOnlyHint.
  *
- * load_upfront marks the structural discovery path (search_graph ->
+ * load_upfront marks the structural discovery path (find_symbol, search_graph ->
  * trace_path -> get_code_snippet). Claude Code defers every MCP tool behind
  * ToolSearch by default, so an agent deciding how to answer sees Grep and Read
  * but not the graph; `_meta["anthropic/alwaysLoad"]` asks it to load these
- * three schemas upfront (about 4.6K characters) while the rest stay deferred.
+ * four schemas upfront (about 6K characters) while the rest stay deferred.
  * Clients that do not know the key ignore it, as MCP reserves `_meta`. */
 static const tool_annotation_def_t TOOL_ANNOTATIONS[] = {
     {"index_repository", false, false, true, false, false},
+    {"find_symbol", true, false, true, false, true},
     {"search_graph", true, false, true, false, true},
     {"trace_path", true, false, true, false, true},
     {"get_code_snippet", true, false, true, false, true},
@@ -859,7 +898,10 @@ static const char MCP_SERVER_INSTRUCTIONS[] =
     "codebase-memory-mcp is a code knowledge graph of the indexed repository (C, C++, C#, Rust): "
     "functions, classes, methods, fields, macros, calls, imports and inheritance. It answers "
     "structural code questions: where a symbol is defined, who calls a function, what a function "
-    "calls, call chains and data flow. search_graph finds symbols by name or pattern; trace_path "
+    "calls, call chains and data flow. find_symbol finds any C/C++ symbol from a fragment of its "
+    "name "
+    "in milliseconds: use it first; search_graph filters the graph by label, degree or pattern; "
+    "trace_path "
     "follows callers, callees and data flow; get_code_snippet returns a symbol's exact source; "
     "get_file_outline lists the declarations of one file. Grep and file reads fit literal "
     "text, config values, comments and non-code files better. With auto_watch enabled, the "
@@ -1040,6 +1082,9 @@ static char *normalize_project_arg(char *project) {
 
 /* Forward decls — defined below alongside store resolution. */
 static const char *cache_dir(char *buf, size_t bufsz);
+static bool project_is_known(const char *project);
+static bool project_entry_stem(const char *file, char *out, size_t cap);
+static bool is_project_entry(const char *file);
 
 /* #1025: agents naturally pass the repo FOLDER name ("codebase-memory-mcp"),
  * but indexed project names derive from the full path
@@ -1055,9 +1100,7 @@ static char *resolve_project_tail(char *project) {
     }
     char dir[CBM_SZ_1K];
     cache_dir(dir, sizeof(dir));
-    char exact[CBM_SZ_2K];
-    snprintf(exact, sizeof(exact), "%s/%s.db", dir, project);
-    if (cbm_file_exists(exact)) {
+    if (project_is_known(project)) {
         return project; /* exact name — untouched fast path */
     }
     size_t plen = strlen(project);
@@ -1069,12 +1112,11 @@ static char *resolve_project_tail(char *project) {
     }
     cbm_dirent_t *entry;
     while ((entry = cbm_readdir(d)) != NULL) {
-        const char *n = entry->name;
-        size_t len = strlen(n);
-        if (!cbm_is_project_index_db(n)) {
+        char n[CBM_SZ_1K];
+        if (!project_entry_stem(entry->name, n, sizeof(n))) {
             continue;
         }
-        size_t stem_len = len - MCP_DB_EXT; /* strip ".db" */
+        size_t stem_len = strlen(n);
         if (stem_len <= plen + 1 || stem_len >= sizeof(match)) {
             continue;
         }
@@ -1237,6 +1279,7 @@ struct cbm_mcp_server {
     cbm_thread_t autoindex_tid;
     bool autoindex_active; /* true if auto-index thread was started */
     index_job_t index_job;
+    cbm_name_cache_t *names;       /* the name index that was asked last */
     atomic_int shutdown_requested; /* stops the auto-index worker in server_free */
 
     /* Request-scoped cancellation. The flag is shared by every cancellable
@@ -1266,6 +1309,7 @@ cbm_mcp_server_t *cbm_mcp_server_new(const char *store_path) {
     }
     srv->owns_store = true;
     srv->background_tasks = true;
+    srv->names = cbm_name_cache_new();
 
     return srv;
 }
@@ -1322,6 +1366,7 @@ void cbm_mcp_server_free(cbm_mcp_server_t *srv) {
     if (srv->owns_store && srv->store) {
         cbm_store_close(srv->store);
     }
+    cbm_name_cache_free(srv->names);
     free(srv->current_project);
     free(srv->active_request_id_str);
     cbm_mutex_destroy(&srv->request_scope_mutex);
@@ -1399,6 +1444,44 @@ static const char *project_db_path(const char *project, char *buf, size_t bufsz)
     return buf;
 }
 
+/* A project has a graph database, a name index or both. Its cache entry is the database, or the
+ * description of the name index as long as there is no database. */
+#define NAMES_ENTRY_TAIL ".names.json"
+
+static bool project_is_known(const char *project) {
+    char path[CBM_SZ_1K];
+    project_db_path(project, path, sizeof(path));
+    return (path[0] && cbm_file_exists(path)) || cbm_name_project_exists(project);
+}
+
+/* The project name in the file name of a cache entry; false if it is none. */
+static bool project_entry_stem(const char *file, char *out, size_t cap) {
+    size_t len = strlen(file);
+    size_t tail = 0;
+    if (cbm_is_project_index_db(file)) {
+        tail = MCP_DB_EXT;
+    } else if (len > SLEN(NAMES_ENTRY_TAIL) &&
+               strcmp(file + len - SLEN(NAMES_ENTRY_TAIL), NAMES_ENTRY_TAIL) == 0) {
+        tail = SLEN(NAMES_ENTRY_TAIL);
+    }
+    if (!tail || len - tail >= cap) {
+        return false;
+    }
+    memcpy(out, file, len - tail);
+    out[len - tail] = '\0';
+    if (tail == MCP_DB_EXT) {
+        return true;
+    }
+    char db_path[CBM_SZ_1K];
+    project_db_path(out, db_path, sizeof(db_path));
+    return db_path[0] && !cbm_file_exists(db_path);
+}
+
+static bool is_project_entry(const char *file) {
+    char stem[CBM_SZ_1K];
+    return project_entry_stem(file, stem, sizeof(stem));
+}
+
 /* ── Per-project write lock ────────────────────────────────────── */
 
 #define PROJECT_BUSY_REASON "already_indexing"
@@ -1409,17 +1492,33 @@ static char *project_busy_result(const char *project);
  * is a named mutex, so Windows releases it when its holder dies. The name hashes
  * the cache directory and the project (both case-insensitive, like the files
  * they name). NULL when another holder is active. Release on the same thread. */
-static HANDLE project_write_lock_acquire(const char *project) {
+static void project_write_lock_name(const char *project, char name[CBM_SZ_64]) {
     char dir[CBM_SZ_1K];
     char key[CBM_SZ_2K];
-    char name[CBM_SZ_64];
     snprintf(key, sizeof(key), "%s|%s", cache_dir(dir, sizeof(dir)), project);
     uint64_t hash = 1469598103934665603ULL; /* FNV-1a */
     for (const char *p = key; *p; p++) {
         unsigned char ch = *p == '\\' ? '/' : (unsigned char)tolower((unsigned char)*p);
         hash = (hash ^ ch) * 1099511628211ULL;
     }
-    snprintf(name, sizeof(name), "Local\\codebase-memory-mcp-%016llx", (unsigned long long)hash);
+    snprintf(name, CBM_SZ_64, "Local\\codebase-memory-mcp-%016llx", (unsigned long long)hash);
+}
+
+/* Is the project being indexed or deleted right now? The mutex exists only as long as somebody has
+ * it; it is not taken here, or a writer that starts at this moment would be turned away. */
+static bool project_is_locked(const char *project) {
+    char name[CBM_SZ_64];
+    project_write_lock_name(project, name);
+    HANDLE mutex = OpenMutexA(SYNCHRONIZE, FALSE, name);
+    if (mutex) {
+        CloseHandle(mutex);
+    }
+    return mutex != NULL;
+}
+
+static HANDLE project_write_lock_acquire(const char *project) {
+    char name[CBM_SZ_64];
+    project_write_lock_name(project, name);
     HANDLE mutex = CreateMutexA(NULL, FALSE, name);
     if (!mutex) {
         return NULL;
@@ -1583,7 +1682,7 @@ static int collect_db_project_names(cbm_mcp_server_t *srv, const char *dir_path,
     cbm_dirent_t *entry;
     while ((entry = cbm_readdir(d)) != NULL) {
         const char *n = entry->name;
-        if (!cbm_is_project_index_db(n)) {
+        if (!is_project_entry(n)) {
             continue;
         }
         if (mcp_request_cancelled(srv)) {
@@ -1596,7 +1695,10 @@ static int collect_db_project_names(cbm_mcp_server_t *srv, const char *dir_path,
         char full_path[CBM_SZ_2K];
         snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, n);
         char iname[CBM_SZ_1K];
-        if (!db_internal_project_name(full_path, iname, sizeof(iname), NULL)) {
+        bool named = cbm_is_project_index_db(n)
+                         ? db_internal_project_name(full_path, iname, sizeof(iname), NULL)
+                         : project_entry_stem(n, iname, sizeof(iname));
+        if (!named) {
             continue;
         }
         /* Element-boundary write: only emit this name if the WHOLE element —
@@ -1735,6 +1837,12 @@ static char *build_no_store_error_checked(cbm_mcp_server_t *srv, const char *pro
     /* #3132: an index job still building the store is not "no projects
      * indexed": point the caller at the poll instead of a second index call. */
     const char *pending = project_pending_index_state(srv, project);
+    if (!pending && project && cbm_name_project_exists(project)) {
+        return heap_strdup(
+            "{\"error\":\"this project has no call graph, only the name index\","
+            "\"hint\":\"find_symbol, get_file_outline and index_status work. For the "
+            "graph run index_repository with mode full, moderate or fast.\"}");
+    }
     if (pending) {
         char buf[CBM_SZ_1K];
         snprintf(buf, sizeof(buf),
@@ -1894,6 +2002,25 @@ static project_record_status_t read_project_record_identity(const char *dir_path
     char full_path[CBM_SZ_2K];
     snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, name);
 
+    if (!cbm_is_project_index_db(name)) {
+        char stem[CBM_SZ_1K];
+        cbm_name_project_t project;
+        if (!project_entry_stem(name, stem, sizeof(stem)) ||
+            !cbm_name_project_load(stem, &project)) {
+            return PROJECT_RECORD_SKIP;
+        }
+        record->name = heap_strdup(project.name);
+        record->root_path = heap_strdup(project.root);
+        record->db_file = heap_strdup(name);
+        record->size_bytes = size_bytes;
+        cbm_name_project_free(&project);
+        if (!record->name || !record->root_path || !record->db_file) {
+            project_record_clear(record);
+            return PROJECT_RECORD_OOM;
+        }
+        return PROJECT_RECORD_OK;
+    }
+
     /* #704: key on the db's INTERNAL project name, not its filename. Node/edge
      * rows are tagged with the internal name, so a drifted filename (copied or
      * renamed db, legacy '.'-vs-'-' username twin) would otherwise report 0
@@ -1943,7 +2070,7 @@ static bool populate_project_record(const char *dir_path, bool include_stats,
         record->populated = true;
         return true;
     }
-    if (include_stats) {
+    if (include_stats && cbm_is_project_index_db(record->db_file)) {
         char full_path[CBM_SZ_2K];
         snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, record->db_file);
         cbm_store_t *pstore = cbm_store_open_path_query(full_path);
@@ -2030,7 +2157,7 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
     cbm_dirent_t *entry;
     while ((entry = cbm_readdir(d)) != NULL) {
         const char *name = entry->name;
-        if (!cbm_is_project_index_db(name)) {
+        if (!is_project_entry(name)) {
             continue;
         }
         if (mcp_request_cancelled(srv)) {
@@ -4764,9 +4891,40 @@ static void add_index_freshness_json(yyjson_mut_doc *doc, yyjson_mut_val *root, 
     cbm_git_context_free(&ctx);
 }
 
+static char *names_only_status(const char *args, const char *project) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    bool building = project_is_locked(project);
+    cbm_name_project_t names;
+    yyjson_mut_obj_add_strcpy(doc, root, "project", project);
+    yyjson_mut_obj_add_str(doc, root, "status", "names_only");
+    if (cbm_name_project_load(project, &names)) {
+        yyjson_mut_obj_add_strcpy(doc, root, "root_path", names.root);
+        cbm_name_project_free(&names);
+    }
+    yyjson_mut_obj_add_str(doc, root, "graph", building ? "being built" : "none");
+    (void)cbm_names_describe_project(project, doc, root);
+    yyjson_mut_obj_add_str(doc, root, "hint",
+                           building ? "find_symbol works already; the graph follows."
+                                    : "find_symbol works. For the call graph run index_repository "
+                                      "with mode full, moderate or fast.");
+    char *json = yy_doc_to_str(doc);
+    yyjson_mut_doc_free(doc);
+    char *result = mcp_result_from_json(args, json);
+    free(json);
+    return result;
+}
+
 static char *handle_index_status(cbm_mcp_server_t *srv, const char *args) {
     char *project = get_project_arg(args);
     cbm_store_t *store = resolve_store(srv, project);
+    if (!store && project && !srv->readonly_resolve_hit_corrupt &&
+        cbm_name_project_exists(project)) {
+        char *result = names_only_status(args, project);
+        free(project);
+        return result;
+    }
     REQUIRE_STORE(store, project);
     /* The git context block (worktree/shadow path variants) and the freshness
      * verdict only matter when debugging index-location issues — gate them so
@@ -4841,6 +4999,13 @@ static char *handle_index_status(cbm_mcp_server_t *srv, const char *args) {
                 doc, root, "hint",
                 "Project is empty. Re-run index_repository(repo_path=...) to populate.");
         }
+        if (!cbm_names_describe_project(project, doc, root)) {
+            yyjson_mut_val *names = yyjson_mut_obj_add_obj(doc, root, "names");
+            yyjson_mut_obj_add_str(doc, names, "status", "missing");
+        }
+        if (project_is_locked(project)) {
+            yyjson_mut_obj_add_bool(doc, root, "indexing", true);
+        }
         add_watch_status_json(srv, doc, root, project);
     } else {
         yyjson_mut_obj_add_str(doc, root, "status", "no_project");
@@ -4890,6 +5055,9 @@ static char *handle_delete_project(cbm_mcp_server_t *srv, const char *args) {
     snprintf(wal, sizeof(wal), "%s-wal", path);
     snprintf(shm, sizeof(shm), "%s-shm", path);
 
+    cbm_name_cache_drop(srv->names);
+    bool had_names = cbm_name_project_exists(name);
+    bool names_gone = cbm_name_project_delete(name);
     bool exists = cbm_file_exists(path);
     const char *status = "not_found";
     const char *error_detail = NULL;
@@ -4906,6 +5074,9 @@ static char *handle_delete_project(cbm_mcp_server_t *srv, const char *args) {
             error_detail = strerror(errno);
             is_error = true;
         }
+    } else if (had_names) {
+        status = names_gone ? "deleted" : "delete_failed";
+        is_error = !names_gone;
     } else {
         is_error = true;
     }
@@ -8373,18 +8544,82 @@ static char *index_worker_failure_response(const char *args,
     return result;
 }
 
+/* The file to blame for a failed attempt, or NULL: the one whose thread crashed, the only one that
+ * was in work, or else the oldest one that was in work in the attempt before, too. */
+static const cbm_crash_mark_t *index_bad_file(const cbm_index_worker_result_t *worker,
+                                              const cbm_crash_mark_t *before, size_t before_count) {
+    if (worker->marks[0].culprit || worker->mark_count == 1) {
+        return &worker->marks[0];
+    }
+    for (size_t i = 0; i < worker->mark_count; i++) {
+        for (size_t k = 0; k < before_count; k++) {
+            if (strcmp(worker->marks[i].path, before[k].path) == 0) {
+                return &worker->marks[i];
+            }
+        }
+    }
+    return NULL;
+}
+
+static char *index_args_with_bad_file(const char *args, const char *path, const char *phase) {
+    yyjson_doc *source = yyjson_read(args, strlen(args), 0);
+    yyjson_mut_doc *copy = source ? yyjson_doc_mut_copy(source, NULL) : NULL;
+    yyjson_doc_free(source);
+    yyjson_mut_val *root = copy ? yyjson_mut_doc_get_root(copy) : NULL;
+    yyjson_mut_val *list = root ? yyjson_mut_obj_get(root, CBM_INDEX_BAD_FILES_ARG) : NULL;
+    if (root && !list) {
+        list = yyjson_mut_obj_add_arr(copy, root, CBM_INDEX_BAD_FILES_ARG);
+    }
+    yyjson_mut_val *item = list ? yyjson_mut_arr_add_obj(copy, list) : NULL;
+    char *text = NULL;
+    if (item && yyjson_mut_obj_add_strcpy(copy, item, "path", path) &&
+        yyjson_mut_obj_add_str(copy, item, "phase", phase)) {
+        text = yyjson_mut_write(copy, 0, NULL);
+    }
+    yyjson_mut_doc_free(copy);
+    return text;
+}
+
 /* Index in a supervised worker process, which returns 100% of its RSS to the OS
- * on exit, and return its complete tool result. */
+ * on exit, and return its complete tool result. A file that crashes or hangs the graph stage costs
+ * one more attempt without it, not the whole index. */
 static char *index_run_worker(const char *args, cbm_proc_log_cb log_callback, void *log_context,
                               const atomic_int *cancel_requested) {
-    cbm_index_worker_result_t worker;
-    (void)cbm_index_spawn_worker(args, log_callback, log_context, cancel_requested, &worker);
-    char *response = worker.response;
-    worker.response = NULL;
-    if (!response) {
-        response = index_worker_failure_response(args, &worker);
+    enum { MAX_ATTEMPTS = 12 };
+    char *current = heap_strdup(args);
+    char *response = NULL;
+    cbm_crash_mark_t *before = NULL; /* what was in work when the last attempt failed */
+    size_t before_count = 0;
+    for (int attempt = 1; !response; attempt++) {
+        cbm_index_worker_result_t worker;
+        (void)cbm_index_spawn_worker(current, log_callback, log_context, cancel_requested, &worker);
+        response = worker.response;
+        worker.response = NULL;
+        bool retry = !response && attempt < MAX_ATTEMPTS && worker.mark_count > 0 &&
+                     !worker.cancellation_requested && !worker.supervision_failed;
+        if (retry) {
+            const cbm_crash_mark_t *bad = index_bad_file(&worker, before, before_count);
+            const char *phase = worker.outcome == CBM_PROC_HANG ? "hang" : "crash";
+            char *next = bad ? index_args_with_bad_file(current, bad->path, phase) : NULL;
+            if (next) {
+                cbm_log_warn("index.file_quarantined", "path", bad->path, "outcome", phase);
+                free(current);
+                current = next;
+            } else {
+                retry = !bad && !before; /* once more: what is in work both times is to blame */
+            }
+            free(before);
+            before = worker.marks;
+            before_count = worker.mark_count;
+            worker.marks = NULL;
+        }
+        if (!response && !retry) {
+            response = index_worker_failure_response(args, &worker);
+        }
+        cbm_index_worker_result_free(&worker);
     }
-    cbm_index_worker_result_free(&worker);
+    free(before);
+    free(current);
     return response;
 }
 
@@ -8407,20 +8642,25 @@ static char *index_background_args(const char *root_path, const char *project, c
 int cbm_mcp_watcher_index(const char *project_name, const char *root_path, void *cancel_requested) {
     char db_path[CBM_SZ_1K];
     project_db_path(project_name, db_path, sizeof(db_path));
-    if (!cbm_file_exists(db_path)) {
+    if (!project_is_known(project_name)) {
         return 0; /* the project was deleted: there is no index to keep fresh */
     }
-    cbm_store_t *store = cbm_store_open_path_query(db_path);
-    if (!store) {
-        return 1; /* being replaced right now: retry on the next poll */
+    char *mode = NULL;
+    if (!cbm_file_exists(db_path)) {
+        mode = heap_strdup("symbols");
+    } else {
+        cbm_store_t *store = cbm_store_open_path_query(db_path);
+        if (!store) {
+            return 1; /* being replaced right now: retry on the next poll */
+        }
+        /* Refresh in the mode the serving index was built with. */
+        cbm_coverage_meta_t meta = {0};
+        mode = cbm_store_coverage_meta_get(store, project_name, &meta) == CBM_STORE_OK
+                   ? heap_strdup(meta.index_mode)
+                   : NULL;
+        cbm_store_coverage_meta_clear(&meta);
+        cbm_store_close(store);
     }
-    /* Refresh in the mode the serving index was built with. */
-    cbm_coverage_meta_t meta = {0};
-    char *mode = cbm_store_coverage_meta_get(store, project_name, &meta) == CBM_STORE_OK
-                     ? heap_strdup(meta.index_mode)
-                     : NULL;
-    cbm_store_coverage_meta_clear(&meta);
-    cbm_store_close(store);
 
     char *args = index_background_args(root_path, project_name, mode);
     free(mode);
@@ -8587,9 +8827,7 @@ static char *index_job_status(cbm_mcp_server_t *srv, const char *project) {
     int state = atomic_load_explicit(&job->state, memory_order_acquire);
     bool known = state != INDEX_JOB_NONE && strcmp(job->project, project) == 0;
     if (!known) {
-        char db_path[CBM_SZ_1K];
-        project_db_path(project, db_path, sizeof(db_path));
-        if (!cbm_file_exists(db_path)) {
+        if (!project_is_known(project)) {
             char message[CBM_SZ_1K];
             snprintf(message, sizeof(message),
                      "no index job or index is known for project '%s'; start one with "
@@ -8655,6 +8893,11 @@ static char *resolved_repo_path_from_project_arg(const char *args) {
         }
         cbm_store_close(store);
     }
+    cbm_name_project_t names;
+    if (!root_path && cbm_name_project_load(project, &names)) {
+        root_path = heap_strdup(names.root);
+        cbm_name_project_free(&names);
+    }
     free(project);
     return root_path;
 }
@@ -8707,9 +8950,7 @@ static bool index_root_owner_resolve(const char *repo_path, char **owner_out, ch
     if (!derived) {
         return true; /* the caller reports the derivation failure itself */
     }
-    char derived_db[CBM_SZ_1K];
-    project_db_path(derived, derived_db, sizeof(derived_db));
-    if (derived_db[0] && cbm_file_exists(derived_db)) {
+    if (project_is_known(derived)) {
         safe_free(derived);
         return true; /* fast path: the path-derived project is already on disk */
     }
@@ -8729,7 +8970,7 @@ static bool index_root_owner_resolve(const char *repo_path, char **owner_out, ch
     bool ok = true;
     cbm_dirent_t *entry;
     while (ok && !derived_exists && (entry = cbm_readdir(d)) != NULL) {
-        if (!cbm_is_project_index_db(entry->name)) {
+        if (!is_project_entry(entry->name)) {
             continue;
         }
         mcp_project_record_t record = {0};
@@ -8870,14 +9111,15 @@ static bool index_target_project_check_collision(const char *target_project, con
         *error_out = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, "invalid project name");
         return false;
     }
-    if (!cbm_file_exists(db_path)) {
+    if (!project_is_known(target_project)) {
         return true;
     }
 
     char dir_path[CBM_SZ_1K];
     cache_dir(dir_path, sizeof(dir_path));
     char db_file[CBM_SZ_1K];
-    int db_file_len = snprintf(db_file, sizeof(db_file), "%s.db", target_project);
+    int db_file_len = snprintf(db_file, sizeof(db_file), "%s%s", target_project,
+                               cbm_file_exists(db_path) ? ".db" : NAMES_ENTRY_TAIL);
     if (db_file_len <= 0 || (size_t)db_file_len >= sizeof(db_file)) {
         *error_out = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, "invalid project name");
         return false;
@@ -9023,6 +9265,38 @@ static char *handle_index_repository_status(cbm_mcp_server_t *srv, const char *a
     }
     char *result = index_job_status(srv, project);
     free(project);
+    return result;
+}
+
+static bool target_is_directory(const char *repo_path) {
+    cbm_path_info_t target = {0};
+    return cbm_path_info_utf8(repo_path, &target) == CBM_PATH_INFO_OK && target.is_directory;
+}
+
+/* The answer when the graph stage does not run: mode "symbols", or nothing could be listed. */
+static char *names_only_response(const cbm_names_run_t *names, const char *project,
+                                 const char *repo_path) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_strcpy(doc, root, "project", project);
+    yyjson_mut_obj_add_str(doc, root, "status", names->published ? "indexed" : "error");
+    yyjson_mut_obj_add_str(doc, root, "mode", "symbols");
+    cbm_names_run_describe(names, doc, root);
+    if (names->published) {
+        yyjson_mut_obj_add_str(doc, root, "hint",
+                               "find_symbol is ready. The call graph was not built or updated: "
+                               "index_repository with mode full, moderate or fast does that.");
+    } else {
+        const char *reason = target_is_directory(repo_path) ? "names_failed" : "target_unavailable";
+        const char *hint = names->refusal ? names->refusal : names->report.error;
+        yyjson_mut_obj_add_str(doc, root, "reason", reason);
+        yyjson_mut_obj_add_strcpy(doc, root, "hint", hint ? hint : "");
+    }
+    char *json = yy_doc_to_str(doc);
+    yyjson_mut_doc_free(doc);
+    char *result = cbm_mcp_text_result(json ? json : "out of memory", !names->published);
+    free(json);
     return result;
 }
 
@@ -9184,10 +9458,27 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     } else if (mode_str && strcmp(mode_str, "moderate") == 0) {
         mode = CBM_MODE_MODERATE;
     }
+    bool symbols_only = mode_str && strcmp(mode_str, "symbols") == 0;
+
+    /* The names come first and are published at once: find_symbol works while the graph is built.
+     */
+    cbm_names_run_t names;
+    cbm_names_run(&names, args, project, repo_path, mode_str, &srv->pipeline_cancel_requested);
+    cbm_mem_collect();
     free(mode_str);
+    if (symbols_only || names.refusal || names.report.cancelled) {
+        char *result = names_only_response(&names, project, repo_path);
+        cbm_names_run_free(&names);
+        project_write_lock_release(write_lock);
+        free(project);
+        free(name_override);
+        free(repo_path);
+        return result;
+    }
 
     cbm_pipeline_t *p = cbm_pipeline_new(repo_path, NULL, mode);
     if (!p) {
+        cbm_names_run_free(&names);
         project_write_lock_release(write_lock);
         free(project);
         free(name_override);
@@ -9196,6 +9487,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     }
     if (name_override && name_override[0] && !cbm_pipeline_set_project_name(p, name_override)) {
         cbm_pipeline_free(p);
+        cbm_names_run_free(&names);
         project_write_lock_release(write_lock);
         free(project);
         free(name_override);
@@ -9205,6 +9497,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     free(name_override);
     cbm_pipeline_set_background(p, background &&
                                        project_has_committed_index(cbm_pipeline_project_name(p)));
+    cbm_pipeline_set_selection(p, &names.selection);
     char *project_name = heap_strdup(cbm_pipeline_project_name(p));
 
     /* Close cached store — pipeline will delete + recreate the .db file */
@@ -9236,6 +9529,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     yyjson_mut_doc_set_root(doc, root);
 
     yyjson_mut_obj_add_str(doc, root, "project", project_name);
+    cbm_names_run_describe(&names, doc, root);
 
     if (rc == 0) {
         /* Write the per-run logfile ONLY when there were skips (no logfile on a
@@ -9323,11 +9617,9 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
          * identically for both, so callers could not tell them apart. The
          * split is deliberately about the ROOT: an unreadable subtree is a
          * pipeline failure, not a missing target. */
-        cbm_path_info_t target = {0};
-        bool target_reachable =
-            cbm_path_info_utf8(repo_path, &target) == CBM_PATH_INFO_OK && target.is_directory;
         yyjson_mut_obj_add_str(doc, root, "reason",
-                               target_reachable ? "pipeline_failed" : "target_unavailable");
+                               target_is_directory(repo_path) ? "pipeline_failed"
+                                                              : "target_unavailable");
         yyjson_mut_obj_add_str(doc, root, "hint",
                                "Pipeline failed. Check repo_path exists and contains source "
                                "files. Try mode='fast' for a quicker diagnostic run.");
@@ -9345,6 +9637,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     } else {
         cbm_pipeline_free(p);
     }
+    cbm_names_run_free(&names);
     free(project_name);
     free(repo_path);
 
@@ -9463,9 +9756,7 @@ bool cbm_path_within_root(const char *root_path, const char *abs_path) {
  * are ambiguous and keep the derived name, so the not-found error lists every
  * project instead of a guess. Takes ownership of `derived`; returns a heap name. */
 static char *resolve_path_owner(const char *path, char *derived) {
-    char db_path[CBM_SZ_1K];
-    project_db_path(derived, db_path, sizeof(db_path));
-    if (db_path[0] && cbm_file_exists(db_path)) {
+    if (project_is_known(derived)) {
         return derived;
     }
     char real_path[CBM_SZ_4K];
@@ -9482,7 +9773,7 @@ static char *resolve_path_owner(const char *path, char *derived) {
     cbm_dirent_t *entry;
     while ((entry = cbm_readdir(d)) != NULL) {
         mcp_project_record_t record = {0};
-        if (!cbm_is_project_index_db(entry->name) ||
+        if (!is_project_entry(entry->name) ||
             read_project_record_identity(dir_path, entry->name, 0, &record) != PROJECT_RECORD_OK) {
             continue;
         }
@@ -10348,7 +10639,8 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
     }
 
     cbm_store_t *store = resolve_store(srv, project);
-    if (!store) {
+    bool has_names = cbm_name_project_exists(project);
+    if (!store && !has_names) {
         char *error = build_project_list_error(srv, "project not found or not indexed");
         char *result = cbm_mcp_text_result(error, true);
         free(error);
@@ -10356,7 +10648,7 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
         yyjson_doc_free(args_doc);
         return result;
     }
-    char *not_indexed = verify_project_indexed(store, project);
+    char *not_indexed = store ? verify_project_indexed(store, project) : NULL;
     if (not_indexed) {
         free(project);
         yyjson_doc_free(args_doc);
@@ -10366,9 +10658,19 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
     cbm_file_outline_row_t *rows = NULL;
     int row_count = 0;
     int total = 0;
-    int rc = cbm_store_get_file_outline(store, project, normalized_path, labels, label_count, limit,
-                                        offset, file_outline_request_cancelled, srv, &rows,
-                                        &row_count, &total);
+    int rc = !store
+                 ? CBM_STORE_OK
+                 : cbm_store_get_file_outline(store, project, normalized_path, labels, label_count,
+                                              limit, offset, file_outline_request_cancelled, srv,
+                                              &rows, &row_count, &total);
+    bool from_names = false;
+    if (rc == CBM_STORE_OK && total == 0 && has_names) {
+        cbm_store_free_file_outline(rows, row_count);
+        rows = NULL;
+        row_count = 0;
+        from_names = cbm_names_outline(srv->names, project, normalized_path, labels, label_count,
+                                       limit, offset, &rows, &row_count, &total);
+    }
     if (rc != CBM_STORE_OK) {
         free(project);
         yyjson_doc_free(args_doc);
@@ -10387,6 +10689,9 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
         cbm_sb_t sb;
         cbm_sb_init(&sb);
         cbm_tree_scalar_str(&sb, "file_path", normalized_path);
+        if (from_names) {
+            cbm_tree_scalar_str(&sb, "source", "name index");
+        }
         static const char *const columns[] = {"name", "label", "lines", "qn"};
         cbm_tree_table_header(&sb, "results", row_count, columns, 4);
         for (int i = 0; i < row_count; i++) {
@@ -10416,6 +10721,9 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
         yyjson_mut_val *object = yyjson_mut_obj(doc);
         yyjson_mut_doc_set_root(doc, object);
         yyjson_mut_obj_add_str(doc, object, "file_path", normalized_path);
+        if (from_names) {
+            yyjson_mut_obj_add_str(doc, object, "source", "name index");
+        }
         yyjson_mut_val *columns = yyjson_mut_arr(doc);
         static const char *const column_names[] = {"name", "label", "lines", "qn"};
         for (size_t i = 0; i < sizeof(column_names) / sizeof(column_names[0]); i++) {
@@ -10597,6 +10905,36 @@ static char *handle_get_code_snippet(cbm_mcp_server_t *srv, const char *args) {
         true);
 }
 
+/* ── find_symbol ──────────────────────────────────────────────── */
+
+static char *handle_find_symbol(cbm_mcp_server_t *srv, const char *args) {
+    args = args ? args : "{}";
+    char *project = get_project_arg(args);
+    if (!project) {
+        project = cbm_names_default_project(srv->session_root);
+    }
+    if (!project) {
+        char *error = build_project_list_error(
+            srv,
+            "project is needed: none or several are indexed and the current folder is in none");
+        char *result = cbm_mcp_text_result(error, true);
+        free(error);
+        return result;
+    }
+    char *error = NULL;
+    char *json = cbm_names_find(srv->names, project, args, &error);
+    if (!json && !project_is_known(project)) {
+        free(error);
+        error = build_no_store_error_checked(srv, project);
+    }
+    char *result = json ? mcp_result_from_json(args, json)
+                        : cbm_mcp_text_result(error ? error : "out of memory", true);
+    free(json);
+    free(error);
+    free(project);
+    return result;
+}
+
 /* ── Tool dispatch ────────────────────────────────────────────── */
 
 static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const char *args_json) {
@@ -10606,6 +10944,9 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
 
     if (strcmp(tool_name, "list_projects") == 0) {
         return handle_list_projects(srv, args_json);
+    }
+    if (strcmp(tool_name, "find_symbol") == 0) {
+        return handle_find_symbol(srv, args_json);
     }
     if (strcmp(tool_name, "search_graph") == 0) {
         return handle_search_graph(srv, args_json);
@@ -10858,10 +11199,7 @@ static void maybe_auto_index(cbm_mcp_server_t *srv) {
     /* Check if project already has a DB */
     const char *home = cbm_get_home_dir();
     if (home) {
-        char db_check[CBM_SZ_1K];
-        snprintf(db_check, sizeof(db_check), "%s/%s.db", cbm_resolve_cache_dir(),
-                 srv->session_project);
-        if (cbm_file_size(db_check) >= 0) {
+        if (project_is_known(srv->session_project)) {
             /* Already indexed → register watcher for change detection */
             cbm_log_info("autoindex.skip", "reason", "already_indexed", "project",
                          srv->session_project);

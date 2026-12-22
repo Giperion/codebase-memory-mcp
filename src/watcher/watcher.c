@@ -33,6 +33,7 @@
 #include "foundation/platform.h"
 #include "foundation/str_util.h"
 #include "foundation/subprocess.h"
+#include "names/name_project.h"
 #include "discover/discover.h" /* cbm_discover: the non-git tree signature (#1948) */
 
 #include <errno.h>
@@ -954,6 +955,7 @@ static bool delete_cached_project_db(const char *project_name) {
         removed = written > 0 && (size_t)written < path_capacity + sizeof("-wal") &&
                   watcher_unlink_cached_file(project_name, sidecar, "shm");
     }
+    removed = removed && cbm_name_project_delete(project_name);
     free(path);
     free(sidecar);
     return removed;

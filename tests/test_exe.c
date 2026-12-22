@@ -437,9 +437,9 @@ TEST(exe_mcp_session_over_stdio) {
     yyjson_doc_free(doc);
 
     static const char *const tools[] = {
-        "index_repository", "search_graph",     "trace_path",
-        "get_code_snippet", "get_file_outline", "list_projects",
-        "delete_project",   "index_status",     "check_index_coverage"};
+        "index_repository", "find_symbol",         "search_graph",  "trace_path",
+        "get_code_snippet", "get_file_outline",    "list_projects", "delete_project",
+        "index_status",     "check_index_coverage"};
     const size_t tool_count = sizeof(tools) / sizeof(tools[0]);
     ASSERT_TRUE(
         session_send(&session, "{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":\"tools/list\"}\n"));
@@ -552,6 +552,13 @@ TEST(exe_cli_accepts_cyrillic_arguments) {
     snprintf(args_file, sizeof(args_file), "%s/Аргументы.json", fx.base);
     ASSERT_EQ(th_write_file(args_file, "{\"project\":\"cli\",\"name_pattern\":\"^StartEngine$\"}"),
               0);
+    char header[CBM_SZ_2K];
+    char list_file[CBM_SZ_2K];
+    char list_arg[CBM_SZ_2K];
+    snprintf(header, sizeof(header), "%s/Исходники/Двигатель.h", fx.project);
+    snprintf(list_file, sizeof(list_file), "%s/список.txt", fx.base);
+    snprintf(list_arg, sizeof(list_arg), "@%s", list_file);
+    ASSERT_EQ(th_write_file(list_file, header), 0);
     const struct {
         const char *args[12];
         const char *cwd;
@@ -578,6 +585,14 @@ TEST(exe_cli_accepts_cyrillic_arguments) {
          0,
          "ENGINE_LIMIT"},
         {{"cli", "search_graph", "--args-file", args_file}, NULL, 0, "StartEngine"},
+        {{"cli", "find_symbol", "Двигатель"}, fx.project, 0, "Исходники/"},
+        {{"find_symbol", "engine_lim", "--project", "cli"}, NULL, 0, "Исходники/Двигатель.h:"},
+        {{"cli", "find_symbol", "--name", "gine_lim", "--kind", "macro"}, NULL, 0, "ENGINE_LIMIT"},
+        {{"find_symbol", "engine", "--kind", "nonsense"}, NULL, 1, "unknown kind"},
+        {{"symbols", header}, NULL, 0, "\tmacro\t\tENGINE_LIMIT"},
+        {{"symbols", list_arg}, NULL, 0, "\tmacro\t\tENGINE_LIMIT"},
+        {{"symbols", "no/such/file.h"}, NULL, 1, "cannot be read"},
+        {{"symbols"}, NULL, 2, "usage"},
         {{"cli", "search_graph", "--project", "нет такого", "--query", "x"},
          NULL,
          1,

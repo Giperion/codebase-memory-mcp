@@ -19,6 +19,7 @@
 #include "tree_sitter/api.h" // TSParser, TSNode, TSTree, TSInput, TSLanguage, TSPoint, TSParseOptions, TSParseState
 #include "foundation/platform.h"
 #include "foundation/constants.h"
+#include "foundation/crash_marker.h"
 #include "mimalloc.h" // mi_malloc/mi_calloc/mi_realloc/mi_free/mi_usable_size — bind 3rd-party allocators (#424)
 #if defined(CBM_BIND_TS_ALLOCATOR) && CBM_BIND_TS_ALLOCATOR
 #include "sqlite3.h" // sqlite3_mem_methods, sqlite3_config, SQLITE_CONFIG_MALLOC — bind sqlite to mimalloc
@@ -3712,9 +3713,11 @@ CBMFileResult *cbm_extract_file_ex(const char *source, int source_len, CBMLangua
     } else {
         cbm_arena_init_lazy(&scratch, CBM_EXTRACT_SCRATCH_BLOCK);
     }
+    cbm_crash_marker_enter(rel_path);
     CBMFileResult *result =
         extract_file_ex_body(source, source_len, language, project, rel_path, timeout_micros,
                              extra_defines, include_paths, &scratch, include_scope);
+    cbm_crash_marker_leave();
     /* !tl_scratch_live: never overwrite an arena already parked. */
     /* Kept up to CBM_EXTRACT_SCRATCH_KEEP_BYTES, grown blocks included: the
      * definitions walk draws its frames from this arena too, so a file with

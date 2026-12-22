@@ -78,7 +78,8 @@ static cbm_tail_result_t cbm_tail_log(const char *log_file, long *tail_pos, cbm_
     if (!log_file || !tail_pos) {
         return result;
     }
-    FILE *lf = cbm_fopen(log_file, "r");
+    /* Binary: in text mode ftell guesses, and a wrong position repeated or lost lines. */
+    FILE *lf = cbm_fopen(log_file, "rb");
     if (!lf) {
         return result;
     }
@@ -102,6 +103,9 @@ static cbm_tail_result_t cbm_tail_log(const char *log_file, long *tail_pos, cbm_
             bool complete = (l > 0 && line[l - 1] == '\n');
             if (complete) {
                 line[l - 1] = '\0';
+                if (l > 1 && line[l - 2] == '\r') {
+                    line[l - 2] = '\0';
+                }
                 *tail_pos = ftell(lf);
                 result.progressed = true;
                 delivered_lines++;

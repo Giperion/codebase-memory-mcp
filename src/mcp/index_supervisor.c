@@ -45,6 +45,19 @@ void cbm_index_worker_log_begin(const char *args_json, const char *repo_path) {
     (void)fflush(stderr);
 }
 
+static bool marker_path(const char *response_path, char *out, size_t cap) {
+    int len = snprintf(out, cap, "%s.marks", response_path);
+    return len > 0 && (size_t)len < cap;
+}
+
+void cbm_index_worker_mark_files(const char *response_path) {
+    char path[CBM_SZ_4K];
+    if (!marker_path(response_path, path, sizeof(path)) || !cbm_crash_marker_open(path)) {
+        cbm_log_warn("index.worker.no_marks", "effect",
+                     "a file that crashes the worker is not found");
+    }
+}
+
 /* #845: opt-in host mark — see the header. Set once from the real binary's
  * main(); embedders never set it, so should_wrap() stays false for them. */
 static bool g_host_marked = false;
@@ -240,6 +253,20 @@ static void worker_log_outcome(const cbm_index_worker_result_t *result, const ch
     }
 }
 
+static void collect_marks(cbm_index_worker_result_t *result, const char *response_path) {
+    enum { MAX_MARKS = 256 };
+    char path[CBM_SZ_4K + 8];
+    if (!marker_path(response_path, path, sizeof(path))) {
+        return;
+    }
+    if (result->outcome == CBM_PROC_CRASH || result->outcome == CBM_PROC_HANG) {
+        result->marks = calloc(MAX_MARKS, sizeof(*result->marks));
+        result->mark_count =
+            result->marks ? cbm_crash_marker_read(path, result->marks, MAX_MARKS) : 0;
+    }
+    (void)cbm_unlink(path);
+}
+
 int cbm_index_spawn_worker(const char *args_json, cbm_proc_log_cb log_callback, void *log_context,
                            const atomic_int *cancel_requested, cbm_index_worker_result_t *result) {
     if (!result) {
@@ -302,6 +329,7 @@ int cbm_index_spawn_worker(const char *args_json, cbm_proc_log_cb log_callback, 
         worker_log_last_phase(log_path, result->last_phase, sizeof(result->last_phase));
         (void)snprintf(result->worker_log, sizeof(result->worker_log), "%s", log_path);
     }
+    collect_marks(result, response_path);
     (void)cbm_unlink(response_path);
     worker_log_outcome(result, log_path);
     return 0;
@@ -309,6 +337,9 @@ int cbm_index_spawn_worker(const char *args_json, cbm_proc_log_cb log_callback, 
 
 void cbm_index_worker_result_free(cbm_index_worker_result_t *result) {
     if (result) {
+        free(result->marks);
+        result->marks = NULL;
+        result->mark_count = 0;
         free(result->response);
         result->response = NULL;
     }

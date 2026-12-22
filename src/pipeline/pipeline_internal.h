@@ -266,23 +266,10 @@ void cbm_pipeline_spill_close(cbm_pipeline_ctx_t *ctx);
 const cbm_gbuf_node_t *cbm_pipeline_file_node(const cbm_gbuf_t *gbuf, const char *project,
                                               const char *rel);
 
-static inline int cbm_pipeline_relpath_is_excluded(const char *rel_path, char *const *excluded_dirs,
-                                                   int excluded_count) {
-    if (!rel_path || rel_path[0] == '\0' || !excluded_dirs || excluded_count <= 0) {
-        return 0;
-    }
-    for (int i = 0; i < excluded_count; i++) {
-        const char *excluded = excluded_dirs[i];
-        if (!excluded || excluded[0] == '\0') {
-            continue;
-        }
-        size_t n = strlen(excluded);
-        if (strncmp(rel_path, excluded, n) == 0 && (rel_path[n] == '\0' || rel_path[n] == '/')) {
-            return SKIP_ONE;
-        }
-    }
-    return 0;
-}
+/* Is the path one of the excluded folders or below one? The list is sorted by strcmp, as
+ * cbm_pipeline_discover leaves it: an engine tree has thousands of them, and every folder asks. */
+int cbm_pipeline_relpath_is_excluded(const char *rel_path, char *const *excluded_dirs,
+                                     int excluded_count);
 
 /* Get the current pipeline's package map (NULL if none). */
 CBMHashTable *cbm_pipeline_get_pkgmap(void);
@@ -622,6 +609,15 @@ void cbm_pipeline_get_unresolved_calls(cbm_pipeline_t *p, cbm_coverage_row_t **r
 
 /* Pipeline accessors for incremental use */
 const char *cbm_pipeline_repo_path(const cbm_pipeline_t *p);
+
+/* cbm_discover_ex2 or cbm_discover_selected, as the pipeline is set up. */
+int cbm_pipeline_discover(const cbm_pipeline_t *p, cbm_index_mode_t mode, cbm_file_info_t **out,
+                          int *count, char ***excluded, int *excluded_count,
+                          cbm_ignored_file_t **ignored, int *ignored_count, int *ignored_total);
+
+/* True if the options of the pipeline leave out a file that an earlier run indexed: it is there,
+ * but no longer wanted. Files only the mode leaves out keep what a fuller run found. */
+bool cbm_pipeline_deselects(const cbm_pipeline_t *p, const char *rel_path);
 /* Borrowed checkout identity captured and validated for this pipeline run. */
 const char *cbm_pipeline_indexed_checkout_sha(const cbm_pipeline_t *p);
 atomic_int *cbm_pipeline_cancelled_ptr(cbm_pipeline_t *p);

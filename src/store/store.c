@@ -2985,7 +2985,8 @@ int cbm_store_coverage_replace_ex(cbm_store_t *s, const char *project,
     sqlite3_stmt *prune = NULL;
     if (sqlite3_prepare_v2(s->db,
                            "DELETE FROM index_coverage WHERE project = ?1 "
-                           "AND kind NOT LIKE 'not_indexed%' AND rel_path NOT IN "
+                           "AND kind NOT LIKE 'not_indexed%' AND kind NOT IN ('crash', 'hang') "
+                           "AND rel_path NOT IN "
                            "(SELECT rel_path FROM file_hashes WHERE project = ?1);",
                            CBM_NOT_FOUND, &prune, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "coverage prune prepare");

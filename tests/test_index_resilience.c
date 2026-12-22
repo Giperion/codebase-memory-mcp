@@ -738,7 +738,7 @@ TEST(index_parse_partial_clears_on_fix) {
 /* INV(not-indexed-by-design, #963): files/dirs dropped by ignore rules are a
  * deliberate, deterministic class — reported as such and NEVER mixed into the
  * failure surfaces:
- *   - response: "not_indexed_files" lists the gitignored file with its reason
+ *   - response: "not_indexed_files" lists the file of .cbmignore with its reason
  *     and the by-design note; "excluded" lists the ignored dir; the failure
  *     surfaces stay clean (skipped_count == 0, parse_partial_count == 0),
  *   - index_status: "not_indexed" carries dirs + files with the note,
@@ -753,7 +753,9 @@ TEST(index_not_indexed_by_design_reported) {
     }
     rh_to_fwd_slashes(lp.tmpdir);
 
-    ri_write_text(lp.tmpdir, ".gitignore", "secret.cpp\ngenerated/\n");
+    /* .gitignore only leaves out whole folders (discover/file_list.h). */
+    ri_write_text(lp.tmpdir, ".gitignore", "generated/\n");
+    ri_write_text(lp.tmpdir, ".cbmignore", "secret.cpp\n");
     ri_write_text(lp.tmpdir, "good.cpp", "int alpha() {\n    return 1;\n}\n");
     ri_write_text(lp.tmpdir, "secret.cpp", "int hidden() { return 42; }\n");
     char gen_dir[700];
@@ -781,7 +783,7 @@ TEST(index_not_indexed_by_design_reported) {
     ASSERT_EQ(yyjson_get_int(yyjson_obj_get(sc, "skipped_count")), 0);
     ASSERT_EQ(yyjson_get_int(yyjson_obj_get(sc, "parse_partial_count")), 0);
 
-    /* The gitignored FILE is listed with its reason + the by-design note. */
+    /* The ignored FILE is listed with its reason + the by-design note. */
     ASSERT_GTE(yyjson_get_int(yyjson_obj_get(sc, "not_indexed_files_count")), 1);
     yyjson_val *ni = yyjson_obj_get(sc, "not_indexed_files");
     ASSERT_NOT_NULL(ni);
@@ -797,7 +799,7 @@ TEST(index_not_indexed_by_design_reported) {
         if (fp && strcmp(fp, "secret.cpp") == 0) {
             found_secret = 1;
             ASSERT_NOT_NULL(reason);
-            ASSERT_STR_EQ("gitignore", reason);
+            ASSERT_STR_EQ("cbmignore", reason);
         }
     }
     ASSERT_TRUE(found_secret);

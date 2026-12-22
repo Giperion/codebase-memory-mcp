@@ -166,6 +166,7 @@ static int run_index_worker(int argc, char **argv) {
     cbm_log_init_for_process(false, true);
     char *repo_path = cbm_mcp_get_string_arg(args_json, "repo_path");
     cbm_index_worker_log_begin(args_json, repo_path);
+    cbm_index_worker_mark_files(argv[6]);
     free(repo_path);
     char *mode = cbm_mcp_get_string_arg(args_json, "__cbm_test_worker");
     if (mode) {

@@ -4,6 +4,8 @@
  * Modes:
  *   (default)            Run as MCP server on stdin/stdout (JSON-RPC 2.0)
  *   cli <tool> [args]    Run a single tool call and print the result
+ *   find_symbol <name>   Short for: cli find_symbol --name <name>
+ *   symbols <files>      Print what the scanner finds in these files
  *   config <command>     Read or change persistent settings
  *   --version            Print version and exit
  *   --help               Print usage and exit
@@ -25,9 +27,11 @@
 #include "foundation/win_utf8.h" /* cbm_wide_to_utf8 — UTF-8 argv (#423/#20) */
 #include "mcp/index_supervisor.h"
 #include "mcp/mcp.h"
+#include "names/name_source.h"
 #include "store/store.h"
 #include "watcher/watcher.h"
 
+#include <fcntl.h>
 #include <io.h>
 #include <shellapi.h> /* CommandLineToArgvW — not pulled in by windows.h under WIN32_LEAN_AND_MEAN */
 #include <stdatomic.h>
@@ -176,6 +180,7 @@ static int run_index_worker(int argc, char **argv) {
     const char *args_json = argv[WORKER_ARG_JSON];
     char *repo_path = cbm_mcp_get_string_arg(args_json, "repo_path");
     cbm_index_worker_log_begin(args_json, repo_path);
+    cbm_index_worker_mark_files(argv[WORKER_ARG_RESPONSE]);
     free(repo_path);
 
     cbm_index_set_worker_role(true);
@@ -360,6 +365,17 @@ static const char *cli_resolve_args(const char *tool_name, int argc, char **argv
     return "{}";
 }
 
+/* "find_symbol TaskGr --kind type": the name needs no flag. NULL when out of memory. */
+static char **cli_name_the_name(int *argc, char **argv) {
+    char **named = calloc((size_t)*argc + 2, sizeof(*named));
+    if (named) {
+        named[0] = "--name";
+        memcpy(named + 1, argv, (size_t)*argc * sizeof(*named));
+        (*argc)++;
+    }
+    return named;
+}
+
 static void cli_relay_worker_log(const char *line, void *context) {
     (void)context;
     cbm_progress_sink_fn(line);
@@ -403,8 +419,15 @@ static int run_cli(int argc, char **argv) {
     }
 
     char *heap_args = NULL;
+    char **named_argv = NULL;
+    if (strcmp(tool_name, "find_symbol") == 0 && rem_argc > 0 && rem_argv[0][0] != '-' &&
+        !cli_first_nonspace_is_brace(rem_argv[0])) {
+        named_argv = cli_name_the_name(&rem_argc, rem_argv);
+        rem_argv = named_argv ? named_argv : rem_argv;
+    }
     const char *args_json =
         cli_resolve_args(tool_name, rem_argc, rem_argv, output_flags.quiet_requested, &heap_args);
+    free(named_argv);
     if (!args_json) {
         return SKIP_ONE;
     }
@@ -457,6 +480,74 @@ static int run_cli(int argc, char **argv) {
     }
     free(heap_args);
     return exit_code;
+}
+
+/* ── symbols: what the scanner finds, as TSV ────────────────────── */
+
+typedef struct {
+    cbm_source_t source;
+    cbm_sym_sink_t sink;
+    bool failed;
+} symbols_run_t;
+
+static void symbols_of_file(symbols_run_t *run, const char *path) {
+    wchar_t *wide = cbm_path_to_wide(path);
+    int64_t size = cbm_file_size(path);
+    cbm_source_status_t status =
+        wide ? cbm_source_read(&run->source, wide, size > 0 ? (uint64_t)size : 0)
+             : CBM_SOURCE_NO_MEMORY;
+    free(wide);
+    const char *problem = cbm_source_status_text(status);
+    if (status == CBM_SOURCE_OK) {
+        const cbm_lang_module_t *lang = cbm_source_lang(path, &run->source);
+        if (!lang) {
+            problem = "no scanner for this kind of file";
+        } else if (!cbm_source_scan(lang, path, &run->source, &run->sink)) {
+            problem = "crashed the scanner";
+        } else {
+            cbm_sym_print_tsv(stdout, path, lang, &run->sink);
+            return;
+        }
+    }
+    (void)fprintf(stderr, "%s: %s\n", path, problem);
+    run->failed = true;
+}
+
+/* One path per line. */
+static void symbols_of_list(symbols_run_t *run, const char *list_path) {
+    char *list = strcmp(list_path, "-") == 0 ? cli_slurp_stream(stdin) : cli_slurp_file(list_path);
+    if (!list) {
+        (void)fprintf(stderr, "%s: cannot be read\n", list_path);
+        run->failed = true;
+        return;
+    }
+    char *rest = NULL;
+    for (char *path = strtok_s(list, "\r\n", &rest); path; path = strtok_s(NULL, "\r\n", &rest)) {
+        symbols_of_file(run, path);
+    }
+    free(list);
+}
+
+static int run_symbols(int argc, char **argv) {
+    if (argc < 1 || strcmp(argv[0], "--help") == 0) {
+        (void)fprintf(stderr, "usage: codebase-memory-mcp symbols <file|@list|@-> ...\n"
+                              "Prints path, line, kind, scope and name, separated by tabs.\n");
+        return argc < 1 ? MAIN_EXIT_USAGE : EXIT_SUCCESS;
+    }
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+    (void)setvbuf(stdout, NULL, _IOFBF, CBM_SZ_64K);
+    symbols_run_t run = {0};
+    cbm_sym_sink_init(&run.sink);
+    for (int i = 0; i < argc; i++) {
+        if (argv[i][0] == '@') {
+            symbols_of_list(&run, argv[i] + 1);
+        } else {
+            symbols_of_file(&run, argv[i]);
+        }
+    }
+    cbm_sym_sink_free(&run.sink);
+    cbm_source_free(&run.source);
+    return fflush(stdout) == 0 && !run.failed ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 /* ── MCP server ─────────────────────────────────────────────────── */
@@ -555,6 +646,11 @@ static void print_help(void) {
     printf("  codebase-memory-mcp cli [--quiet] [--progress] [--verbose] [--json] <tool> "
            "[args]\n");
     printf("                                      Run one tool, then exit\n");
+    printf("  codebase-memory-mcp find_symbol <name> [--kind K] [--path P] [--limit N] "
+           "[--project P]\n");
+    printf("  codebase-memory-mcp symbols <file|@list> ...\n");
+    printf(
+        "                                      Print the symbols of files as TSV, without index\n");
     printf("  codebase-memory-mcp config <list|get|set|reset>\n");
     printf("  codebase-memory-mcp --version    Print version\n");
     printf("  codebase-memory-mcp --help       Print this help\n");
@@ -620,6 +716,12 @@ int main(int argc, char **argv) {
     }
     if (!mode) {
         return run_server();
+    }
+    if (strcmp(mode, "find_symbol") == 0) {
+        return run_cli(argc - 1, argv + 1);
+    }
+    if (strcmp(mode, "symbols") == 0) {
+        return run_symbols(argc - 2, argv + 2);
     }
     if (strcmp(mode, "config") == 0) {
         return cbm_cmd_config(argc - 2, argv + 2);

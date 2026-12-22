@@ -80,6 +80,7 @@ enum { PP_CSHARP_M_PREFIX_LEN = 2 };
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/compat_thread.h"
+#include "foundation/crash_marker.h"
 #include "foundation/mem_core.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/platform.h"
@@ -3303,6 +3304,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
 
         CBMLanguage lang = rc->files[file_idx].language;
         const char *rel = rc->files[file_idx].rel_path;
+        cbm_crash_marker_enter(rel);
         CBMCallEvidence *evidence = NULL;
 
         /* Skip cross-LSP for machine-generated files — they're huge (10k-
@@ -3523,6 +3525,8 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         atomic_fetch_add_explicit(&rc->time_ns_total_loop, extract_now_ns() - _loop_t0,
                                   memory_order_relaxed);
     }
+
+    cbm_crash_marker_leave();
 
     /* Tear down this worker's thread-local parser + slab state, mirroring
      * extract_worker. Without this, resolve-worker pages keep an owner pointer

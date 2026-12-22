@@ -1,0 +1,64 @@
+/* Fast listing of the source files of a tree: parallel, one directory read per folder. Of the files only descriptors
+ * are opened: .cbmignore, .gitignore and, for a .uproject, *.uplugin, *.Target.cs and *.Build.cs.
+ *
+ * Never listed: generated files and folders (Intermediate, Binaries, Saved, DerivedDataCache, *.generated.h ...), the
+ * folders of tools (.git, .vs, node_modules ...), what .cbmignore in the root names. In .cbmignore "!folder/" brings
+ * back a folder that would be left out. A .gitignore counts only for folders, and only outside Unreal Engine trees:
+ * the one of the engine hides game projects and downloaded third-party sources. Links are not followed. */
+#ifndef CBM_FILE_LIST_H
+#define CBM_FILE_LIST_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    CBM_THIRD_PARTY_USED = 0, /* default: with a .uproject only what its plugins and modules use, else all of it */
+    CBM_THIRD_PARTY_ALL,
+    CBM_THIRD_PARTY_NONE
+} cbm_third_party_t;
+
+typedef struct {
+    const char *root;
+    const char *const *extensions; /* wanted extensions with the dot, lower case, NULL-terminated */
+    const char *uproject; /* path of the game project whose plugins count, absolute or relative to root; NULL = none */
+    bool find_uproject;   /* without `uproject`: take the only one below root that is no template, sample or tool */
+    cbm_third_party_t third_party;
+    int threads; /* 0 = automatic */
+} cbm_file_list_opts_t;
+
+enum { CBM_FILEF_THIRD_PARTY = 1u << 0, CBM_FILEF_PLUGIN = 1u << 1, CBM_FILEF_PROJECT = 1u << 2 /* game project */ };
+
+typedef struct {
+    const char *path; /* relative to root, forward slashes, UTF-8 */
+    uint64_t size;
+    uint64_t mtime; /* FILETIME */
+    uint32_t flags; /* CBM_FILEF_* */
+} cbm_listed_file_t;
+
+typedef struct {
+    const char *path;
+    const char *reason; /* "generated", "cbmignore" */
+} cbm_left_out_file_t;
+
+typedef struct {
+    cbm_listed_file_t *files; /* sorted by path */
+    size_t count;
+    size_t skipped_dirs;                 /* generated, ignored, unused plugins, third party */
+    const char **skipped_dir_paths;      /* `skipped_dirs` paths relative to root */
+    cbm_left_out_file_t *left_out_files; /* wanted by extension, in a folder that was read, but left out */
+    size_t left_out_file_count;
+    size_t unused_plugin_files;      /* wanted files left out because their plugin is not used */
+    size_t unused_third_party_files; /* the same for third party */
+    const char *uproject;            /* the project that was used, absolute; NULL if none */
+    char **enabled_plugins;          /* names; NULL without a .uproject */
+    size_t enabled_plugin_count;
+    char *warnings; /* text for the user, NULL if none: missing plugins, unreadable folders */
+    void *memory;
+} cbm_file_list_t;
+
+/* False: `warnings` says why, if it is known. The list must be freed in any case. */
+bool cbm_file_list_build(const cbm_file_list_opts_t *opts, cbm_file_list_t *out);
+void cbm_file_list_free(cbm_file_list_t *list);
+
+#endif

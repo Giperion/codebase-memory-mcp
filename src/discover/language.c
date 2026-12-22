@@ -16,6 +16,7 @@
 #define SLEN(s) (sizeof(s) - 1)
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ── Extension → Language lookup table ───────────────────────────── */
@@ -116,6 +117,30 @@ CBMLanguage cbm_language_for_filename(const char *filename) {
     }
 
     return cbm_language_for_extension(last_dot);
+}
+
+const char **cbm_language_extensions(const CBMLanguage *languages, size_t count) {
+    const cbm_userconfig_t *ucfg = cbm_get_user_lang_config();
+    size_t user_count = ucfg && ucfg->count > 0 ? (size_t)ucfg->count : 0;
+    const char **list = malloc((EXT_TABLE_SIZE + user_count + 2) * sizeof(*list));
+    size_t used = 0;
+    for (size_t i = 0; list && i < EXT_TABLE_SIZE + user_count; i++) {
+        bool builtin = i < EXT_TABLE_SIZE;
+        const char *ext = builtin ? EXT_TABLE[i].ext : ucfg->entries[i - EXT_TABLE_SIZE].ext;
+        CBMLanguage lang = builtin ? EXT_TABLE[i].language : ucfg->entries[i - EXT_TABLE_SIZE].lang;
+        bool wanted = false;
+        for (size_t k = 0; k < count && !wanted; k++) {
+            wanted = languages[k] == lang;
+        }
+        if (wanted) {
+            list[used++] = ext;
+        }
+    }
+    if (list) {
+        list[used++] = ".inc";
+        list[used] = NULL;
+    }
+    return list;
 }
 
 const char *cbm_language_name(CBMLanguage lang) {
@@ -252,6 +277,10 @@ static CBMLanguage lang_inc_text(const char *buf) {
         c_family = c_family || lang_inc_c_code(code, end);
     }
     return c_family ? CBM_LANG_CPP : CBM_LANG_COUNT;
+}
+
+CBMLanguage cbm_language_for_inc_text(const char *text) {
+    return lang_inc_text(text);
 }
 
 CBMLanguage cbm_disambiguate_inc(const char *path) {

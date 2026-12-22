@@ -5,7 +5,12 @@
 
 #include "mcp/mcp.h"
 
+#include <yyjson/yyjson.h>
+
 enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
+
+/* Serializes a tool payload; strings that are no UTF-8 are encoded. free() the result. */
+char *cbm_mcp_doc_to_str(yyjson_mut_doc *doc);
 
 /* Map an internal resolver strategy (as recorded on a CALLS edge by
  * pass_calls.c) to the CLOSED public class published by trace_path's

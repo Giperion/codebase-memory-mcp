@@ -181,7 +181,8 @@ struct cbm_pipeline {
     cbm_index_mode_t mode;
     atomic_int cancelled_storage;
     atomic_int *cancelled;
-    bool background; /* reserve CPU headroom when no user is waiting */
+    bool background;                         /* reserve CPU headroom when no user is waiting */
+    const cbm_source_selection_t *selection; /* NULL: the walk of discover.c decides */
 
     /* Indexing state (set during run) */
     cbm_gbuf_t *gbuf;
@@ -393,6 +394,74 @@ static int pipeline_refresh_git_context(cbm_pipeline_t *p) {
 void cbm_pipeline_set_background(cbm_pipeline_t *p, bool background) {
     if (p) {
         p->background = background;
+    }
+}
+
+void cbm_pipeline_set_selection(cbm_pipeline_t *p, const cbm_source_selection_t *selection) {
+    if (p) {
+        p->selection = selection;
+    }
+}
+
+static int compare_texts(const void *left, const void *right) {
+    return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+int cbm_pipeline_relpath_is_excluded(const char *rel_path, char *const *excluded_dirs,
+                                     int excluded_count) {
+    char part[CBM_SZ_4K];
+    size_t len = rel_path ? strlen(rel_path) : 0;
+    if (!len || len >= sizeof(part) || !excluded_dirs || excluded_count <= 0) {
+        return 0;
+    }
+    memcpy(part, rel_path, len + 1);
+    for (char *end = part; end; *end++ = '/') {
+        end = strchr(end, '/');
+        if (end) {
+            *end = '\0';
+        }
+        const char *key = part;
+        if (bsearch(&key, excluded_dirs, (size_t)excluded_count, sizeof(*excluded_dirs),
+                    compare_texts)) {
+            return 1;
+        }
+        if (!end) {
+            break;
+        }
+    }
+    return 0;
+}
+
+int cbm_pipeline_discover(const cbm_pipeline_t *p, cbm_index_mode_t mode, cbm_file_info_t **out,
+                          int *count, char ***excluded, int *excluded_count,
+                          cbm_ignored_file_t **ignored, int *ignored_count, int *ignored_total) {
+    cbm_discover_opts_t opts = {.mode = mode};
+    int rc = p->selection
+                 ? cbm_discover_selected(p->repo_path, p->selection, mode, out, count, excluded,
+                                         excluded_count, ignored, ignored_count, ignored_total)
+                 : cbm_discover_ex2(p->repo_path, &opts, out, count, excluded, excluded_count,
+                                    ignored, ignored_count, ignored_total);
+    if (rc == 0 && *excluded_count > 1) {
+        qsort(*excluded, (size_t)*excluded_count, sizeof(**excluded), compare_texts);
+    }
+    return rc;
+}
+
+bool cbm_pipeline_deselects(const cbm_pipeline_t *p, const char *rel_path) {
+    const char *slash = strrchr(rel_path, '/');
+    return p->selection && !cbm_discover_mode_skips(rel_path, p->requested_mode) &&
+           cbm_language_for_filename(slash ? slash + 1 : rel_path) != CBM_LANG_COUNT;
+}
+
+/* Bad files are left out by the discovery; the report names them as skipped. */
+static void report_bad_files(cbm_pipeline_t *p) {
+    for (size_t i = 0; p->selection && i < p->selection->bad_file_count; i++) {
+        const cbm_bad_file_t *bad = &p->selection->bad_files[i];
+        bool hang = strcmp(bad->phase, "hang") == 0;
+        cbm_pipeline_add_file_error(p, bad->path,
+                                    hang ? "left out of the graph: its analysis did not end"
+                                         : "left out of the graph: its analysis crashed",
+                                    bad->phase);
     }
 }
 
@@ -2565,11 +2634,6 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
     /* Phase 1: Discover files */
     cbm_log_debug("pipeline.setup", "step", "discover");
     CBM_PROF_START(t_discover);
-    cbm_discover_opts_t opts = {
-        .mode = p->requested_mode,
-        .ignore_file = NULL,
-        .max_file_size = 0,
-    };
     cbm_file_info_t *files = NULL;
     int file_count = 0;
     /* Capture skipped subtrees on the pipeline so the MCP layer can report
@@ -2583,9 +2647,10 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
     p->ignored_files = NULL;
     p->ignored_count = 0;
     p->ignored_total = 0;
-    int rc = cbm_discover_ex2(p->repo_path, &opts, &files, &file_count, &p->excluded_dirs,
-                              &p->excluded_count, &p->ignored_files, &p->ignored_count,
-                              &p->ignored_total);
+    int rc = cbm_pipeline_discover(p, p->requested_mode, &files, &file_count, &p->excluded_dirs,
+                                   &p->excluded_count, &p->ignored_files, &p->ignored_count,
+                                   &p->ignored_total);
+    report_bad_files(p);
     if (rc != 0) {
         cbm_log_error("pipeline.err", "phase", "discover", "rc", itoa_buf(rc));
     }
@@ -2645,10 +2710,9 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         p->ignored_count = 0;
         p->ignored_total = 0;
 
-        opts.mode = p->mode;
-        rc = cbm_discover_ex2(p->repo_path, &opts, &files, &file_count, &p->excluded_dirs,
-                              &p->excluded_count, &p->ignored_files, &p->ignored_count,
-                              &p->ignored_total);
+        rc = cbm_pipeline_discover(p, p->mode, &files, &file_count, &p->excluded_dirs,
+                                   &p->excluded_count, &p->ignored_files, &p->ignored_count,
+                                   &p->ignored_total);
         cbm_log_info("pipeline.rediscover", "requested_mode", pipeline_mode_name(p->requested_mode),
                      "effective_mode", pipeline_mode_name(p->mode), "files", itoa_buf(file_count));
         if (rc != 0 || check_cancel(p)) {

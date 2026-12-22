@@ -946,9 +946,9 @@ TEST(mcp_initialize_response) {
 
 TEST(mcp_tools_list) {
     static const char *const expected[] = {
-        "index_repository", "search_graph",     "trace_path",
-        "get_code_snippet", "get_file_outline", "list_projects",
-        "delete_project",   "index_status",     "check_index_coverage",
+        "index_repository", "find_symbol",          "search_graph",  "trace_path",
+        "get_code_snippet", "get_file_outline",     "list_projects", "delete_project",
+        "index_status",     "check_index_coverage",
     };
     const size_t expected_count = sizeof(expected) / sizeof(expected[0]);
     char *json = cbm_mcp_tools_list();
@@ -1025,7 +1025,7 @@ TEST(mcp_tools_list_latest_metadata) {
      * relationships used for call/reference/type centrality, not every edge
      * family (for example DEFINES or CONTAINS_FILE). Keep the public contract
      * aligned with the store query. */
-    ASSERT_NOT_NULL(strstr(json, "Find symbols via BM25 query or regex name/qn filters"));
+    ASSERT_NOT_NULL(strstr(json, "To find a name use find_symbol"));
     ASSERT_NOT_NULL(strstr(json, "Rows keep qn/file/lines and in/out over CALLS"));
     ASSERT_NOT_NULL(strstr(json, "USAGE"));
     ASSERT_NOT_NULL(strstr(json, "CALL_REFERENCE"));
@@ -1099,8 +1099,8 @@ TEST(mcp_metadata_byte_budget) {
 
     char *json = cbm_mcp_tools_list();
     ASSERT_NOT_NULL(json);
-    /* The reviewed budget of the nine tools. */
-    ASSERT_LT((int)strlen(json), 11 * 1024);
+    /* The reviewed budget of the ten tools. */
+    ASSERT_LT((int)strlen(json), 12 * 1024);
 
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
@@ -1122,8 +1122,8 @@ TEST(mcp_metadata_byte_budget) {
 }
 
 static bool mcp_tool_loads_upfront(const char *name) {
-    return strcmp(name, "search_graph") == 0 || strcmp(name, "trace_path") == 0 ||
-           strcmp(name, "get_code_snippet") == 0;
+    return strcmp(name, "find_symbol") == 0 || strcmp(name, "search_graph") == 0 ||
+           strcmp(name, "trace_path") == 0 || strcmp(name, "get_code_snippet") == 0;
 }
 
 TEST(mcp_tools_list_loads_structural_path_upfront) {
@@ -1157,7 +1157,7 @@ TEST(mcp_tools_list_loads_structural_path_upfront) {
             ASSERT_NULL(meta);
         }
     }
-    ASSERT_EQ(upfront, 3);
+    ASSERT_EQ(upfront, 4);
     yyjson_doc_free(doc);
     free(resp);
     cbm_mcp_server_free(srv);
@@ -1199,6 +1199,7 @@ TEST(mcp_tools_have_behavior_annotations) {
          * non-mutating query-only path: a corrupt database is reported and
          * left in place, never rebuilt. So the read-only annotations are
          * honest and plan-mode clients can expose these tools (#2118). */
+        {"find_symbol", true, false, true, false},
         {"search_graph", true, false, true, false},
         {"trace_path", true, false, true, false},
         {"get_code_snippet", true, false, true, false},

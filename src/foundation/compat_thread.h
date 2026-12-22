@@ -17,6 +17,9 @@ typedef struct {
     HANDLE handle;
 } cbm_thread_t;
 
+/* For threads made by others, such as the first one; cbm_thread_create does it itself. */
+void cbm_thread_reserve_handler_stack(void);
+
 /* Create a thread with the given stack size (0 = OS default).
  * fn receives arg. Returns 0 on success. */
 int cbm_thread_create(cbm_thread_t *t, size_t stack_size, void *(*fn)(void *), void *arg);

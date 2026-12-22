@@ -5,7 +5,9 @@
 | Global file extension mapping | `%APPDATA%\codebase-memory-mcp\config.json` | JSON, see below. |
 | Per-project file extension mapping | `<repo>\.codebase-memory.json` | Wins over the global file. |
 | Settings of the `config` command | `<cache>\_config.db` | Written by `codebase-memory-mcp config set/reset`. |
-| Indexes | `<cache>\<project>.db` | One SQLite database per project. |
+| Name index | `<cache>\<project>.names` | For `find_symbol`; one memory-mapped file per project. |
+| Description of it | `<cache>\<project>.names.json` | Remembered options, counts, files that broke a stage. |
+| Call graph | `<cache>\<project>.db` | One SQLite database per project; missing after `mode=symbols`. |
 | Index logs | `<cache>\logs\` | Coverage reports, and the worker log of a failed or profiled index. |
 
 `<cache>` is `CBM_CACHE_DIR`, by default `%USERPROFILE%\.cache\codebase-memory-mcp`.
@@ -18,7 +20,9 @@ What the indexer skips is controlled by [`.cbmignore`](cbmignore.md).
 ```
 
 Keys include the leading dot. Languages are `c`, `c++`, `c#` and `rust`, in any
-case; an unknown language is skipped with a warning.
+case; an unknown language is skipped with a warning. Files mapped to `c` or `c++`
+are also scanned for names, for example the shaders of Unreal Engine with
+`".usf": "c++", ".ush": "c++"`.
 
 ## Settings
 
@@ -47,6 +51,6 @@ codebase-memory-mcp config reset auto_index
 | `CBM_WORKERS` | number of logical cores | Indexing threads; `1` indexes sequentially. |
 | `CBM_MAX_FILE_BYTES` | 512 MiB | Larger source files are reported as skipped. |
 | `CBM_MEM_BUDGET_MB` | 25% to 50% of the RAM | Memory budget of one process. |
-| `CBM_INDEX_WORKER_TIMEOUT_S` | 900 | Stop an index worker that logs no progress for this long. |
+| `CBM_INDEX_WORKER_TIMEOUT_S` | 900 | Stop an index worker that logs no progress for this long; it starts again without the file it was busy with. |
 | `CBM_LOG_LEVEL` | `warn`, index worker `info` | `debug`, `info`, `warn`, `error` or `none`. |
 | `CBM_PROFILE` | `0` | `1` logs phase timings and keeps the worker log. |

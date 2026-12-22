@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 
+#include "foundation/crash_marker.h"
 #include "foundation/subprocess.h" /* cbm_proc_outcome_t */
 
 /* Worker-role state, set once from main.c when this process was spawned as a
@@ -40,6 +41,14 @@ bool cbm_index_worker_active(void);
  * arguments) is written and flushed synchronously, so even a worker that dies
  * before its first unit of work is identifiable. */
 void cbm_index_worker_log_begin(const char *args_json, const char *repo_path);
+
+/* Worker-side: the files in work are noted beside the response file from now on, so that the
+ * supervisor can tell which one broke the process. */
+void cbm_index_worker_mark_files(const char *response_path);
+
+/* The files the graph stage must leave out because they broke an earlier attempt:
+ * [{"path":...,"phase":"crash"|"hang"}], set by the supervisor. */
+#define CBM_INDEX_BAD_FILES_ARG "_cbm_bad_files"
 
 /* Host marking (#845): the supervisor gate is OPT-IN per process. Only the real
  * codebase-memory-mcp binary calls this, first thing in main(). EMBEDDERS of
@@ -67,6 +76,9 @@ typedef struct {
      * none), so the report says where the run stopped. */
     char last_phase[128];
     char worker_log[4096];
+    /* After a crash or a hang: the files that were in work, the most suspicious first. */
+    cbm_crash_mark_t *marks;
+    size_t mark_count;
     char *response; /* the worker's result string, only after an uncancelled CLEAN exit;
                      * caller-owned, see cbm_index_worker_result_free */
 } cbm_index_worker_result_t;

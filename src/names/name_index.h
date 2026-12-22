@@ -1,0 +1,65 @@
+/* The name index: every symbol of a project in one memory-mapped file, searched by a fragment of the name. Built
+ * before and independently of the call graph. */
+#ifndef CBM_NAME_INDEX_H
+#define CBM_NAME_INDEX_H
+
+#include "discover/file_list.h"
+#include "lang/lang.h"
+
+typedef struct cbm_name_builder cbm_name_builder_t;
+typedef struct cbm_name_index cbm_name_index_t;
+
+/* ---- building: shards are filled by different threads at the same time ---- */
+cbm_name_builder_t *cbm_name_builder_new(int shards, const char *root);
+/* Copies what it needs; the sink can be reset afterwards. */
+bool cbm_name_builder_add(cbm_name_builder_t *b, int shard, const cbm_listed_file_t *file,
+                          const cbm_lang_module_t *lang, const cbm_symbol_t *symbols, uint32_t count);
+/* Takes over an unchanged file from the previous index without scanning it again. */
+bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_index_t *old, const char *path);
+/* Writes a temporary file next to `path` and renames it over `path`; readers of the old file are not disturbed. */
+bool cbm_name_builder_finish(cbm_name_builder_t *b, const char *path);
+void cbm_name_builder_free(cbm_name_builder_t *b);
+
+/* ---- reading ---- */
+cbm_name_index_t *cbm_name_index_open(const char *path); /* NULL if missing, damaged or of another version */
+void cbm_name_index_close(cbm_name_index_t *ix);
+/* Deletes the file even while other processes have it open; they keep what they see. True if there is none. */
+bool cbm_name_index_delete(const char *path);
+size_t cbm_name_index_symbol_count(const cbm_name_index_t *ix);
+size_t cbm_name_index_file_count(const cbm_name_index_t *ix);
+/* True if the index has the file with the same size and time. */
+bool cbm_name_index_file_current(const cbm_name_index_t *ix, const char *path, uint64_t size, uint64_t mtime);
+
+typedef struct {
+    const char *text;        /* fragment: "TaskGr", "gtwrld", "FTaskGraph::Wait", "array" */
+    uint32_t kinds;          /* bit mask 1u << cbm_sym_kind_t, 0 = all */
+    const char *path_prefix; /* or NULL */
+    const char *lang;        /* or NULL */
+    bool third_party_last;   /* rank third-party files below everything else of the same quality */
+    bool include_forward;    /* also forward declarations of types */
+    int limit;
+} cbm_name_query_t;
+
+typedef struct {
+    const char *name, *scope, *path, *lang; /* valid until the result is freed */
+    uint32_t line, end_line;
+    uint16_t flags;
+    uint8_t kind;
+    float score;
+} cbm_name_hit_t;
+
+typedef struct {
+    cbm_name_hit_t *hits;
+    int count;
+    uint64_t total; /* symbols that match at all */
+    void *memory;
+} cbm_name_result_t;
+
+/* All symbols of one file in their order there, forward declarations included. `total` is 0 both for a file without
+ * symbols and for one that the index does not have. */
+bool cbm_name_index_file_symbols(const cbm_name_index_t *ix, const char *path, cbm_name_result_t *out);
+
+bool cbm_name_index_search(const cbm_name_index_t *ix, const cbm_name_query_t *query, cbm_name_result_t *out);
+void cbm_name_result_free(cbm_name_result_t *result);
+
+#endif

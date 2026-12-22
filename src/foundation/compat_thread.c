@@ -18,7 +18,15 @@ typedef struct {
     void *arg;
 } win_thread_arg_t;
 
+/* Room for the handlers when the stack is used up: without it Windows ends the process on the spot,
+ * and neither the guard of a scanner nor the crash marks get a chance. */
+void cbm_thread_reserve_handler_stack(void) {
+    ULONG bytes = 64 * 1024;
+    (void)SetThreadStackGuarantee(&bytes);
+}
+
 static DWORD WINAPI win_thread_wrapper(LPVOID lpParam) {
+    cbm_thread_reserve_handler_stack();
     win_thread_arg_t *a = (win_thread_arg_t *)lpParam;
     void *(*fn)(void *) = a->fn;
     void *arg = a->arg;

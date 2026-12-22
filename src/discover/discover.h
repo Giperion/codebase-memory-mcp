@@ -12,10 +12,12 @@
 #define CBM_DISCOVER_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* Use the existing CBMLanguage enum from extraction layer */
 #include "cbm.h"
+#include "discover/file_list.h"
 #include "discover/userconfig.h"
 
 /* ── Language detection ──────────────────────────────────────────── */
@@ -37,6 +39,13 @@ const char *cbm_language_name(CBMLanguage lang);
  * Returns CBM_LANG_CPP for explicit C-family code, otherwise (or on read
  * failure) CBM_LANG_COUNT. */
 CBMLanguage cbm_disambiguate_inc(const char *path);
+
+/* The same decision for text that is already in memory (NUL-terminated). */
+CBMLanguage cbm_language_for_inc_text(const char *text);
+
+/* The extensions of these languages, with those of the active user config and ".inc" (whose
+ * language only the content tells). NULL-terminated; free() the array, not the strings. */
+const char **cbm_language_extensions(const CBMLanguage *languages, size_t count);
 
 /* The language of a file from its base name and, where the name is not enough
  * (.inc), its first bytes. */
@@ -177,6 +186,32 @@ int cbm_discover_ex2(const char *repo_path, const cbm_discover_opts_t *opts, cbm
                      int *count, char ***excluded_out, int *excluded_count_out,
                      cbm_ignored_file_t **ignored_out, int *ignored_count_out,
                      int *ignored_total_out);
+
+/* ── The same choice of files as the name index ─────────────────── */
+
+typedef struct {
+    const char *path;  /* relative to the root */
+    const char *phase; /* what it did in an earlier run: "crash" or "hang" */
+} cbm_bad_file_t;
+
+typedef struct {
+    const char *uproject; /* see cbm_file_list_opts_t */
+    bool find_uproject;
+    cbm_third_party_t third_party;
+    const cbm_bad_file_t *bad_files; /* not to be indexed */
+    size_t bad_file_count;
+} cbm_source_selection_t;
+
+/* cbm_discover_ex2 on the file listing of the name index (file_list.h) instead of the walk above,
+ * so that both stages see the same C and C++ files. The mode filters are applied to it. */
+int cbm_discover_selected(const char *repo_path, const cbm_source_selection_t *selection,
+                          cbm_index_mode_t mode, cbm_file_info_t **out, int *count,
+                          char ***excluded_out, int *excluded_count_out,
+                          cbm_ignored_file_t **ignored_out, int *ignored_count_out,
+                          int *ignored_total_out);
+
+/* True if "moderate" and "fast" leave out this file (a path relative to the root). */
+bool cbm_discover_mode_skips(const char *path, cbm_index_mode_t mode);
 
 /* Free an array of file info results. NULL-safe. */
 void cbm_discover_free(cbm_file_info_t *files, int count);

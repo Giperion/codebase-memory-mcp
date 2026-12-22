@@ -40,6 +40,7 @@
  */
 
 #include "cs_lsp.h"
+#include "../node_parent.h"
 #include "lsp_name_rows.h"
 #include "lsp_work.h"
 #include "lsp_node_iter.h"
@@ -3296,7 +3297,7 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
         if (strcmp(k, "field_declaration") == 0 || strcmp(k, "property_declaration") == 0 ||
             strcmp(k, "event_field_declaration") == 0) {
             /* Find enclosing class/struct/record. */
-            TSNode p = ts_node_parent(n);
+            TSNode p = cbm_node_parent(n);
             const char *cls_short = NULL;
             while (!ts_node_is_null(p)) {
                 const char *pk = ts_node_type(p);
@@ -3310,7 +3311,7 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
                     }
                     break;
                 }
-                p = ts_node_parent(p);
+                p = cbm_node_parent(p);
             }
             if (cls_short) {
                 const char *cls_qn = ctx->module_qn ? cbm_arena_sprintf(ctx->arena, "%s.%s",
@@ -3548,7 +3549,7 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
         bool is_indexer = (strcmp(k, "indexer_declaration") == 0);
         if (is_method || is_property || is_indexer) {
             /* Find enclosing class. */
-            TSNode p = ts_node_parent(n);
+            TSNode p = cbm_node_parent(n);
             const char *cls_short = NULL;
             while (!ts_node_is_null(p)) {
                 const char *pk = ts_node_type(p);
@@ -3567,7 +3568,7 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
                         cls_short = cbm_arena_sprintf(ctx->arena, "%s`%d", cls_short, tpc);
                     break;
                 }
-                p = ts_node_parent(p);
+                p = cbm_node_parent(p);
             }
             if (!cls_short) {
                 if (ts_node_child_count(n) > 0) {

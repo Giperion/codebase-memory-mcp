@@ -498,7 +498,7 @@ static void sig_c_param_list(sig_ctx_t *c, TSNode fdecl) {
 static void sig_cpp_tparams(sig_ctx_t *c, TSNode node) {
     TSNode tmpl = node;
     if (strcmp(ts_node_type(tmpl), "template_declaration") != 0) {
-        tmpl = ts_node_parent(node);
+        tmpl = cbm_node_parent(node);
         if (ts_node_is_null(tmpl) || strcmp(ts_node_type(tmpl), "template_declaration") != 0) {
             return;
         }

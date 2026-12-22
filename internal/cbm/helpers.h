@@ -2,6 +2,7 @@
 #define CBM_HELPERS_H
 
 #include "cbm.h"
+#include "node_parent.h"
 
 // Extract text of a node from source. Returns arena-allocated string.
 char *cbm_node_text(CBMArena *a, TSNode node, const char *source);

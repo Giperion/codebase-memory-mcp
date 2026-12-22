@@ -18,7 +18,7 @@ static bool is_reference_node(TSNode node, CBMLanguage lang) {
      * references; keeping them would let a short-name fallback bind a decoy. */
     if (lang == CBM_LANG_RUST &&
         (strcmp(kind, "identifier") == 0 || strcmp(kind, "scoped_identifier") == 0)) {
-        TSNode parent = ts_node_parent(node);
+        TSNode parent = cbm_node_parent(node);
         if (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "scoped_identifier") == 0) {
             return false;
         }
@@ -102,7 +102,7 @@ static bool occurrence_parent(TSTreeCursor *cursor, TSNode current, TSNode *pare
         return true;
     }
 
-    *parent = ts_node_parent(current);
+    *parent = cbm_node_parent(current);
     if (ts_node_is_null(*parent)) {
         *field = NULL;
         return false;
@@ -290,7 +290,7 @@ static bool is_argument_container_kind(const char *kind) {
 }
 
 static bool is_direct_argument_value(TSNode node) {
-    TSNode parent = ts_node_parent(node);
+    TSNode parent = cbm_node_parent(node);
     if (ts_node_is_null(parent)) {
         return false;
     }
@@ -304,7 +304,7 @@ static bool is_direct_argument_value(TSNode node) {
     if (strcmp(ts_node_type(parent), "argument") != 0) {
         return false;
     }
-    TSNode grandparent = ts_node_parent(parent);
+    TSNode grandparent = cbm_node_parent(parent);
     return !ts_node_is_null(grandparent) && is_argument_container_kind(ts_node_type(grandparent));
 }
 
@@ -454,7 +454,7 @@ static TSNode paren_wrapped_direct_argument_site(TSNode node, TSNode parent, TST
                 next = (TSNode){0};
             }
         } else {
-            next = ts_node_parent(site);
+            next = cbm_node_parent(site);
         }
         if (ts_node_is_null(next) || strcmp(ts_node_type(next), "parenthesized_expression") != 0) {
             break;
@@ -570,8 +570,8 @@ static bool ensure_lexical_binding_capacity(WalkState *state) {
 }
 
 static TSNode declared_function_name_owner(TSNode node, const CBMLangSpec *spec) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+    for (TSNode parent = cbm_node_parent(node); !ts_node_is_null(parent);
+         parent = cbm_node_parent(parent)) {
         if (spec->function_node_types && cbm_kind_in_set(parent, spec->function_node_types)) {
             return field_contains_node(parent, "name", node) ? parent : (TSNode){0};
         }
@@ -580,8 +580,8 @@ static TSNode declared_function_name_owner(TSNode node, const CBMLangSpec *spec)
 }
 
 static bool binding_is_parameter(TSNode node, const CBMLangSpec *spec) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+    for (TSNode parent = cbm_node_parent(node); !ts_node_is_null(parent);
+         parent = cbm_node_parent(parent)) {
         if (kind_in_exact_set(ts_node_type(parent), common_whole_binding_nodes)) {
             return true;
         }
@@ -598,8 +598,8 @@ static bool import_kind_matches(TSNode node, const CBMLangSpec *spec) {
 }
 
 static TSNode nearest_import_ancestor(TSNode node, const CBMLangSpec *spec) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+    for (TSNode parent = cbm_node_parent(node); !ts_node_is_null(parent);
+         parent = cbm_node_parent(parent)) {
         if (import_kind_matches(parent, spec)) {
             return parent;
         }
@@ -608,9 +608,9 @@ static TSNode nearest_import_ancestor(TSNode node, const CBMLangSpec *spec) {
 }
 
 static bool import_alias_contains(TSNode node, TSNode boundary) {
-    for (TSNode parent = ts_node_parent(node);
+    for (TSNode parent = cbm_node_parent(node);
          !ts_node_is_null(parent) && !ts_node_eq(parent, boundary);
-         parent = ts_node_parent(parent)) {
+         parent = cbm_node_parent(parent)) {
         if (field_contains_node(parent, "alias", node)) {
             return true;
         }
@@ -654,9 +654,9 @@ static bool is_import_binding_occurrence(CBMExtractCtx *ctx, TSNode node, const 
             return false;
         }
         bool terminal = false;
-        for (TSNode parent = ts_node_parent(node);
+        for (TSNode parent = cbm_node_parent(node);
              !ts_node_is_null(parent) && !ts_node_eq(parent, boundary);
-             parent = ts_node_parent(parent)) {
+             parent = cbm_node_parent(parent)) {
             if (field_contains_node(parent, "path", node)) {
                 /* `use foo::{self}` imports the module itself under the final
                  * segment of the prefix (`foo`). An aliased `self as x` is a

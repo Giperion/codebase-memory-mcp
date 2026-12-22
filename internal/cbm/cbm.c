@@ -2950,6 +2950,7 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
     }
 
     TSNode root = ts_tree_root_node(tree);
+    CBMParentScope *parents = cbm_parent_scope_begin(tree);
 
     /* No file is disqualified from the LSP walks by how long its parse took.
      *
@@ -3087,6 +3088,7 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
                     ts_parser_parse_with_options(pp_parser, NULL, pp_ts_input, pp_opts);
                 if (pp_tree) {
                     TSNode pp_root = ts_tree_root_node(pp_tree);
+                    CBMParentScope *pp_parents = cbm_parent_scope_begin(pp_tree);
 
                     // Build context for expanded source — extract only calls via unified extractor
                     /* The raw view's GoogleTest definitions, so that this
@@ -3473,6 +3475,7 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
                         free(bad_rows);
                     }
 
+                    cbm_parent_scope_end(pp_parents);
                     ts_tree_delete(pp_tree);
                 }
             }
@@ -3624,6 +3627,7 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
         cbm_mark_def_variants(result);
     }
 
+    cbm_parent_scope_end(parents);
     // Retain tree for cross-file LSP reuse (caller frees via cbm_free_tree)
     result->cached_tree = tree;
     return result;

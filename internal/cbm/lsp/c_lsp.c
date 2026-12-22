@@ -1,4 +1,5 @@
 #include "c_lsp.h"
+#include "../node_parent.h"
 #include "lsp_node_iter.h"
 #include "lsp_work.h"
 #include "../helpers.h"
@@ -4592,7 +4593,7 @@ static void c_hint_declared_initializer(CLSPContext *ctx, TSNode init_declarator
     TSNode value = ts_node_child_by_field_name(init_declarator, "value", 5);
     if (ts_node_is_null(value) || strcmp(ts_node_type(value), "initializer_list") != 0)
         return;
-    TSNode declaration = ts_node_parent(init_declarator);
+    TSNode declaration = cbm_node_parent(init_declarator);
     if (ts_node_is_null(declaration) || strcmp(ts_node_type(declaration), "declaration") != 0)
         return;
     const CBMType *type = c_parse_declaration_type(ctx, declaration);

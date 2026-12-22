@@ -583,7 +583,7 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                                      ts_node_named_child(node, ts_node_named_child_count(node) - 1),
                                      ctx->source);
         if (alias && alias[0] && target && target[0]) {
-            TSNode scope = ts_node_parent(node);
+            TSNode scope = cbm_node_parent(node);
             state->ns_alias_names[state->ns_alias_count] = alias;
             state->ns_alias_targets[state->ns_alias_count] =
                 cbm_ns_alias_expand(state, ctx->arena, target, ts_node_start_byte(node));

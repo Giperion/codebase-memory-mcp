@@ -145,12 +145,12 @@ TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source) {
     TSNode args = ts_node_child_by_field_name(scope, TS_FIELD("arguments"));
     TSNode def = scope;
     while (!ts_node_is_null(def) && strcmp(ts_node_type(def), "function_definition") != 0) {
-        def = ts_node_parent(def);
+        def = cbm_node_parent(def);
     }
-    TSNode outer = ts_node_is_null(def) ? def : ts_node_parent(def);
-    while (!ts_node_is_null(outer) && !ts_node_is_null(ts_node_parent(outer)) &&
-           strcmp(ts_node_type(ts_node_parent(outer)), "template_declaration") == 0) {
-        outer = ts_node_parent(outer);
+    TSNode outer = ts_node_is_null(def) ? def : cbm_node_parent(def);
+    while (!ts_node_is_null(outer) && !ts_node_is_null(cbm_node_parent(outer)) &&
+           strcmp(ts_node_type(cbm_node_parent(outer)), "template_declaration") == 0) {
+        outer = cbm_node_parent(outer);
     }
     TSNode params =
         ts_node_is_null(outer) || strcmp(ts_node_type(outer), "template_declaration") != 0
@@ -714,7 +714,7 @@ static TSNode doc_parent(CBMExtractCtx *ctx, TSNode node) {
             cur = next;
         }
     }
-    return ts_node_parent(node); /* not reachable through the memo */
+    return cbm_node_parent(node); /* not reachable through the memo */
 }
 
 /* Trivia before the child at index mk of a cached child array. */
@@ -1135,8 +1135,8 @@ static bool cs_is_exported(TSNode decl, const char *source) {
     if (!ts_node_is_null(cbm_find_child_by_kind(decl, "explicit_interface_specifier"))) {
         return true;
     }
-    TSNode body = ts_node_parent(decl);
-    TSNode owner = ts_node_is_null(body) ? body : ts_node_parent(body);
+    TSNode body = cbm_node_parent(decl);
+    TSNode owner = ts_node_is_null(body) ? body : cbm_node_parent(body);
     if (ts_node_is_null(owner)) {
         return false;
     }
@@ -2530,7 +2530,7 @@ static const char *cpp_template_param_names(CBMArena *a, TSNode node, const char
                                         "optional_type_parameter_declaration",
                                         "variadic_type_parameter_declaration", NULL};
     TSNode decl =
-        strcmp(ts_node_type(node), "template_declaration") == 0 ? node : ts_node_parent(node);
+        strcmp(ts_node_type(node), "template_declaration") == 0 ? node : cbm_node_parent(node);
     if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "template_declaration") != 0) {
         return NULL;
     }
@@ -2748,7 +2748,7 @@ static const char *cs_type_decl_namespace(CBMExtractCtx *ctx, TSNode node) {
     const char *acc = NULL;
     bool file_scoped = false;
     TSNode top = node;
-    for (TSNode cur = ts_node_parent(node); !ts_node_is_null(cur); cur = ts_node_parent(cur)) {
+    for (TSNode cur = cbm_node_parent(node); !ts_node_is_null(cur); cur = cbm_node_parent(cur)) {
         const char *k = ts_node_type(cur);
         bool is_file_scoped = strcmp(k, "file_scoped_namespace_declaration") == 0;
         if (is_file_scoped || strcmp(k, "namespace_declaration") == 0) {

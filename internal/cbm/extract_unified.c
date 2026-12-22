@@ -251,15 +251,15 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
 static bool csharp_is_extension_member(const CBMExtractCtx *ctx, TSNode node,
                                        const WalkState *state) {
     const char **conditional = cbm_conditional_block_types(ctx->language);
-    TSNode up = ts_node_parent(node);
+    TSNode up = cbm_node_parent(node);
     while (conditional && !ts_node_is_null(up) && cbm_kind_in_set(up, conditional)) {
-        up = ts_node_parent(up);
+        up = cbm_node_parent(up);
     }
     if (ts_node_is_null(up) || strcmp(ts_node_type(up), "block") != 0 ||
         ts_node_is_null(state->enclosing_class_node)) {
         return false;
     }
-    TSNode owner = ts_node_parent(up);
+    TSNode owner = cbm_node_parent(up);
     return !ts_node_is_null(owner) &&
            cbm_csharp_is_extension_block(owner, state->enclosing_class_node, ctx->source);
 }

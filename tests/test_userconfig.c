@@ -39,43 +39,47 @@ TEST(userconfig_project_basic) {
     char proj[512];
     snprintf(proj, sizeof(proj), "%s/.codebase-memory.json", dir);
     ASSERT_EQ(
-        write_json(proj, "{\"extra_extensions\":{\".blade.php\":\"php\",\".mjs\":\"javascript\",\".html\":\"jinja2\"}}"),
+        write_json(proj, "{\"extra_extensions\":{\".cin.h\":\"c++\",\".usf\":\"cpp\",\".h\":\"c\"}}"),
         0);
 
     cbm_userconfig_t *cfg = cbm_userconfig_load(dir);
     ASSERT_NOT_NULL(cfg);
 
-    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".blade.php"), CBM_LANG_PHP);
-    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".mjs"), CBM_LANG_JAVASCRIPT);
-    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".html"), CBM_LANG_JINJA2);
-    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".go"), CBM_LANG_COUNT); /* not in user config */
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".cin.h"), CBM_LANG_CPP);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".usf"), CBM_LANG_CPP);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".h"), CBM_LANG_C);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".rs"), CBM_LANG_COUNT); /* not in user config */
 
     cbm_userconfig_free(cfg);
     remove(proj);
     PASS();
 }
 
-/* `vb` and `visualbasic` name VB.NET (VB6 keeps its own name), as do the
- * language's own spellings; names match regardless of case. */
-TEST(userconfig_visualbasic_aliases) {
+/* Every language has its display name and a plain spelling; case is ignored. */
+TEST(userconfig_language_spellings) {
+    static const struct {
+        const char *name;
+        CBMLanguage expected;
+    } names[] = {
+        {"c", CBM_LANG_C},         {"C", CBM_LANG_C},         {"c++", CBM_LANG_CPP},
+        {"Cpp", CBM_LANG_CPP},     {"C#", CBM_LANG_CSHARP},   {"csharp", CBM_LANG_CSHARP},
+        {"CSharp", CBM_LANG_CSHARP}, {"rust", CBM_LANG_RUST}, {"RUST", CBM_LANG_RUST},
+    };
     char dir[256];
-    snprintf(dir, sizeof(dir), "%s/uctest_vb_aliases", cbm_tmpdir());
+    snprintf(dir, sizeof(dir), "%s/uctest_spellings", cbm_tmpdir());
     cbm_mkdir_p(dir, 0755);
-
     char proj[512];
     snprintf(proj, sizeof(proj), "%s/.codebase-memory.json", dir);
-    ASSERT_EQ(write_json(proj, "{\"extra_extensions\":{\".vbx1\":\"vb\",\".vbx2\":\"visualbasic\","
-                               "\".vbx3\":\"VB.NET\",\".vbx4\":\"vbnet\"}}"),
-              0);
-
-    cbm_userconfig_t *cfg = cbm_userconfig_load(dir);
-    ASSERT_NOT_NULL(cfg);
-    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx1"), CBM_LANG_VISUALBASIC);
-    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx2"), CBM_LANG_VISUALBASIC);
-    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx3"), CBM_LANG_VISUALBASIC);
-    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx4"), CBM_LANG_VISUALBASIC);
-
-    cbm_userconfig_free(cfg);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char json[128];
+        snprintf(json, sizeof(json), "{\"extra_extensions\":{\".x\":\"%s\"}}", names[i].name);
+        ASSERT_EQ(write_json(proj, json), 0);
+        cbm_userconfig_t *cfg = cbm_userconfig_load(dir);
+        ASSERT_NOT_NULL(cfg);
+        CBMLanguage got = cbm_userconfig_lookup(cfg, ".x");
+        cbm_userconfig_free(cfg);
+        ASSERT_EQ(got, names[i].expected);
+    }
     remove(proj);
     PASS();
 }
@@ -83,10 +87,9 @@ TEST(userconfig_visualbasic_aliases) {
 /* ── Tests: global config ────────────────────────────────────────── */
 
 TEST(userconfig_global_via_env) {
-    /* Point config dir to a temp dir via the platform-appropriate env var:
-     * XDG_CONFIG_HOME on Linux/macOS, APPDATA on Windows. */
+    /* Point the config dir to a temp dir through APPDATA. */
     char cfg_dir[256];
-    snprintf(cfg_dir, sizeof(cfg_dir), "%s/uctest_global_xdg", cbm_tmpdir());
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/uctest_global_appdata", cbm_tmpdir());
 
     char app_dir[512];
     snprintf(app_dir, sizeof(app_dir), "%s/codebase-memory-mcp", cfg_dir);
@@ -95,29 +98,21 @@ TEST(userconfig_global_via_env) {
     char global_path[768];
     snprintf(global_path, sizeof(global_path), "%s/config.json", app_dir);
     ASSERT_EQ(
-        write_json(global_path, "{\"extra_extensions\":{\".twig\":\"html\"}}"),
+        write_json(global_path, "{\"extra_extensions\":{\".usf\":\"c++\"}}"),
         0);
 
-#ifdef _WIN32
     char old_appdata[512] = "";
     cbm_safe_getenv("APPDATA", old_appdata, sizeof(old_appdata), NULL);
     cbm_setenv("APPDATA", cfg_dir, 1);
-#else
-    cbm_setenv("XDG_CONFIG_HOME", cfg_dir, 1);
-#endif
     cbm_userconfig_t *cfg = cbm_userconfig_load(NULL); /* no project dir */
-#ifdef _WIN32
     if (old_appdata[0]) {
         cbm_setenv("APPDATA", old_appdata, 1);
     } else {
         cbm_unsetenv("APPDATA");
     }
-#else
-    cbm_unsetenv("XDG_CONFIG_HOME");
-#endif
 
     ASSERT_NOT_NULL(cfg);
-    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".twig"), CBM_LANG_HTML);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".usf"), CBM_LANG_CPP);
 
     cbm_userconfig_free(cfg);
     remove(global_path);
@@ -127,18 +122,18 @@ TEST(userconfig_global_via_env) {
 /* ── Tests: project wins over global ────────────────────────────── */
 
 TEST(userconfig_project_wins_over_global) {
-    /* Global says .xyz → python; project says .xyz → rust */
-    char xdg_dir[256];
-    snprintf(xdg_dir, sizeof(xdg_dir), "%s/uctest_priority_xdg", cbm_tmpdir());
+    /* Global says .xyz → c#; project says .xyz → rust; .only is global */
+    char cfg_dir[256];
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/uctest_priority_appdata", cbm_tmpdir());
 
     char app_dir[512];
-    snprintf(app_dir, sizeof(app_dir), "%s/codebase-memory-mcp", xdg_dir);
+    snprintf(app_dir, sizeof(app_dir), "%s/codebase-memory-mcp", cfg_dir);
     cbm_mkdir_p(app_dir, 0755);
 
     char global_path[768];
     snprintf(global_path, sizeof(global_path), "%s/config.json", app_dir);
     ASSERT_EQ(
-        write_json(global_path, "{\"extra_extensions\":{\".xyz\":\"python\"}}"),
+        write_json(global_path, "{\"extra_extensions\":{\".xyz\":\"c#\",\".only\":\"c#\"}}"),
         0);
 
     char proj_dir[256];
@@ -151,13 +146,20 @@ TEST(userconfig_project_wins_over_global) {
         write_json(proj_path, "{\"extra_extensions\":{\".xyz\":\"rust\"}}"),
         0);
 
-    cbm_setenv("XDG_CONFIG_HOME", xdg_dir, 1);
+    char old_appdata[512] = "";
+    cbm_safe_getenv("APPDATA", old_appdata, sizeof(old_appdata), NULL);
+    cbm_setenv("APPDATA", cfg_dir, 1);
     cbm_userconfig_t *cfg = cbm_userconfig_load(proj_dir);
-    cbm_unsetenv("XDG_CONFIG_HOME");
+    if (old_appdata[0]) {
+        cbm_setenv("APPDATA", old_appdata, 1);
+    } else {
+        cbm_unsetenv("APPDATA");
+    }
 
     ASSERT_NOT_NULL(cfg);
     /* Project definition (rust) must win */
     ASSERT_EQ(cbm_userconfig_lookup(cfg, ".xyz"), CBM_LANG_RUST);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".only"), CBM_LANG_CSHARP);
 
     cbm_userconfig_free(cfg);
     remove(global_path);
@@ -177,7 +179,7 @@ TEST(userconfig_unknown_lang_skipped) {
     /* "klingon" is not a valid language; ".wasm" should be silently skipped */
     ASSERT_EQ(
         write_json(proj,
-                   "{\"extra_extensions\":{\".wasm\":\"klingon\",\".mjs\":\"javascript\"}}"),
+                   "{\"extra_extensions\":{\".wasm\":\"klingon\",\".py\":\"python\",\".usf\":\"c++\"}}"),
         0);
 
     cbm_userconfig_t *cfg = cbm_userconfig_load(dir);
@@ -185,8 +187,10 @@ TEST(userconfig_unknown_lang_skipped) {
 
     /* .wasm with unknown lang → not in config */
     ASSERT_EQ(cbm_userconfig_lookup(cfg, ".wasm"), CBM_LANG_COUNT);
-    /* .mjs with valid lang → present */
-    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".mjs"), CBM_LANG_JAVASCRIPT);
+    /* a language this index does not support is unknown, too */
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".py"), CBM_LANG_COUNT);
+    /* .usf with valid lang → present */
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".usf"), CBM_LANG_CPP);
 
     cbm_userconfig_free(cfg);
     remove(proj);
@@ -207,9 +211,8 @@ TEST(userconfig_missing_files_ok) {
 /* ── Tests: integration with cbm_language_for_extension ─────────── */
 
 TEST(userconfig_integration_override) {
-    /* Verify that setting the global config makes cbm_language_for_extension
-     * respect the override. We map ".blade.php" → PHP, which is not in the
-     * built-in table. */
+    /* The process-global config overrides the built-in table, compound
+     * extensions included (#258). */
     char dir[256];
     snprintf(dir, sizeof(dir), "%s/uctest_integ", cbm_tmpdir());
     cbm_mkdir_p(dir, 0755);
@@ -217,20 +220,23 @@ TEST(userconfig_integration_override) {
     char proj[512];
     snprintf(proj, sizeof(proj), "%s/.codebase-memory.json", dir);
     ASSERT_EQ(
-        write_json(proj, "{\"extra_extensions\":{\".blade.php\":\"php\"}}"),
+        write_json(proj, "{\"extra_extensions\":{\".usf\":\"c++\",\".gen.h\":\"c\",\".inl\":\"c\"}}"),
         0);
 
     cbm_userconfig_t *cfg = cbm_userconfig_load(dir);
     ASSERT_NOT_NULL(cfg);
 
-    /* Before setting, .blade.php is unknown */
-    ASSERT_EQ(cbm_language_for_extension(".blade.php"), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_language_for_extension(".usf"), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_language_for_filename("a.gen.h"), CBM_LANG_CPP);
 
     cbm_set_user_lang_config(cfg);
-    /* After setting, .blade.php → PHP */
-    ASSERT_EQ(cbm_language_for_extension(".blade.php"), CBM_LANG_PHP);
+    ASSERT_EQ(cbm_language_for_extension(".usf"), CBM_LANG_CPP);
+    ASSERT_EQ(cbm_language_for_extension(".inl"), CBM_LANG_C); /* built in as C++ */
+    ASSERT_EQ(cbm_language_for_filename("a.gen.h"), CBM_LANG_C);
+    ASSERT_EQ(cbm_language_for_filename("a.b.gen.h"), CBM_LANG_C);
+    ASSERT_EQ(cbm_language_for_filename("a.h"), CBM_LANG_CPP);
     /* Built-in extensions still work */
-    ASSERT_EQ(cbm_language_for_extension(".go"), CBM_LANG_GO);
+    ASSERT_EQ(cbm_language_for_extension(".rs"), CBM_LANG_RUST);
 
     /* Clean up global state */
     cbm_set_user_lang_config(NULL);
@@ -246,7 +252,8 @@ TEST(userconfig_free_null) {
     PASS();
 }
 
-/* One-read project config evidence for declaration/index consumers. */
+/* ── Tests: what the loaded config was read from ────────────────── */
+
 typedef struct {
     char dir[1024];
     char path[1280];
@@ -275,163 +282,79 @@ static void source_fixture_close(source_fixture_t *f) {
     (void)cbm_rmdir(f->dir);
 }
 
-TEST(userconfig_source_owned_and_shared) {
+/* The digest stands for the exact bytes that were read, so a changed, emptied,
+ * malformed or missing file each gives another one. */
+TEST(userconfig_source_digest_follows_the_file) {
+    static const char *const contents[] = {
+        NULL, /* no file */
+        "",
+        "{ incomplete",
+        " {\"extra_extensions\":{\".snap\":\"c\"}} \n",
+        " {\"extra_extensions\":{\".snap\":\"c++\"}} \n",
+    };
+    enum { COUNT = sizeof(contents) / sizeof(contents[0]) };
+    static const CBMLanguage languages[COUNT] = {CBM_LANG_COUNT, CBM_LANG_COUNT, CBM_LANG_COUNT,
+                                                 CBM_LANG_C, CBM_LANG_CPP};
     source_fixture_t f;
     ASSERT(source_fixture(&f));
-    const char before[] = " {\"extra_extensions\":{\".snap\":\"c\"}} \n";
-    const char after[] = " {\"extra_extensions\":{\".snap\":\"r\"}} \n";
-    ASSERT_EQ(source_write(f.path, before), 0);
-    cbm_userconfig_t *legacy = cbm_userconfig_load(f.dir);
-    cbm_userconfig_t *first = cbm_userconfig_load_with_source(f.dir);
-    ASSERT_EQ(source_write(f.path, after), 0);
-    cbm_userconfig_t *second = cbm_userconfig_load_with_source(f.dir);
-    const char *bytes = NULL;
-    size_t len = 0;
-    bool captured = cbm_userconfig_project_source(first, &bytes, &len) ==
-                        CBM_USERCONFIG_SOURCE_PRESENT &&
-                    bytes && len == sizeof(before) - 1 && memcmp(bytes, before, len) == 0;
-    bool shared = legacy && first &&
-                  cbm_userconfig_lookup(legacy, ".snap") == CBM_LANG_C &&
-                  cbm_userconfig_lookup(first, ".snap") == CBM_LANG_C &&
-                  strcmp(legacy->project_source_sha256, first->project_source_sha256) == 0;
-    const char *new_bytes = NULL;
-    size_t new_len = 0;
-    bool changed = cbm_userconfig_project_source(second, &new_bytes, &new_len) ==
-                       CBM_USERCONFIG_SOURCE_PRESENT &&
-                   new_bytes && new_len == sizeof(after) - 1 &&
-                   memcmp(new_bytes, after, new_len) == 0 && first && second &&
-                   strcmp(first->project_source_sha256, second->project_source_sha256) != 0;
-    cbm_userconfig_free(legacy);
-    cbm_userconfig_free(second);
+    char digests[COUNT][CBM_SHA256_HEX_LEN + 1];
+    bool stable = true;
+    bool mapped = true;
+    for (int i = 0; i < COUNT; i++) {
+        ASSERT_TRUE(!contents[i] || source_write(f.path, contents[i]) == 0);
+        cbm_userconfig_t *first = cbm_userconfig_load(f.dir);
+        cbm_userconfig_t *second = cbm_userconfig_load(f.dir);
+        ASSERT_NOT_NULL(first);
+        ASSERT_NOT_NULL(second);
+        stable = stable && strcmp(first->project_source_sha256, second->project_source_sha256) == 0;
+        mapped = mapped && cbm_userconfig_lookup(first, ".snap") == languages[i];
+        memcpy(digests[i], first->project_source_sha256, sizeof(digests[i]));
+        cbm_userconfig_free(first);
+        cbm_userconfig_free(second);
+    }
     source_fixture_close(&f);
-    /* Closing another owner and deleting the file cannot invalidate this view. */
-    captured = captured && bytes && memcmp(bytes, before, sizeof(before) - 1) == 0;
-    cbm_userconfig_free(first);
-    ASSERT(captured);
-    ASSERT(shared);
-    ASSERT(changed);
+    ASSERT_TRUE(stable);
+    ASSERT_TRUE(mapped);
+    for (int i = 0; i < COUNT; i++) {
+        ASSERT_EQ(strlen(digests[i]), CBM_SHA256_HEX_LEN);
+        for (int j = 0; j < i; j++) {
+            ASSERT_STR_NEQ(digests[i], digests[j]);
+        }
+    }
     PASS();
 }
 
-TEST(userconfig_source_absence_is_explicit) {
+/* 64 KiB is read, one byte more is refused as a whole. */
+TEST(userconfig_source_size_limit) {
+    static const char head[] = "{\"extra_extensions\":{\".snap\":\"c\"}}";
+    enum { LIMIT = 65536 };
     source_fixture_t f;
     ASSERT(source_fixture(&f));
-    cbm_userconfig_t *legacy = cbm_userconfig_load(f.dir);
-    cbm_userconfig_t *cfg = cbm_userconfig_load_with_source(f.dir);
-    const char *bytes = "sentinel";
-    size_t len = 99;
-    bool absent = cbm_userconfig_project_source(cfg, &bytes, &len) ==
-                      CBM_USERCONFIG_SOURCE_ABSENT &&
-                  !bytes && !len;
-    bool same_digest = legacy && cfg &&
-                       strcmp(legacy->project_source_sha256, cfg->project_source_sha256) == 0;
-    cbm_userconfig_free(legacy);
-    cbm_userconfig_free(cfg);
-    source_fixture_close(&f);
-    ASSERT(absent);
-    ASSERT(same_digest);
-    PASS();
-}
-
-TEST(userconfig_source_empty_and_malformed_are_present) {
-    source_fixture_t f;
-    ASSERT(source_fixture(&f));
-    ASSERT_EQ(source_write(f.path, ""), 0);
-    cbm_userconfig_t *empty = cbm_userconfig_load_with_source(f.dir);
-    const char *bytes = NULL;
-    size_t len = 17;
-    bool empty_present = cbm_userconfig_project_source(empty, &bytes, &len) ==
-                             CBM_USERCONFIG_SOURCE_PRESENT &&
-                         bytes && !len && bytes[0] == '\0';
-    const char malformed[] = "{ incomplete";
-    ASSERT_EQ(source_write(f.path, malformed), 0);
-    cbm_userconfig_t *bad = cbm_userconfig_load_with_source(f.dir);
-    bool bad_present = cbm_userconfig_project_source(bad, &bytes, &len) ==
-                           CBM_USERCONFIG_SOURCE_PRESENT &&
-                       bytes && len == sizeof(malformed) - 1 &&
-                       memcmp(bytes, malformed, len) == 0;
-    bool distinct = empty && bad &&
-                    strcmp(empty->project_source_sha256, bad->project_source_sha256) != 0;
-    cbm_userconfig_free(empty);
-    cbm_userconfig_free(bad);
-    source_fixture_close(&f);
-    ASSERT(empty_present);
-    ASSERT(bad_present);
-    ASSERT(distinct);
-    PASS();
-}
-
-TEST(userconfig_source_limit_and_errors) {
-    source_fixture_t f;
-    ASSERT(source_fixture(&f));
-    char bytes[65538];
-    memset(bytes, ' ', sizeof(bytes));
-    bytes[0] = '{';
-    bytes[1] = '}';
-    bytes[65536] = '\0';
+    static char bytes[LIMIT + 2];
+    memset(bytes, ' ', LIMIT + 1);
+    memcpy(bytes, head, sizeof(head) - 1);
     ASSERT_EQ(source_write(f.path, bytes), 0);
-    cbm_userconfig_t *maximum = cbm_userconfig_load_with_source(f.dir);
-    const char *view = NULL;
-    size_t len = 0;
-    bool max_ok = cbm_userconfig_project_source(maximum, &view, &len) ==
-                      CBM_USERCONFIG_SOURCE_PRESENT &&
-                  view && len == 65536 && memcmp(view, bytes, len) == 0;
-    bytes[65536] = ' ';
-    bytes[65537] = '\0';
+    cbm_userconfig_t *oversized = cbm_userconfig_load(f.dir);
+    bytes[LIMIT] = '\0';
     ASSERT_EQ(source_write(f.path, bytes), 0);
-    cbm_userconfig_t *oversized = cbm_userconfig_load_with_source(f.dir);
-    view = "sentinel";
-    len = 99;
-    bool oversize_error = oversized &&
-                          cbm_userconfig_project_source(oversized, &view, &len) ==
-                              CBM_USERCONFIG_SOURCE_ERROR && !view && !len;
-    ASSERT_EQ(remove(f.path), 0);
-    ASSERT(cbm_mkdir_p(f.path, 0755));
-    cbm_userconfig_t *directory = cbm_userconfig_load_with_source(f.dir);
-    view = "sentinel";
-    len = 99;
-    bool directory_error = directory &&
-                           cbm_userconfig_project_source(directory, &view, &len) ==
-                               CBM_USERCONFIG_SOURCE_ERROR && !view && !len;
-    cbm_userconfig_free(maximum);
+    cbm_userconfig_t *maximum = cbm_userconfig_load(f.dir);
+    bool refused = oversized && cbm_userconfig_lookup(oversized, ".snap") == CBM_LANG_COUNT;
+    bool accepted = maximum && cbm_userconfig_lookup(maximum, ".snap") == CBM_LANG_C;
     cbm_userconfig_free(oversized);
-    cbm_userconfig_free(directory);
+    cbm_userconfig_free(maximum);
     source_fixture_close(&f);
-    ASSERT(max_ok);
-    ASSERT(oversize_error);
-    ASSERT(directory_error);
+    ASSERT(refused);
+    ASSERT(accepted);
     PASS();
 }
-
-TEST(userconfig_source_unavailable_clears_views) {
-    const char *bytes = "sentinel";
-    size_t len = 13;
-    ASSERT_EQ(cbm_userconfig_project_source(NULL, &bytes, &len), CBM_USERCONFIG_SOURCE_ERROR);
-    ASSERT_NULL(bytes);
-    ASSERT_EQ(len, 0);
-    cbm_userconfig_t *legacy = cbm_userconfig_load(NULL);
-    ASSERT_NOT_NULL(legacy);
-    bytes = "sentinel";
-    len = 13;
-    bool unavailable = cbm_userconfig_project_source(legacy, &bytes, &len) ==
-                           CBM_USERCONFIG_SOURCE_ERROR && !bytes && !len;
-    cbm_userconfig_free(legacy);
-    ASSERT(unavailable);
-    PASS();
-}
-
 
 /* ── Suite ──────────────────────────────────────────────────────── */
 
 SUITE(userconfig) {
-    RUN_TEST(userconfig_source_owned_and_shared);
-    RUN_TEST(userconfig_source_absence_is_explicit);
-    RUN_TEST(userconfig_source_empty_and_malformed_are_present);
-    RUN_TEST(userconfig_source_limit_and_errors);
-    RUN_TEST(userconfig_source_unavailable_clears_views);
-
+    RUN_TEST(userconfig_source_digest_follows_the_file);
+    RUN_TEST(userconfig_source_size_limit);
     RUN_TEST(userconfig_project_basic);
-    RUN_TEST(userconfig_visualbasic_aliases);
+    RUN_TEST(userconfig_language_spellings);
     RUN_TEST(userconfig_global_via_env);
     RUN_TEST(userconfig_project_wins_over_global);
     RUN_TEST(userconfig_unknown_lang_skipped);

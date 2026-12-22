@@ -1,58 +1,10 @@
 /*
- * repro_issue333.c — Reproduce-first case for OPEN bug #333.
+ * repro_issue333.c — Regression case for bug #333: "Silent index degradation —
+ * status:'indexed' but only ~500 nodes for 72k LOC Rust".
  *
- * Bug #333: "Silent index degradation — status:'indexed' but only ~500 nodes
- * for 72k LOC Rust" (reclassified as Rust extraction-depth gap).
- *
- * ROOT CAUSE — push_nested_class_nodes silently drops trait method defs:
- *   When the definition walker encounters a Rust `trait_item` node it is
- *   classified as a class (label "Interface") and `push_class_body_children`
- *   is called to schedule its children for further traversal.
- *   `push_class_body_children` finds the `declaration_list` body node (the
- *   Rust grammar's name for a trait body) and delegates to
- *   `push_nested_class_nodes` (extract_defs.c ~line 4890).
- *   `push_nested_class_nodes` only re-queues children that are in
- *   `spec->class_node_types` (struct_item, enum_item, etc.) or are named
- *   "field_declaration" / "template_declaration" / "declaration".
- *   It does NOT re-queue `function_item` or `function_signature_item` nodes.
- *   Therefore every method defined inside a trait body — both abstract
- *   declarations (function_signature_item, e.g. `fn area(&self) -> f64;`)
- *   and default implementations (function_item, e.g. `fn describe(&self) {}`)
- *   — is silently dropped and never reaches `extract_func_def`.
- *
- * EXPECTED (correct) behaviour:
- *   Extracting a Rust source file that defines a trait with methods must
- *   produce:
- *     - The trait itself as label "Interface" (already works).
- *     - Every method declared in the trait body as label "Method" (broken).
- *   Specifically for the fixture below:
- *     - Trait "Shape" → Interface node (already present)
- *     - Abstract method "area"    inside trait Shape → Method node (MISSING)
- *     - Abstract method "perimeter" inside trait Shape → Method node (MISSING)
- *     - Default method "describe" inside trait Shape → Method node (MISSING)
- *
- * ACTUAL (buggy) behaviour:
- *   `r->defs` contains the Interface node for Shape but zero Method nodes
- *   for the three methods declared in its body.  The ASSERT_EQ(3, ...) below
- *   evaluates to ASSERT_EQ(3, 0) and FAILs → RED.
- *
- * NOT covered by existing tests:
- *   - test_extraction.c::rust_struct tests `impl` block methods via the
- *     separate `extract_rust_impl` path, which is NOT affected by this bug.
- *   - test_rust_lsp.c trait tests (rustlsp_cov_trait_simple_method, etc.)
- *     only check `r->resolved_calls` (the LSP layer), never `r->defs`, so
- *     they do not detect missing trait-method def nodes.
- *   - test_matrix_new_constructs.c::mn_multiple_trait_bounds_rust tests a
- *     function with trait BOUNDS, not a trait DEFINITION with methods.
- *   No existing test asserts that method definitions inside a Rust `trait`
- *   body appear in `r->defs` — this is the first.
- *
- * FIX LOCATION:
- *   `push_nested_class_nodes` in internal/cbm/extract_defs.c (~line 4900):
- *   add `function_item` and `function_signature_item` to the set of node
- *   kinds that are re-queued onto the walk stack (or, equivalently, handle
- *   Rust `declaration_list` bodies via the same function-dispatch path used
- *   by `extract_rust_impl` for `impl_item` bodies).
+ * Methods declared in a Rust `trait` body — abstract ones
+ * (function_signature_item) and default implementations (function_item) — were
+ * dropped by push_nested_class_nodes and never reached `r->defs`.
  */
 
 #include "test_framework.h"

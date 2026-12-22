@@ -58,6 +58,11 @@
  * (a namespace-qualified top-level type binds without recursing), so 8 covers
  * real nesting while a cyclic alias such as `using A = A.B;` stops after 8. */
 #define CS_QUALIFIER_MAX_DEPTH 8
+/* One limit for the functions of this file that call themselves once per level of the
+ * syntax tree; their frames take up to 0.4 KB of a worker's 8 MB stack. Calls nested
+ * deeper keep their name but get no typed target. Without it one generated file with
+ * thousands of nested expressions overflowed the stack and ended the whole index. */
+#define CS_MAX_RECURSION 4096
 
 extern const TSLanguage *tree_sitter_c_sharp(void);
 
@@ -976,7 +981,18 @@ static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, const cha
 
 /* ── type AST parsing ───────────────────────────────────────────── */
 
+static const CBMType *cs_parse_type_node_inner(CSLSPContext *ctx, TSNode node);
+
 const CBMType *cs_parse_type_node(CSLSPContext *ctx, TSNode node) {
+    if (ctx->recursion_depth >= CS_MAX_RECURSION)
+        return cbm_type_unknown();
+    ctx->recursion_depth++;
+    const CBMType *type = cs_parse_type_node_inner(ctx, node);
+    ctx->recursion_depth--;
+    return type;
+}
+
+static const CBMType *cs_parse_type_node_inner(CSLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node))
         return cbm_type_unknown();
     const char *kind = ts_node_type(node);
@@ -1809,14 +1825,17 @@ static const char *cs_resolve_callable_value(CSLSPContext *ctx, TSNode node,
         return NULL;
     const char *kind = ts_node_type(node);
 
-    if (strcmp(kind, "argument") == 0 || strcmp(kind, "parenthesized_expression") == 0 ||
-        strcmp(kind, "equals_value_clause") == 0) {
+    while (strcmp(kind, "argument") == 0 || strcmp(kind, "parenthesized_expression") == 0 ||
+           strcmp(kind, "equals_value_clause") == 0) {
         TSNode inner = ts_node_child_by_field_name(node, "expression", 10);
         if (ts_node_is_null(inner))
             inner = ts_node_child_by_field_name(node, "value", 5);
         if (ts_node_is_null(inner))
             inner = cs_first_named_child(node);
-        return ts_node_is_null(inner) ? NULL : cs_resolve_callable_value(ctx, inner, callable_leaf);
+        if (ts_node_is_null(inner))
+            return NULL;
+        node = inner;
+        kind = ts_node_type(node);
     }
 
     if (strcmp(kind, "identifier") == 0 || strcmp(kind, "generic_name") == 0) {
@@ -2075,7 +2094,17 @@ static void cs_process_assignment(CSLSPContext *ctx, TSNode node) {
 
 /* ── call resolution + emit ─────────────────────────────────────── */
 
+static void cs_invalidate_conditionally_assigned_callables_inner(CSLSPContext *ctx, TSNode node);
+
 static void cs_invalidate_conditionally_assigned_callables(CSLSPContext *ctx, TSNode node) {
+    if (ctx->recursion_depth >= CS_MAX_RECURSION)
+        return;
+    ctx->recursion_depth++;
+    cs_invalidate_conditionally_assigned_callables_inner(ctx, node);
+    ctx->recursion_depth--;
+}
+
+static void cs_invalidate_conditionally_assigned_callables_inner(CSLSPContext *ctx, TSNode node) {
     if (!ctx || ts_node_is_null(node))
         return;
     const char *kind = ts_node_type(node);
@@ -2471,9 +2500,17 @@ static void cs_resolve_object_creation(CSLSPContext *ctx, TSNode call) {
     cs_emit_resolved(ctx, tqn, "cs_ctor_synthetic", 0.85f);
 }
 
+static void cs_resolve_calls_in_node_inner(CSLSPContext *ctx, TSNode node);
+
 static void cs_resolve_calls_in_node(CSLSPContext *ctx, TSNode node) {
-    if (ts_node_is_null(node))
+    if (ts_node_is_null(node) || ctx->recursion_depth >= CS_MAX_RECURSION)
         return;
+    ctx->recursion_depth++;
+    cs_resolve_calls_in_node_inner(ctx, node);
+    ctx->recursion_depth--;
+}
+
+static void cs_resolve_calls_in_node_inner(CSLSPContext *ctx, TSNode node) {
     const char *kind = ts_node_type(node);
 
     /* Scope-shaping nodes. */
@@ -4108,54 +4145,6 @@ void cbm_run_cs_lsp_cross_with_registry(CBMArena *arena, const char *source, int
 
     CSLSPContext ctx;
     cs_lsp_init(&ctx, arena, source, source_len, reg, module_qn, out);
-    for (int i = 0; i < using_count; i++) {
-        if (using_targets[i]) {
-            cs_lsp_add_using(&ctx, CBM_CS_USING_NAMESPACE, "", using_targets[i], false);
-        }
-    }
-    cs_lsp_process_file(&ctx, root);
-
-    if (owns)
-        ts_tree_delete(tree);
-}
-
-void cbm_run_cs_lsp_cross(CBMArena *arena, const char *source, int source_len,
-                          const char *module_qn, CBMLSPDef *defs, int def_count,
-                          const char **using_targets, int using_count, TSTree *cached_tree,
-                          CBMResolvedCallArray *out) {
-    if (!source || !arena)
-        return;
-
-    CBMTypeRegistry reg;
-    cbm_registry_init(&reg, arena);
-    cs_register_seed(&reg, arena);
-    cs_register_lsp_defs(arena, &reg, defs, def_count);
-
-    /* Parse if needed. */
-    TSTree *tree = cached_tree;
-    bool owns = false;
-    if (!tree) {
-        TSParser *parser = ts_parser_new();
-        if (!parser)
-            return;
-        ts_parser_set_language(parser, tree_sitter_c_sharp());
-        tree = cbm_parse_source(parser, source,
-                                source_len > 0 ? (uint32_t)source_len : (uint32_t)strlen(source),
-                                (TSParseOptions){0});
-        ts_parser_delete(parser);
-        owns = true;
-    }
-    if (!tree)
-        return;
-    TSNode root = ts_tree_root_node(tree);
-
-    /* Finalize registry — O(1) lookups. */
-    cbm_registry_finalize(&reg);
-
-    CSLSPContext ctx;
-    cs_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, out);
-
-    /* Pre-populate using directives from the supplied list. */
     for (int i = 0; i < using_count; i++) {
         if (using_targets[i]) {
             cs_lsp_add_using(&ctx, CBM_CS_USING_NAMESPACE, "", using_targets[i], false);

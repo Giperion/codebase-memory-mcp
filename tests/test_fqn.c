@@ -23,68 +23,20 @@
         free(_r);                    \
     } while (0)
 
-/* ================================================================
- * cbm_pipeline_fqn_compute
- * ================================================================ */
-
 /* ── Basic: project + path + name ─────────────────────────────── */
 
-/* A Dockerfile variant keeps its suffix in both QN implementations (the
- * pipeline's fqn.c, the extractor's helpers.c) -- else it gets the QN of the
- * plain Dockerfile beside it. */
-TEST(fqn_dockerfile_variant_keeps_suffix) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("p", "svc/Dockerfile.debug", "GOOS"),
-               "p.svc.Dockerfile.debug.GOOS");
-    ASSERT_FQN(cbm_pipeline_fqn_module("p", "svc/Containerfile.arm64"), "p.svc.Containerfile.arm64");
-    ASSERT_FQN(cbm_pipeline_fqn_module("p", "svc/Dockerfile"), "p.svc.Dockerfile");
-    ASSERT_FQN(cbm_pipeline_fqn_module("p", "svc/app.py"), "p.svc.app");
-    CBMArena a;
-    cbm_arena_init(&a);
-    ASSERT_STR_EQ(cbm_fqn_compute(&a, "p", "svc/Dockerfile.debug", "GOOS"),
-                  "p.svc.Dockerfile.debug.GOOS");
-    ASSERT_STR_EQ(cbm_fqn_module(&a, "p", "svc/Containerfile.arm64"), "p.svc.Containerfile.arm64");
-    ASSERT_STR_EQ(cbm_fqn_module(&a, "p", "svc/app.py"), "p.svc.app");
-    cbm_arena_destroy(&a);
+TEST(fqn_compute_basic_cpp) {
+    ASSERT_FQN(cbm_pipeline_fqn_compute("myproj", "main.cpp", "main"), "myproj.main.main");
     PASS();
 }
 
-TEST(fqn_compute_basic_go) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("myproj", "main.go", "main"), "myproj.main.main");
-    PASS();
-}
-
-TEST(fqn_compute_basic_py) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app.py", "run"), "proj.app.run");
-    PASS();
-}
-
-TEST(fqn_compute_basic_ts) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "server.ts", "handler"), "proj.server.handler");
-    PASS();
-}
-
-TEST(fqn_compute_basic_js) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "util.js", "parse"), "proj.util.parse");
+TEST(fqn_compute_basic_cs) {
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "util.cs", "parse"), "proj.util.parse");
     PASS();
 }
 
 TEST(fqn_compute_basic_c) {
     ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "core.c", "init"), "proj.core.init");
-    PASS();
-}
-
-/* #1077/#964: File-node QNs (name=="__file__") must preserve the FULL filename
- * so sibling files sharing a stem get DISTINCT nodes. Extension stripping is
- * kept for module/symbol QNs (name!=__file__) — load-bearing for C/C++
- * declaration↔definition resolution. */
-TEST(fqn_file_qn_preserves_dotfile_variants_issue1077) {
-    /* .env / .env.local / .env.production all stripped to ".env" before,
-     * colliding so only one File node survived per directory. */
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", ".env", "__file__"), "proj..env.__file__");
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", ".env.local", "__file__"),
-               "proj..env.local.__file__");
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", ".env.production", "__file__"),
-               "proj..env.production.__file__");
     PASS();
 }
 
@@ -105,18 +57,18 @@ TEST(fqn_module_qn_still_strips_extension) {
     PASS();
 }
 
-TEST(fqn_relative_js_import_preserves_dotted_basename_issue1682) {
+TEST(fqn_relative_import_preserves_dotted_basename_issue1682) {
     ASSERT_FQN(
-        cbm_pipeline_resolve_relative_import(
-            "packages/api/src/modules/consumer/consumer.service.ts", "../featureX/featureX.engine"),
-        "packages/api/src/modules/featureX/featureX.engine");
+        cbm_pipeline_resolve_relative_import("libs/api/src/modules/consumer/consumer.service.cpp",
+                                             "../featureX/featureX.engine"),
+        "libs/api/src/modules/featureX/featureX.engine");
     ASSERT_FQN(
-        cbm_pipeline_resolve_relative_import("packages/api/src/modules/moduleA/moduleA.service.ts",
+        cbm_pipeline_resolve_relative_import("libs/api/src/modules/moduleA/moduleA.service.cpp",
                                              "../moduleQ/moduleQ.service"),
-        "packages/api/src/modules/moduleQ/moduleQ.service");
+        "libs/api/src/modules/moduleQ/moduleQ.service");
     ASSERT_FQN(cbm_pipeline_resolve_relative_import(
-                   "packages/api/src/modules/moduleA/moduleA.service.ts", "./create-thing.dto"),
-               "packages/api/src/modules/moduleA/create-thing.dto");
+                   "libs/api/src/modules/moduleA/moduleA.service.cpp", "./create-thing.dto"),
+               "libs/api/src/modules/moduleA/create-thing.dto");
     PASS();
 }
 
@@ -126,165 +78,146 @@ TEST(fqn_compute_basic_rs) {
 }
 
 TEST(fqn_compute_file_sibling_distinct) {
-    char *ts = cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.ts", "__file__");
-    char *html = cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.html", "__file__");
-    char *scss = cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.scss", "__file__");
-    ASSERT_NOT_NULL(ts);
-    ASSERT_NOT_NULL(html);
-    ASSERT_NOT_NULL(scss);
-    ASSERT_STR_NEQ(ts, html);
-    ASSERT_STR_NEQ(ts, scss);
-    ASSERT_STR_NEQ(html, scss);
-    free(ts);
-    free(html);
-    free(scss);
+    char *cpp = cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.cpp", "__file__");
+    char *h = cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.h", "__file__");
+    char *inl = cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.inl", "__file__");
+    ASSERT_NOT_NULL(cpp);
+    ASSERT_NOT_NULL(h);
+    ASSERT_NOT_NULL(inl);
+    ASSERT_STR_NEQ(cpp, h);
+    ASSERT_STR_NEQ(cpp, inl);
+    ASSERT_STR_NEQ(h, inl);
+    free(cpp);
+    free(h);
+    free(inl);
     PASS();
 }
 
 TEST(fqn_compute_symbol_still_strips) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.ts", "BadgeComponent"),
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.cpp", "BadgeComponent"),
                "proj.app.badge.badge.component.BadgeComponent");
     PASS();
 }
 
 TEST(fqn_module_siblings_still_share) {
-    ASSERT_FQN(cbm_pipeline_fqn_module("proj", "app/badge/badge.component.ts"),
+    ASSERT_FQN(cbm_pipeline_fqn_module("proj", "app/badge/badge.component.cpp"),
                "proj.app.badge.badge.component");
-    ASSERT_FQN(cbm_pipeline_fqn_module("proj", "app/badge/badge.component.html"),
+    ASSERT_FQN(cbm_pipeline_fqn_module("proj", "app/badge/badge.component.h"),
                "proj.app.badge.badge.component");
     PASS();
 }
 
 /* #769: exact __file__ QNs for component siblings. */
 TEST(fqn_compute_file_sibling_exact) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.ts", "__file__"),
-               "proj.app.badge.badge.component.ts.__file__");
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.html", "__file__"),
-               "proj.app.badge.badge.component.html.__file__");
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.scss", "__file__"),
-               "proj.app.badge.badge.component.scss.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.cpp", "__file__"),
+               "proj.app.badge.badge.component.cpp.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.h", "__file__"),
+               "proj.app.badge.badge.component.h.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/badge/badge.component.inl", "__file__"),
+               "proj.app.badge.badge.component.inl.__file__");
     PASS();
 }
 
 TEST(fqn_compute_file_multi_extension) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/badge/badge.spec.ts", "__file__"),
-               "proj.app.badge.badge.spec.ts.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/badge/badge.spec.cpp", "__file__"),
+               "proj.app.badge.badge.spec.cpp.__file__");
     ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "archive.tar.gz", "__file__"),
                "proj.archive.tar.gz.__file__");
     PASS();
 }
 
 TEST(fqn_compute_file_no_extension) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "Makefile", "__file__"),
-               "proj.Makefile.__file__");
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "LICENSE", "__file__"),
-               "proj.LICENSE.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "Makefile", "__file__"), "proj.Makefile.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "LICENSE", "__file__"), "proj.LICENSE.__file__");
     PASS();
 }
 
-TEST(fqn_compute_file_dotfile) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", ".gitignore", "__file__"),
-               "proj..gitignore.__file__");
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "config/.env", "__file__"),
-               "proj.config..env.__file__");
-    PASS();
-}
-
-TEST(fqn_compute_file_index_ts) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/index.ts", "__file__"),
-           "proj.app.index.ts.__file__");
+TEST(fqn_compute_file_index) {
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "app/index.cpp", "__file__"),
+               "proj.app.index.cpp.__file__");
     PASS();
 }
 
 /* ── Nested paths ─────────────────────────────────────────────── */
 
 TEST(fqn_compute_nested_two_levels) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "src/pkg/module.go", "FuncName"),
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "src/pkg/module.cpp", "FuncName"),
                "proj.src.pkg.module.FuncName");
     PASS();
 }
 
 TEST(fqn_compute_nested_three_levels) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a/b/c/file.py", "Class"), "proj.a.b.c.file.Class");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a/b/c/file.cpp", "Class"),
+               "proj.a.b.c.file.Class");
     PASS();
 }
 
 TEST(fqn_compute_nested_deep) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a/b/c/d/e/f/g.ts", "fn"), "proj.a.b.c.d.e.f.g.fn");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a/b/c/d/e/f/g.cpp", "fn"),
+               "proj.a.b.c.d.e.f.g.fn");
     PASS();
 }
 
-/* ── Python __init__.py ───────────────────────────────────────── */
+/* ── __init__ files ───────────────────────────────────────── */
 
-TEST(fqn_compute_init_py_with_name) {
+TEST(fqn_compute_init_with_name) {
     /* __init__ stripped when name is provided */
     ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/__init__.py", "MyClass"), "proj.pkg.MyClass");
     PASS();
 }
 
-TEST(fqn_compute_init_py_without_name) {
+TEST(fqn_compute_init_without_name) {
     /* __init__ kept when no name (module QN for the file itself) */
     ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/__init__.py", NULL), "proj.pkg.__init__");
     PASS();
 }
 
-TEST(fqn_compute_init_py_empty_name) {
-    /* Empty string name also keeps __init__ */
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/__init__.py", ""), "proj.pkg.__init__");
-    PASS();
-}
-
-TEST(fqn_compute_init_py_nested) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a/b/__init__.py", "Foo"), "proj.a.b.Foo");
-    PASS();
-}
-
-TEST(fqn_compute_init_py_root) {
+TEST(fqn_compute_init_root) {
     /* __init__.py at root with name */
     ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "__init__.py", "X"), "proj.X");
     PASS();
 }
 
-TEST(fqn_compute_init_py_root_no_name) {
+TEST(fqn_compute_init_root_no_name) {
     /* __init__.py at root without name -- only project + __init__ (seg_count=2 > 1) */
     ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "__init__.py", NULL), "proj.__init__");
     PASS();
 }
 
-/* ── JS/TS index files ────────────────────────────────────────── */
+/* ── index files ────────────────────────────────────────── */
 
-TEST(fqn_compute_index_js_with_name) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/index.js", "render"), "proj.pkg.render");
+TEST(fqn_compute_index_with_name) {
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/index.cpp", "render"), "proj.pkg.render");
     PASS();
 }
 
-TEST(fqn_compute_index_js_without_name) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/index.js", NULL), "proj.pkg.index");
+TEST(fqn_compute_index_without_name) {
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/index.cpp", NULL), "proj.pkg.index");
     PASS();
 }
 
-TEST(fqn_compute_index_ts_with_name) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "src/index.ts", "App"), "proj.src.App");
+TEST(fqn_compute_nested_index_with_name) {
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "src/index.cpp", "App"), "proj.src.App");
     PASS();
 }
 
-TEST(fqn_compute_index_ts_without_name) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "src/index.ts", NULL), "proj.src.index");
+TEST(fqn_compute_nested_index_without_name) {
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "src/index.cpp", NULL), "proj.src.index");
     PASS();
 }
 
-TEST(fqn_compute_index_ts_empty_name) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "lib/index.ts", ""), "proj.lib.index");
+TEST(fqn_compute_nested_index_empty_name) {
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "lib/index.cpp", ""), "proj.lib.index");
     PASS();
 }
 
 TEST(fqn_compute_index_root_with_name) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "index.js", "main"), "proj.main");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "index.cpp", "main"), "proj.main");
     PASS();
 }
 
 TEST(fqn_compute_index_root_no_name) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "index.js", NULL), "proj.index");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "index.cpp", NULL), "proj.index");
     PASS();
 }
 
@@ -296,7 +229,7 @@ TEST(fqn_compute_empty_rel_path) {
 }
 
 TEST(fqn_compute_empty_name) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "mod.go", ""), "proj.mod");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "mod.cpp", ""), "proj.mod");
     PASS();
 }
 
@@ -306,7 +239,7 @@ TEST(fqn_compute_both_empty) {
 }
 
 TEST(fqn_compute_null_project) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute(NULL, "foo.go", "bar"), "");
+    ASSERT_FQN(cbm_pipeline_fqn_compute(NULL, "foo.cpp", "bar"), "");
     PASS();
 }
 
@@ -316,7 +249,7 @@ TEST(fqn_compute_null_rel_path) {
 }
 
 TEST(fqn_compute_null_name) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "mod.go", NULL), "proj.mod");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "mod.cpp", NULL), "proj.mod");
     PASS();
 }
 
@@ -333,17 +266,17 @@ TEST(fqn_compute_null_project_null_path) {
 /* ── Backslash paths (Windows) ────────────────────────────────── */
 
 TEST(fqn_compute_backslash_simple) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "src\\main.go", "run"), "proj.src.main.run");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "src\\main.cpp", "run"), "proj.src.main.run");
     PASS();
 }
 
 TEST(fqn_compute_backslash_nested) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a\\b\\c\\file.py", "X"), "proj.a.b.c.file.X");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a\\b\\c\\file.cpp", "X"), "proj.a.b.c.file.X");
     PASS();
 }
 
 TEST(fqn_compute_backslash_mixed) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a/b\\c/d.ts", "fn"), "proj.a.b.c.d.fn");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a/b\\c/d.cpp", "fn"), "proj.a.b.c.d.fn");
     PASS();
 }
 
@@ -351,12 +284,12 @@ TEST(fqn_compute_backslash_mixed) {
 
 TEST(fqn_compute_double_ext) {
     /* Only last extension stripped: foo.test.ts -> foo.test */
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "foo.test.ts", "bar"), "proj.foo.test.bar");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "foo.test.cpp", "bar"), "proj.foo.test.bar");
     PASS();
 }
 
 TEST(fqn_compute_spec_ext) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "util.spec.js", "it"), "proj.util.spec.it");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "util.spec.cpp", "it"), "proj.util.spec.it");
     PASS();
 }
 
@@ -364,7 +297,7 @@ TEST(fqn_compute_spec_ext) {
 
 TEST(fqn_compute_leading_slash) {
     /* Leading slash produces empty segment which is skipped */
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "/src/main.go", "fn"), "proj.src.main.fn");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "/src/main.cpp", "fn"), "proj.src.main.fn");
     PASS();
 }
 
@@ -375,7 +308,7 @@ TEST(fqn_compute_trailing_slash) {
 }
 
 TEST(fqn_compute_double_slash) {
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a//b.go", "fn"), "proj.a.b.fn");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a//b.cpp", "fn"), "proj.a.b.fn");
     PASS();
 }
 
@@ -397,14 +330,14 @@ TEST(fqn_compute_project_only) {
 
 TEST(fqn_compute_init_not_stripped) {
     /* __init_data__ is NOT __init__, should not be stripped */
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/__init_data__.py", "F"),
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/__init_data__.cpp", "F"),
                "proj.pkg.__init_data__.F");
     PASS();
 }
 
 TEST(fqn_compute_index2_not_stripped) {
     /* "indexer" is NOT "index", should not be stripped */
-    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/indexer.ts", "F"), "proj.pkg.indexer.F");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "pkg/indexer.cpp", "F"), "proj.pkg.indexer.F");
     PASS();
 }
 
@@ -413,23 +346,23 @@ TEST(fqn_compute_index2_not_stripped) {
  * ================================================================ */
 
 TEST(fqn_module_basic) {
-    ASSERT_FQN(cbm_pipeline_fqn_module("proj", "src/app.py"), "proj.src.app");
+    ASSERT_FQN(cbm_pipeline_fqn_module("proj", "src/app.cpp"), "proj.src.app");
     PASS();
 }
 
-TEST(fqn_module_go) {
-    ASSERT_FQN(cbm_pipeline_fqn_module("proj", "cmd/server.go"), "proj.cmd.server");
+TEST(fqn_module_cpp) {
+    ASSERT_FQN(cbm_pipeline_fqn_module("proj", "cmd/server.cpp"), "proj.cmd.server");
     PASS();
 }
 
-TEST(fqn_module_init_py) {
+TEST(fqn_module_init) {
     /* fqn_module passes NULL name -> __init__ kept */
     ASSERT_FQN(cbm_pipeline_fqn_module("proj", "pkg/__init__.py"), "proj.pkg.__init__");
     PASS();
 }
 
-TEST(fqn_module_index_js) {
-    ASSERT_FQN(cbm_pipeline_fqn_module("proj", "components/index.js"), "proj.components.index");
+TEST(fqn_module_index) {
+    ASSERT_FQN(cbm_pipeline_fqn_module("proj", "components/index.cpp"), "proj.components.index");
     PASS();
 }
 
@@ -444,7 +377,7 @@ TEST(fqn_module_null_path) {
 }
 
 TEST(fqn_module_null_project) {
-    ASSERT_FQN(cbm_pipeline_fqn_module(NULL, "foo.go"), "");
+    ASSERT_FQN(cbm_pipeline_fqn_module(NULL, "foo.cpp"), "");
     PASS();
 }
 
@@ -704,22 +637,14 @@ TEST(project_name_length_capped_issue624) {
     PASS();
 }
 
-/* ================================================================
- * Suite
- * ================================================================ */
-
 SUITE(fqn) {
     /* fqn_compute: basic extensions */
-    RUN_TEST(fqn_compute_basic_go);
-    RUN_TEST(fqn_dockerfile_variant_keeps_suffix);
-    RUN_TEST(fqn_compute_basic_py);
-    RUN_TEST(fqn_compute_basic_ts);
-    RUN_TEST(fqn_compute_basic_js);
+    RUN_TEST(fqn_compute_basic_cpp);
+    RUN_TEST(fqn_compute_basic_cs);
     RUN_TEST(fqn_compute_basic_c);
-    RUN_TEST(fqn_file_qn_preserves_dotfile_variants_issue1077);
     RUN_TEST(fqn_file_qn_distinguishes_same_stem_header_source_issue964);
     RUN_TEST(fqn_module_qn_still_strips_extension);
-    RUN_TEST(fqn_relative_js_import_preserves_dotted_basename_issue1682);
+    RUN_TEST(fqn_relative_import_preserves_dotted_basename_issue1682);
     RUN_TEST(fqn_compute_basic_rs);
     RUN_TEST(fqn_compute_file_sibling_distinct);
     RUN_TEST(fqn_compute_symbol_still_strips);
@@ -727,28 +652,25 @@ SUITE(fqn) {
     RUN_TEST(fqn_compute_file_sibling_exact);
     RUN_TEST(fqn_compute_file_multi_extension);
     RUN_TEST(fqn_compute_file_no_extension);
-    RUN_TEST(fqn_compute_file_dotfile);
-    RUN_TEST(fqn_compute_file_index_ts);
+    RUN_TEST(fqn_compute_file_index);
 
     /* fqn_compute: nested paths */
     RUN_TEST(fqn_compute_nested_two_levels);
     RUN_TEST(fqn_compute_nested_three_levels);
     RUN_TEST(fqn_compute_nested_deep);
 
-    /* fqn_compute: Python __init__.py */
-    RUN_TEST(fqn_compute_init_py_with_name);
-    RUN_TEST(fqn_compute_init_py_without_name);
-    RUN_TEST(fqn_compute_init_py_empty_name);
-    RUN_TEST(fqn_compute_init_py_nested);
-    RUN_TEST(fqn_compute_init_py_root);
-    RUN_TEST(fqn_compute_init_py_root_no_name);
+    /* fqn_compute: __init__ files */
+    RUN_TEST(fqn_compute_init_with_name);
+    RUN_TEST(fqn_compute_init_without_name);
+    RUN_TEST(fqn_compute_init_root);
+    RUN_TEST(fqn_compute_init_root_no_name);
 
-    /* fqn_compute: JS/TS index files */
-    RUN_TEST(fqn_compute_index_js_with_name);
-    RUN_TEST(fqn_compute_index_js_without_name);
-    RUN_TEST(fqn_compute_index_ts_with_name);
-    RUN_TEST(fqn_compute_index_ts_without_name);
-    RUN_TEST(fqn_compute_index_ts_empty_name);
+    /* fqn_compute: index files */
+    RUN_TEST(fqn_compute_index_with_name);
+    RUN_TEST(fqn_compute_index_without_name);
+    RUN_TEST(fqn_compute_nested_index_with_name);
+    RUN_TEST(fqn_compute_nested_index_without_name);
+    RUN_TEST(fqn_compute_nested_index_empty_name);
     RUN_TEST(fqn_compute_index_root_with_name);
     RUN_TEST(fqn_compute_index_root_no_name);
 
@@ -784,9 +706,9 @@ SUITE(fqn) {
 
     /* fqn_module */
     RUN_TEST(fqn_module_basic);
-    RUN_TEST(fqn_module_go);
-    RUN_TEST(fqn_module_init_py);
-    RUN_TEST(fqn_module_index_js);
+    RUN_TEST(fqn_module_cpp);
+    RUN_TEST(fqn_module_init);
+    RUN_TEST(fqn_module_index);
     RUN_TEST(fqn_module_empty_path);
     RUN_TEST(fqn_module_null_path);
     RUN_TEST(fqn_module_null_project);

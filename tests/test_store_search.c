@@ -14,16 +14,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <unistd.h>
-
-static char trail_log[1024];
-
-static void capture_trail_log(const char *line) {
-    size_t used = strlen(trail_log);
-    if (used < sizeof(trail_log) - 1) {
-        snprintf(trail_log + used, sizeof(trail_log) - used, "%s\n", line);
-    }
-}
 
 /* Helper: create a typical graph for search/traversal tests.
  *
@@ -40,17 +30,17 @@ static cbm_store_t *setup_search_store(int64_t *ids) {
                      .label = "Function",
                      .name = "SubmitOrder",
                      .qualified_name = "test.main.SubmitOrder",
-                     .file_path = "main.go"};
+                     .file_path = "main.cpp"};
     cbm_node_t n2 = {.project = "test",
                      .label = "Function",
                      .name = "ProcessOrder",
                      .qualified_name = "test.service.ProcessOrder",
-                     .file_path = "service.go"};
+                     .file_path = "service.cpp"};
     cbm_node_t n3 = {.project = "test",
                      .label = "Class",
                      .name = "OrderService",
                      .qualified_name = "test.service.OrderService",
-                     .file_path = "service.go"};
+                     .file_path = "service.cpp"};
 
     ids[0] = cbm_store_upsert_node(s, &n1);
     ids[1] = cbm_store_upsert_node(s, &n2);
@@ -115,10 +105,14 @@ TEST(store_search_prefer_definitions_ranks_definitions) {
         const char *name;
         const char *file;
     } rows[] = {
-        {"Variable", "cfgAlpha", "app/cfg.py"},        {"Module", "cfgModule", "app/cfg.py"},
-        {"Variable", "cfgTestVar", "app/test_cfg.py"}, {"Class", "cfgTestClass", "app/test_cfg.py"},
-        {"Function", "cfgLoad", "app/cfg.py"},         {"Route", "/api/cfg", "app/routes.py"},
-        {"Method", "cfgTest", "app/test_cfg.py"},      {"Struct", "cfgStruct", "app/cfg.py"},
+        {"Variable", "cfgAlpha", "app/cfg.cpp"},
+        {"Module", "cfgModule", "app/cfg.cpp"},
+        {"Variable", "cfgTestVar", "app/test_cfg.cpp"},
+        {"Class", "cfgTestClass", "app/test_cfg.cpp"},
+        {"Function", "cfgLoad", "app/cfg.cpp"},
+        {"Macro", "CFG_MAX", "app/cfg.h"},
+        {"Method", "cfgTest", "app/test_cfg.cpp"},
+        {"Struct", "cfgStruct", "app/cfg.cpp"},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         char qn[128];
@@ -140,7 +134,7 @@ TEST(store_search_prefer_definitions_ranks_definitions) {
     ASSERT_EQ(cbm_store_search(s, &plain, &out), CBM_STORE_OK);
     ASSERT_EQ(out.total, 8);
     ASSERT_EQ(out.count, 5);
-    static const char *const by_name[] = {"/api/cfg", "cfgAlpha", "cfgLoad", "cfgModule",
+    static const char *const by_name[] = {"CFG_MAX", "cfgAlpha", "cfgLoad", "cfgModule",
                                           "cfgStruct"};
     for (int i = 0; i < 5; i++) {
         ASSERT_STR_EQ(out.results[i].node.name, by_name[i]);
@@ -148,7 +142,7 @@ TEST(store_search_prefer_definitions_ranks_definitions) {
     cbm_store_search_free(&out);
 
     /* Opt-in: the label tier comes first, then the stable name order. The
-     * five-row page now carries the function/route/struct a reader can jump to
+     * five-row page now carries the function/struct a reader can jump to
      * instead of the alphabetically first variables. */
     cbm_search_params_t ranked = plain;
     ranked.prefer_definitions = true;
@@ -156,7 +150,7 @@ TEST(store_search_prefer_definitions_ranks_definitions) {
     ASSERT_EQ(out.total, 8);
     ASSERT_EQ(out.count, 5);
     static const char *const by_tier[] = {"cfgLoad", "cfgStruct", "cfgTest", "cfgTestClass",
-                                          "/api/cfg"};
+                                          "CFG_MAX"};
     for (int i = 0; i < 5; i++) {
         ASSERT_STR_EQ(out.results[i].node.name, by_tier[i]);
     }
@@ -177,7 +171,7 @@ TEST(store_search_prefer_definitions_offset_is_stable) {
         const char *name;
     } rows[] = {
         {"Variable", "cfgAlpha"}, {"Variable", "cfgBeta"}, {"Variable", "cfgGamma"},
-        {"Function", "cfgLoad"},  {"Route", "cfgRoute"},   {"Struct", "cfgStruct"},
+        {"Function", "cfgLoad"},  {"Enum", "cfgTier"},     {"Struct", "cfgStruct"},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         char qn[96];
@@ -186,7 +180,7 @@ TEST(store_search_prefer_definitions_offset_is_stable) {
                         .label = rows[i].label,
                         .name = rows[i].name,
                         .qualified_name = qn,
-                        .file_path = "app/cfg.py",
+                        .file_path = "app/cfg.cpp",
                         .start_line = 1,
                         .end_line = 4};
         ASSERT_GT(cbm_store_upsert_node(s, &n), 0);
@@ -203,8 +197,8 @@ TEST(store_search_prefer_definitions_offset_is_stable) {
     ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
     ASSERT_EQ(out.total, 6);
     ASSERT_EQ(out.count, 2);
-    /* First page is cfgLoad, cfgStruct; the second starts at cfgRoute. */
-    ASSERT_STR_EQ(out.results[0].node.name, "cfgRoute");
+    /* First page is cfgLoad, cfgStruct; the second starts at cfgTier. */
+    ASSERT_STR_EQ(out.results[0].node.name, "cfgTier");
     ASSERT_STR_EQ(out.results[1].node.name, "cfgAlpha");
     cbm_store_search_free(&out);
 
@@ -226,7 +220,7 @@ static int seed_ranked_pages(cbm_store_t *s, bool mixed, int64_t *expected) {
         {"Function", "rankB"},
         {"Variable", "rankA"},
         {"Class", "rankB"},
-        {"Route", "rankB"},
+        {"Struct", "rankB"},
         {"Variable", "rankB"},
         {mixed ? "Variable" : "Function", "rankB"},
         {"Module", "rankC"},
@@ -244,7 +238,7 @@ static int seed_ranked_pages(cbm_store_t *s, bool mixed, int64_t *expected) {
     cbm_node_t unrelated = {
         .project = "p", .label = "Function", .name = "other", .qualified_name = "p.other"};
     ASSERT_GT(cbm_store_upsert_node(s, &unrelated), 0);
-    static const int full_order[] = {1, 3, 6, 4, 0, 2, 5, 7, 8};
+    static const int full_order[] = {1, 3, 4, 6, 0, 2, 5, 7, 8};
     static const int mixed_order[] = {1, 3, 4, 0, 2, 5, 6, 7, 8};
     const int *order = mixed ? mixed_order : full_order;
     for (int i = 0; i < RANKED_PAGE_TOTAL; i++) {
@@ -309,7 +303,7 @@ TEST(store_search_ranked_tier_without_name_index) {
     ASSERT_NOT_NULL(s);
     int64_t expected[RANKED_PAGE_TOTAL];
     ASSERT_EQ(seed_ranked_pages(s, true, expected), 0);
-    ASSERT_EQ(cbm_store_drop_indexes(s), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(s, "DROP INDEX idx_nodes_name;"), CBM_STORE_OK);
     ASSERT_EQ(check_ranked_pages(s, "rank", expected, false), 0);
     cbm_store_close(s);
     PASS();
@@ -320,7 +314,7 @@ TEST(store_search_ranked_range_without_name_index) {
     ASSERT_NOT_NULL(s);
     int64_t expected[RANKED_PAGE_TOTAL];
     ASSERT_EQ(seed_ranked_pages(s, true, expected), 0);
-    ASSERT_EQ(cbm_store_drop_indexes(s), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(s, "DROP INDEX idx_nodes_name;"), CBM_STORE_OK);
     ASSERT_EQ(check_ranked_pages(s, "^rank", expected, false), 0);
     cbm_store_close(s);
     PASS();
@@ -354,7 +348,7 @@ TEST(store_search_rank_prefix_sparse) {
         int64_t expected[RANKED_PAGE_TOTAL];
         ASSERT_EQ(seed_ranked_pages(s, true, expected), 0);
         if (!indexed) {
-            ASSERT_EQ(cbm_store_drop_indexes(s), CBM_STORE_OK);
+            ASSERT_EQ(cbm_store_exec(s, "DROP INDEX idx_nodes_name;"), CBM_STORE_OK);
         }
         rank_prefix_trace_t trace = {0};
         sqlite3 *db = cbm_store_get_db(s);
@@ -476,21 +470,21 @@ TEST(store_search_rank_prefix_tail) {
     PASS();
 }
 
-/* More than three pages of slash-prefixed routes sort before the real
- * definitions. A prefix full of routes must fall through to the tiered query. */
-TEST(store_search_rank_prefix_routes_before_definitions_by_name) {
-    enum { ROUTES = 16, PAGE = 5, MATCHES = ROUTES + 3 };
+/* More than three pages of macros sort before the real
+ * definitions. A prefix full of macros must fall through to the tiered query. */
+TEST(store_search_rank_prefix_macros_before_definitions_by_name) {
+    enum { MACROS = 16, PAGE = 5, MATCHES = MACROS + 3 };
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
     ASSERT_EQ(cbm_store_upsert_project(s, "p", "/tmp/p"), CBM_STORE_OK);
     int64_t expected[MATCHES];
-    for (int i = 0; i < ROUTES; i++) {
+    for (int i = 0; i < MACROS; i++) {
         char name[32], qn[64];
-        snprintf(name, sizeof(name), "/api/config/%02d", i);
-        snprintf(qn, sizeof(qn), "p.routes.%s", name);
-        cbm_node_t n = {.project = "p", .label = "Route", .name = name, .qualified_name = qn};
-        expected[i + 2] = cbm_store_upsert_node(s, &n);
-        ASSERT_GT(expected[i + 2], 0);
+        snprintf(name, sizeof(name), "CONFIG_%02d", i);
+        snprintf(qn, sizeof(qn), "p.macros.%s", name);
+        cbm_node_t n = {.project = "p", .label = "Macro", .name = name, .qualified_name = qn};
+        expected[i + 3] = cbm_store_upsert_node(s, &n);
+        ASSERT_GT(expected[i + 3], 0);
     }
     const cbm_node_t other[] = {
         {.project = "p", .label = "Function", .name = "load_config", .qualified_name = "p.load"},
@@ -499,10 +493,10 @@ TEST(store_search_rank_prefix_routes_before_definitions_by_name) {
     };
     expected[0] = cbm_store_upsert_node(s, &other[0]);
     expected[1] = cbm_store_upsert_node(s, &other[1]);
-    expected[MATCHES - 1] = cbm_store_upsert_node(s, &other[2]);
+    expected[2] = cbm_store_upsert_node(s, &other[2]);
     ASSERT_GT(expected[0], 0);
     ASSERT_GT(expected[1], 0);
-    ASSERT_GT(expected[MATCHES - 1], 0);
+    ASSERT_GT(expected[2], 0);
 
     cbm_search_params_t p = {.project = "p",
                              .name_pattern = ".*config.*",
@@ -533,8 +527,8 @@ TEST(store_search_rank_prefix_routes_before_definitions_by_name) {
     ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
     ASSERT_EQ(out.total, MATCHES);
     ASSERT_EQ(out.count, PAGE);
-    ASSERT_EQ(out.results[0].node.id, expected[MATCHES - 1]);
-    ASSERT_EQ(out.results[1].node.id, expected[2]);
+    ASSERT_EQ(out.results[0].node.id, expected[2]);
+    ASSERT_EQ(out.results[1].node.id, expected[3]);
     cbm_store_search_free(&out);
     cbm_store_close(s);
     PASS();
@@ -553,7 +547,7 @@ TEST(store_search_prefer_definitions_with_degree_filter) {
         {"Variable", "degAVar"},
         {"Class", "degClass"},
         {"Function", "degFn"},
-        {"Route", "/api/deg"},
+        {"Macro", "DEG_MAX"},
     };
     int64_t ids[4];
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
@@ -563,7 +557,7 @@ TEST(store_search_prefer_definitions_with_degree_filter) {
                         .label = rows[i].label,
                         .name = rows[i].name,
                         .qualified_name = qn,
-                        .file_path = "app/mod.py",
+                        .file_path = "app/mod.cpp",
                         .start_line = 1,
                         .end_line = 4};
         ids[i] = cbm_store_upsert_node(s, &n);
@@ -584,7 +578,7 @@ TEST(store_search_prefer_definitions_with_degree_filter) {
     ASSERT_EQ(out.count, 4);
     ASSERT_STR_EQ(out.results[0].node.name, "degClass");
     ASSERT_STR_EQ(out.results[1].node.name, "degFn");
-    ASSERT_STR_EQ(out.results[2].node.name, "/api/deg");
+    ASSERT_STR_EQ(out.results[2].node.name, "DEG_MAX");
     ASSERT_STR_EQ(out.results[3].node.name, "degAVar");
     cbm_store_search_free(&out);
 
@@ -668,7 +662,7 @@ TEST(store_search_by_file_pattern) {
 
 /* Issue #200: a wildcard-free file_pattern must match as a path substring,
  * not require the path to equal it. "offer-server" should match
- * "src/offer-server/decision.js". */
+ * "src/offer-server/decision.cpp". */
 TEST(store_search_file_pattern_substring_issue200) {
     cbm_store_t *s = cbm_store_open_memory();
     cbm_store_upsert_project(s, "test", "/tmp/test");
@@ -676,7 +670,7 @@ TEST(store_search_file_pattern_substring_issue200) {
                     .label = "Function",
                     .name = "evaluate",
                     .qualified_name = "test.offer.evaluate",
-                    .file_path = "src/offer-server/decision.js"};
+                    .file_path = "src/offer-server/decision.cpp"};
     cbm_store_upsert_node(s, &n);
 
     cbm_search_params_t params = {
@@ -1064,105 +1058,6 @@ TEST(store_transaction_rollback) {
     PASS();
 }
 
-/* ── Bulk write mode ────────────────────────────────────────────── */
-
-TEST(store_bulk_write_mode) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_store_begin_bulk(s);
-    cbm_store_drop_indexes(s);
-
-    /* Insert many nodes in bulk */
-    for (int i = 0; i < 50; i++) {
-        char name[16], qn[32];
-        snprintf(name, sizeof(name), "f%d", i);
-        snprintf(qn, sizeof(qn), "test.f%d", i);
-        cbm_node_t n = {.project = "test", .label = "Function", .name = name, .qualified_name = qn};
-        cbm_store_upsert_node(s, &n);
-    }
-
-    cbm_store_create_indexes(s);
-    cbm_store_end_bulk(s);
-
-    int cnt = cbm_store_count_nodes(s, "test");
-    ASSERT_EQ(cnt, 50);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-/* ── Schema introspection ───────────────────────────────────────── */
-
-TEST(store_schema_info) {
-    int64_t ids[3];
-    cbm_store_t *s = setup_search_store(ids);
-
-    cbm_schema_info_t schema = {0};
-    int rc = cbm_store_get_schema(s, "test", &schema);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-
-    /* Should have labels: Function, Class */
-    ASSERT_GTE(schema.node_label_count, 2);
-
-    /* Should have edge type: CALLS */
-    ASSERT_GTE(schema.edge_type_count, 1);
-
-    cbm_store_schema_free(&schema);
-    cbm_store_close(s);
-    PASS();
-}
-
-/* Label and edge-type counts: count DESC, tied counts in BINARY name order —
- * the order the GROUP BY scan produced and the distinct-value walk keeps.
- * Another project's rows must not be counted. */
-TEST(store_schema_counts_ties_in_name_order) {
-    cbm_store_t *s = cbm_store_open_memory();
-    ASSERT_NOT_NULL(s);
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-    cbm_store_upsert_project(s, "other", "/tmp/other");
-    static const char *const labels[] = {"gamma", "Delta", "alpha", "Zeta",  "Beta",
-                                         "Delta", "Zeta",  "Alpha", "gamma", "Delta"};
-    enum { NODE_COUNT = 10, LABEL_GROUPS = 6, TYPE_GROUPS = 4, EDGE_COUNT = 8 };
-    int64_t ids[NODE_COUNT];
-    for (int i = 0; i < NODE_COUNT; i++) {
-        char qn[32];
-        snprintf(qn, sizeof(qn), "test.n%d", i);
-        cbm_node_t n = {.project = "test", .label = labels[i], .name = qn, .qualified_name = qn};
-        ids[i] = cbm_store_upsert_node(s, &n);
-        ASSERT_TRUE(ids[i] > 0);
-        snprintf(qn, sizeof(qn), "other.n%d", i);
-        cbm_node_t o = {.project = "other", .label = "Alpha", .name = qn, .qualified_name = qn};
-        ASSERT_TRUE(cbm_store_upsert_node(s, &o) > 0);
-    }
-    static const char *const types[] = {"USAGE", "DEFINES", "CALLS",   "IMPORTS",
-                                        "CALLS", "DEFINES", "USAGE", "DEFINES"};
-    for (int i = 0; i < EDGE_COUNT; i++) {
-        cbm_edge_t e = {
-            .project = "test", .source_id = ids[i], .target_id = ids[i + 1], .type = types[i]};
-        ASSERT_TRUE(cbm_store_insert_edge(s, &e) > 0);
-    }
-    cbm_schema_info_t schema = {0};
-    ASSERT_EQ(cbm_store_get_schema_counts(s, "test", &schema), CBM_STORE_OK);
-    static const char *const want_labels[] = {"Delta", "Zeta", "gamma", "Alpha", "Beta", "alpha"};
-    static const int want_label_counts[] = {3, 2, 2, 1, 1, 1};
-    ASSERT_EQ(schema.node_label_count, LABEL_GROUPS);
-    for (int i = 0; i < LABEL_GROUPS; i++) {
-        ASSERT_STR_EQ(schema.node_labels[i].label, want_labels[i]);
-        ASSERT_EQ(schema.node_labels[i].count, want_label_counts[i]);
-    }
-    static const char *const want_types[] = {"DEFINES", "CALLS", "USAGE", "IMPORTS"};
-    static const int want_type_counts[] = {3, 2, 2, 1};
-    ASSERT_EQ(schema.edge_type_count, TYPE_GROUPS);
-    for (int i = 0; i < TYPE_GROUPS; i++) {
-        ASSERT_STR_EQ(schema.edge_types[i].type, want_types[i]);
-        ASSERT_EQ(schema.edge_types[i].count, want_type_counts[i]);
-    }
-    cbm_store_schema_free(&schema);
-    cbm_store_close(s);
-    PASS();
-}
-
 /* ── Search with exclude_labels ─────────────────────────────────── */
 
 TEST(store_search_exclude_labels) {
@@ -1174,22 +1069,22 @@ TEST(store_search_exclude_labels) {
                      .label = "Function",
                      .name = "node_Function",
                      .qualified_name = "test.Function.node_0",
-                     .file_path = "test.go"};
+                     .file_path = "test.cpp"};
     cbm_node_t n2 = {.project = "test",
                      .label = "Route",
                      .name = "node_Route",
                      .qualified_name = "test.Route.node_1",
-                     .file_path = "test.go"};
+                     .file_path = "test.cpp"};
     cbm_node_t n3 = {.project = "test",
                      .label = "Method",
                      .name = "node_Method",
                      .qualified_name = "test.Method.node_2",
-                     .file_path = "test.go"};
+                     .file_path = "test.cpp"};
     cbm_node_t n4 = {.project = "test",
                      .label = "Route",
                      .name = "node_Route2",
                      .qualified_name = "test.Route.node_3",
-                     .file_path = "test.go"};
+                     .file_path = "test.cpp"};
     cbm_store_upsert_node(s, &n1);
     cbm_store_upsert_node(s, &n2);
     cbm_store_upsert_node(s, &n3);
@@ -1224,47 +1119,6 @@ TEST(store_search_exclude_labels) {
     cbm_store_search_free(&out2);
 
     cbm_store_close(s);
-    PASS();
-}
-
-/* ── Dump to file ──────────────────────────────────────────────── */
-
-TEST(store_dump_to_file) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_node_t n = {.project = "test",
-                    .label = "Function",
-                    .name = "Hello",
-                    .qualified_name = "test.main.Hello",
-                    .file_path = "main.go",
-                    .start_line = 1,
-                    .end_line = 5,
-                    .properties_json = "{\"sig\":\"func Hello()\"}"};
-    int64_t id = cbm_store_upsert_node(s, &n);
-    ASSERT_TRUE(id > 0);
-
-    /* Dump to temp file */
-    char *td = th_mktempdir("cbm_dump");
-    char path[256];
-    snprintf(path, sizeof(path), "%s/test.db", td);
-
-    int rc = cbm_store_dump_to_file(s, path);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    cbm_store_close(s);
-
-    /* Open dumped file and verify data */
-    cbm_store_t *disk = cbm_store_open_path(path);
-    ASSERT_NOT_NULL(disk);
-
-    cbm_node_t found = {0};
-    rc = cbm_store_find_node_by_qn(disk, "test", "test.main.Hello", &found);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_STR_EQ(found.name, "Hello");
-    cbm_node_free_fields(&found);
-
-    cbm_store_close(disk);
-    unlink(path);
     PASS();
 }
 
@@ -1563,7 +1417,8 @@ TEST(store_search_anchored_invalid_regex_keeps_error) {
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
     cbm_store_upsert_project(s, "p", "/tmp/p");
-    cbm_node_t n = {.project = "p", .label = "Function", .name = "zabc", .qualified_name = "p.zabc"};
+    cbm_node_t n = {
+        .project = "p", .label = "Function", .name = "zabc", .qualified_name = "p.zabc"};
     ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
     cbm_search_params_t p = {
         .project = "p", .name_pattern = "^abc(", .min_degree = -1, .max_degree = -1};
@@ -1583,76 +1438,6 @@ TEST(store_hop_to_risk) {
     ASSERT_STR_EQ(cbm_risk_label(cbm_hop_to_risk(4)), "LOW");
     ASSERT_STR_EQ(cbm_risk_label(cbm_hop_to_risk(5)), "LOW");
     ASSERT_STR_EQ(cbm_risk_label(cbm_hop_to_risk(10)), "LOW");
-    PASS();
-}
-
-/* ── Impact: BuildImpactSummary ────────────────────────────────── */
-
-TEST(store_build_impact_summary) {
-    cbm_node_hop_t hops[5] = {
-        {.node = {.id = 1}, .hop = 1}, {.node = {.id = 2}, .hop = 1}, {.node = {.id = 3}, .hop = 2},
-        {.node = {.id = 4}, .hop = 3}, {.node = {.id = 5}, .hop = 4},
-    };
-    cbm_edge_info_t edges[1] = {
-        {.from_name = "A", .to_name = "B", .type = "CALLS"},
-    };
-
-    cbm_impact_summary_t s = cbm_build_impact_summary(hops, 5, edges, 1);
-    ASSERT_EQ(s.critical, 2);
-    ASSERT_EQ(s.high, 1);
-    ASSERT_EQ(s.medium, 1);
-    ASSERT_EQ(s.low, 1);
-    ASSERT_EQ(s.total, 5);
-    ASSERT_FALSE(s.has_cross_service);
-    PASS();
-}
-
-/* ── Impact: cross-service detection ──────────────────────────── */
-
-TEST(store_cross_service_detection) {
-    cbm_node_hop_t hops[1] = {{.node = {.id = 1}, .hop = 1}};
-
-    cbm_edge_info_t edges_http[1] = {
-        {.from_name = "A", .to_name = "B", .type = "HTTP_CALLS"},
-    };
-    cbm_impact_summary_t s1 = cbm_build_impact_summary(hops, 1, edges_http, 1);
-    ASSERT_TRUE(s1.has_cross_service);
-
-    cbm_edge_info_t edges_async[1] = {
-        {.from_name = "A", .to_name = "B", .type = "ASYNC_CALLS"},
-    };
-    cbm_impact_summary_t s2 = cbm_build_impact_summary(hops, 1, edges_async, 1);
-    ASSERT_TRUE(s2.has_cross_service);
-    PASS();
-}
-
-/* ── Impact: DeduplicateHops ──────────────────────────────────── */
-
-TEST(store_deduplicate_hops) {
-    cbm_node_hop_t hops[4] = {
-        {.node = {.id = 1, .name = "A"}, .hop = 2},
-        {.node = {.id = 1, .name = "A"}, .hop = 3}, /* duplicate at higher hop */
-        {.node = {.id = 2, .name = "B"}, .hop = 1},
-        {.node = {.id = 3, .name = "C"}, .hop = 3},
-    };
-
-    cbm_node_hop_t *result = NULL;
-    int count = 0;
-    int rc = cbm_deduplicate_hops(hops, 4, &result, &count);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(count, 3);
-
-    /* Find node 1 — should have minimum hop = 2 */
-    int found1 = 0;
-    for (int i = 0; i < count; i++) {
-        if (result[i].node.id == 1) {
-            ASSERT_EQ(result[i].hop, 2);
-            found1 = 1;
-        }
-    }
-    ASSERT_TRUE(found1);
-
-    free(result);
     PASS();
 }
 
@@ -1690,31 +1475,18 @@ TEST(store_bfs_with_risk_labels) {
     int rc = cbm_store_bfs(s, idA, "outbound", types, 1, 3, 200, &result);
     ASSERT_EQ(rc, CBM_STORE_OK);
 
-    /* Deduplicate */
-    cbm_node_hop_t *deduped = NULL;
-    int dcount = 0;
-    cbm_deduplicate_hops(result.visited, result.visited_count, &deduped, &dcount);
-    ASSERT_EQ(dcount, 3);
+    ASSERT_EQ(result.visited_count, 3);
 
     /* Verify risk labels */
-    for (int i = 0; i < dcount; i++) {
-        if (strcmp(deduped[i].node.name, "B") == 0)
-            ASSERT_STR_EQ(cbm_risk_label(cbm_hop_to_risk(deduped[i].hop)), "CRITICAL");
-        if (strcmp(deduped[i].node.name, "C") == 0)
-            ASSERT_STR_EQ(cbm_risk_label(cbm_hop_to_risk(deduped[i].hop)), "HIGH");
-        if (strcmp(deduped[i].node.name, "D") == 0)
-            ASSERT_STR_EQ(cbm_risk_label(cbm_hop_to_risk(deduped[i].hop)), "MEDIUM");
+    for (int i = 0; i < result.visited_count; i++) {
+        if (strcmp(result.visited[i].node.name, "B") == 0)
+            ASSERT_STR_EQ(cbm_risk_label(cbm_hop_to_risk(result.visited[i].hop)), "CRITICAL");
+        if (strcmp(result.visited[i].node.name, "C") == 0)
+            ASSERT_STR_EQ(cbm_risk_label(cbm_hop_to_risk(result.visited[i].hop)), "HIGH");
+        if (strcmp(result.visited[i].node.name, "D") == 0)
+            ASSERT_STR_EQ(cbm_risk_label(cbm_hop_to_risk(result.visited[i].hop)), "MEDIUM");
     }
 
-    /* Build summary */
-    cbm_impact_summary_t summary =
-        cbm_build_impact_summary(deduped, dcount, result.edges, result.edge_count);
-    ASSERT_EQ(summary.critical, 1);
-    ASSERT_EQ(summary.high, 1);
-    ASSERT_EQ(summary.medium, 1);
-    ASSERT_EQ(summary.total, 3);
-
-    free(deduped);
     cbm_store_traverse_free(&result);
     cbm_store_close(s);
     PASS();
@@ -1751,133 +1523,6 @@ TEST(store_bfs_reachability_is_not_trail_capped) {
     PASS();
 }
 
-TEST(store_bfs_trail_warns_when_path_rows_are_truncated) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    int64_t ids[18];
-    for (int i = 0; i < 18; i++) {
-        char name[16];
-        snprintf(name, sizeof(name), "node-%d", i);
-        cbm_node_t node = {.project = "test",
-                           .label = "Function",
-                           .name = name,
-                           .qualified_name = name,
-                           .file_path = "graph.c"};
-        ids[i] = cbm_store_upsert_node(s, &node);
-    }
-    for (int source = 0; source < 17; source++) {
-        for (int target = source + 1; target < 18; target++) {
-            cbm_edge_t edge = {.project = "test",
-                               .source_id = ids[source],
-                               .target_id = ids[target],
-                               .type = "CALLS"};
-            cbm_store_insert_edge(s, &edge);
-        }
-    }
-
-    trail_log[0] = '\0';
-    cbm_log_set_sink(capture_trail_log);
-    const char *types[] = {"CALLS"};
-    cbm_traverse_result_t result = {0};
-    int rc = cbm_store_bfs_trail(s, ids[0], "outbound", types, 1, 10, 5000, &result);
-    cbm_log_set_sink(NULL);
-
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_TRUE(result.truncated);
-    ASSERT_TRUE(strstr(trail_log, "cypher.trail_truncated") != NULL);
-    ASSERT_TRUE(strstr(trail_log, "result=partial") != NULL);
-
-    cbm_store_traverse_free(&result);
-    cbm_store_close(s);
-    PASS();
-}
-
-TEST(store_bfs_trail_preserves_deeper_match_under_hub_budget) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_node_t root = {
-        .project = "test", .label = "Function", .name = "root", .qualified_name = "test.root"};
-    cbm_node_t branch = {
-        .project = "test", .label = "Function", .name = "branch", .qualified_name = "test.branch"};
-    cbm_node_t target = {
-        .project = "test", .label = "Function", .name = "target", .qualified_name = "test.target"};
-    int64_t root_id = cbm_store_upsert_node(s, &root);
-    int64_t branch_id = cbm_store_upsert_node(s, &branch);
-    int64_t target_id = cbm_store_upsert_node(s, &target);
-
-    cbm_edge_t edge = {
-        .project = "test", .source_id = root_id, .target_id = branch_id, .type = "CALLS"};
-    cbm_store_insert_edge(s, &edge);
-    edge.source_id = branch_id;
-    edge.target_id = target_id;
-    cbm_store_insert_edge(s, &edge);
-
-    /* A high-fanout hub must not consume the bounded CTE before a deeper path
-     * is considered; the depth-first queue should still surface `target`. */
-    enum { LEAF_COUNT = 4100 };
-    for (int i = 0; i < LEAF_COUNT; i++) {
-        char name[32];
-        snprintf(name, sizeof(name), "leaf-%d", i);
-        cbm_node_t leaf = {
-            .project = "test", .label = "Function", .name = name, .qualified_name = name};
-        int64_t leaf_id = cbm_store_upsert_node(s, &leaf);
-        edge.source_id = root_id;
-        edge.target_id = leaf_id;
-        cbm_store_insert_edge(s, &edge);
-    }
-
-    const char *types[] = {"CALLS"};
-    cbm_traverse_result_t result = {0};
-    int rc = cbm_store_bfs_trail(s, root_id, "outbound", types, 1, 2, 5000, &result);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_TRUE(result.truncated);
-
-    bool saw_target = false;
-    for (int i = 0; i < result.visited_count; i++) {
-        if (result.visited[i].node.id == target_id) {
-            saw_target = true;
-            break;
-        }
-    }
-    ASSERT_TRUE(saw_target);
-
-    cbm_store_traverse_free(&result);
-    cbm_store_close(s);
-    PASS();
-}
-
-/* ── BFS cross-service summary ─────────────────────────────────── */
-
-TEST(store_bfs_cross_service_summary) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_node_t na = {
-        .project = "test", .label = "Function", .name = "A", .qualified_name = "test.A"};
-    cbm_node_t nb = {
-        .project = "test", .label = "Function", .name = "B", .qualified_name = "test.B"};
-    int64_t idA = cbm_store_upsert_node(s, &na);
-    int64_t idB = cbm_store_upsert_node(s, &nb);
-
-    cbm_edge_t e = {.project = "test", .source_id = idA, .target_id = idB, .type = "HTTP_CALLS"};
-    cbm_store_insert_edge(s, &e);
-
-    const char *types[] = {"CALLS", "HTTP_CALLS"};
-    cbm_traverse_result_t result = {0};
-    int rc = cbm_store_bfs(s, idA, "outbound", types, 2, 1, 200, &result);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-
-    cbm_impact_summary_t summary = cbm_build_impact_summary(result.visited, result.visited_count,
-                                                            result.edges, result.edge_count);
-    ASSERT_TRUE(summary.has_cross_service);
-
-    cbm_store_traverse_free(&result);
-    cbm_store_close(s);
-    PASS();
-}
-
 /* ── GlobToLike ─────────────────────────────────────────────────── */
 
 TEST(store_glob_to_like) {
@@ -1885,13 +1530,13 @@ TEST(store_glob_to_like) {
         const char *pattern;
         const char *want;
     } tests[] = {
-        {"**/*.py", "%%.py"},
+        {"**/*.cpp", "%%.cpp"},
         {"**/dir/**", "%dir%"},
-        {"*.go", "%.go"},
+        {"*.cpp", "%.cpp"},
         {"src/**", "src%"},
-        {"**/test_*.py", "%test_%.py"},
+        {"**/test_*.cpp", "%test_%.cpp"},
         {"file?.txt", "file_.txt"},
-        {"exact.go", "exact.go"},
+        {"exact.cpp", "exact.cpp"},
         {"**/custom-pip-package/**", "%custom-pip-package%"},
     };
 
@@ -1980,81 +1625,6 @@ TEST(store_extract_like_hints) {
     PASS();
 }
 
-/* ── EnsureCaseInsensitive ──────────────────────────────────────── */
-
-TEST(store_ensure_case_insensitive) {
-    ASSERT_STR_EQ(cbm_ensure_case_insensitive("handler"), "(?i)handler");
-    ASSERT_STR_EQ(cbm_ensure_case_insensitive("(?i)handler"), "(?i)handler");
-    ASSERT_STR_EQ(cbm_ensure_case_insensitive(".*Order.*"), "(?i).*Order.*");
-    ASSERT_STR_EQ(cbm_ensure_case_insensitive(""), "(?i)");
-    PASS();
-}
-
-/* ── StripCaseFlag ──────────────────────────────────────────────── */
-
-TEST(store_strip_case_flag) {
-    ASSERT_STR_EQ(cbm_strip_case_flag("(?i)handler"), "handler");
-    ASSERT_STR_EQ(cbm_strip_case_flag("handler"), "handler");
-    ASSERT_STR_EQ(cbm_strip_case_flag("(?i)(?i)double"), "(?i)double");
-    PASS();
-}
-
-TEST(store_batch_count_degrees) {
-    cbm_store_t *s = cbm_store_open_memory();
-    ASSERT_NOT_NULL(s);
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    /* A -> B, A -> C, B -> C (CALLS), A -> C (USAGE) */
-    cbm_node_t na = {
-        .project = "test", .label = "Function", .name = "A", .qualified_name = "test.A"};
-    cbm_node_t nb = {
-        .project = "test", .label = "Function", .name = "B", .qualified_name = "test.B"};
-    cbm_node_t nc = {
-        .project = "test", .label = "Function", .name = "C", .qualified_name = "test.C"};
-    int64_t idA = cbm_store_upsert_node(s, &na);
-    int64_t idB = cbm_store_upsert_node(s, &nb);
-    int64_t idC = cbm_store_upsert_node(s, &nc);
-
-    cbm_edge_t e1 = {.project = "test", .source_id = idA, .target_id = idB, .type = "CALLS"};
-    cbm_edge_t e2 = {.project = "test", .source_id = idA, .target_id = idC, .type = "CALLS"};
-    cbm_edge_t e3 = {.project = "test", .source_id = idB, .target_id = idC, .type = "CALLS"};
-    cbm_edge_t e4 = {.project = "test", .source_id = idA, .target_id = idC, .type = "USAGE"};
-    cbm_store_insert_edge(s, &e1);
-    cbm_store_insert_edge(s, &e2);
-    cbm_store_insert_edge(s, &e3);
-    cbm_store_insert_edge(s, &e4);
-
-    /* All edge types */
-    int64_t ids3[] = {idA, idB, idC};
-    int in3[3], out3[3];
-    int rc = cbm_store_batch_count_degrees(s, ids3, 3, NULL, in3, out3);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    /* A: in=0, out=3 (2 CALLS + 1 USAGE) */
-    ASSERT_EQ(in3[0], 0);
-    ASSERT_EQ(out3[0], 3);
-    /* B: in=1, out=1 */
-    ASSERT_EQ(in3[1], 1);
-    ASSERT_EQ(out3[1], 1);
-    /* C: in=3, out=0 */
-    ASSERT_EQ(in3[2], 3);
-    ASSERT_EQ(out3[2], 0);
-
-    /* Filtered by CALLS only */
-    int64_t ids2[] = {idA, idC};
-    int in2[2], out2[2];
-    rc = cbm_store_batch_count_degrees(s, ids2, 2, "CALLS", in2, out2);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    /* A: in=0, out=2 (CALLS only) */
-    ASSERT_EQ(in2[0], 0);
-    ASSERT_EQ(out2[0], 2);
-    /* C: in=2, out=0 (CALLS only) */
-    ASSERT_EQ(in2[1], 2);
-    ASSERT_EQ(out2[1], 0);
-
-    cbm_store_close(s);
-    PASS();
-}
-
 /* ── GlobToLike edge cases ──────────────────────────────────────── */
 
 TEST(store_glob_to_like_empty) {
@@ -2084,9 +1654,9 @@ TEST(store_glob_to_like_consecutive_doublestar) {
 
 TEST(store_glob_to_like_dot_and_brackets) {
     /* Dots and brackets are literal in glob-to-LIKE — passed through */
-    char *got = cbm_glob_to_like("src/[abc]/*.ts");
+    char *got = cbm_glob_to_like("src/[abc]/*.cpp");
     ASSERT_NOT_NULL(got);
-    ASSERT_STR_EQ(got, "src/[abc]/%.ts");
+    ASSERT_STR_EQ(got, "src/[abc]/%.cpp");
     free(got);
     PASS();
 }
@@ -2167,113 +1737,6 @@ TEST(store_extract_like_hints_escaped_chars) {
     PASS();
 }
 
-/* ── Case helper edge cases ────────────────────────────────────── */
-
-TEST(store_ensure_case_insensitive_null) {
-    const char *result = cbm_ensure_case_insensitive(NULL);
-    ASSERT_STR_EQ(result, "");
-    PASS();
-}
-
-TEST(store_ensure_case_insensitive_already_ci) {
-    /* Already case-insensitive — should NOT double-prefix */
-    ASSERT_STR_EQ(cbm_ensure_case_insensitive("(?i).*Order.*"), "(?i).*Order.*");
-    PASS();
-}
-
-TEST(store_ensure_case_insensitive_plain) {
-    ASSERT_STR_EQ(cbm_ensure_case_insensitive("FooBar"), "(?i)FooBar");
-    PASS();
-}
-
-TEST(store_strip_case_flag_null) {
-    const char *result = cbm_strip_case_flag(NULL);
-    ASSERT_STR_EQ(result, "");
-    PASS();
-}
-
-TEST(store_strip_case_flag_no_flag) {
-    ASSERT_STR_EQ(cbm_strip_case_flag("plain_pattern"), "plain_pattern");
-    PASS();
-}
-
-TEST(store_strip_case_flag_empty) {
-    ASSERT_STR_EQ(cbm_strip_case_flag(""), "");
-    PASS();
-}
-
-/* ── Architecture helper edge cases ────────────────────────────── */
-
-TEST(store_qn_to_package_single_segment) {
-    /* No dots — returns empty string */
-    ASSERT_STR_EQ(cbm_qn_to_package("nodots"), "");
-    PASS();
-}
-
-TEST(store_qn_to_package_two_segments) {
-    /* project.name — returns segment[1] */
-    ASSERT_STR_EQ(cbm_qn_to_package("proj.name"), "name");
-    PASS();
-}
-
-TEST(store_qn_to_package_many_segments) {
-    /* project.dir.pkg.Func — 4+ segments returns segment[2] */
-    ASSERT_STR_EQ(cbm_qn_to_package("myproj.dir.pkg.Func"), "pkg");
-    PASS();
-}
-
-TEST(store_qn_to_package_null) {
-    ASSERT_STR_EQ(cbm_qn_to_package(NULL), "");
-    PASS();
-}
-
-TEST(store_qn_to_package_empty) {
-    ASSERT_STR_EQ(cbm_qn_to_package(""), "");
-    PASS();
-}
-
-TEST(store_qn_to_top_package_single_segment) {
-    ASSERT_STR_EQ(cbm_qn_to_top_package("nodots"), "");
-    PASS();
-}
-
-TEST(store_qn_to_top_package_two_segments) {
-    /* project.dir — returns "dir" */
-    ASSERT_STR_EQ(cbm_qn_to_top_package("proj.dir"), "dir");
-    PASS();
-}
-
-TEST(store_qn_to_top_package_many_segments) {
-    /* Always returns segment[1] regardless of depth */
-    ASSERT_STR_EQ(cbm_qn_to_top_package("proj.dir.sub.Func"), "dir");
-    PASS();
-}
-
-TEST(store_qn_to_top_package_null) {
-    ASSERT_STR_EQ(cbm_qn_to_top_package(NULL), "");
-    PASS();
-}
-
-TEST(store_is_test_file_various) {
-    /* Positive cases */
-    ASSERT_TRUE(cbm_is_test_file_path("test_handler.py"));
-    ASSERT_TRUE(cbm_is_test_file_path("handler_test.go"));
-    ASSERT_TRUE(cbm_is_test_file_path("handler.test.ts"));
-    ASSERT_FALSE(cbm_is_test_file_path("handler.spec.ts")); /* "spec" not "test" — no match */
-    ASSERT_TRUE(cbm_is_test_file_path("src/__tests__/handler.js"));
-    ASSERT_TRUE(cbm_is_test_file_path("tests/unit/handler.py"));
-
-    /* Negative cases */
-    ASSERT_FALSE(cbm_is_test_file_path("handler.go"));
-    ASSERT_FALSE(cbm_is_test_file_path("main.py"));
-    ASSERT_FALSE(cbm_is_test_file_path("service.ts"));
-
-    /* Edge: NULL and empty */
-    ASSERT_FALSE(cbm_is_test_file_path(NULL));
-    ASSERT_FALSE(cbm_is_test_file_path(""));
-    PASS();
-}
-
 /* ── Risk/impact edge cases ────────────────────────────────────── */
 
 TEST(store_hop_to_risk_all_levels) {
@@ -2300,18 +1763,6 @@ TEST(store_risk_label_all_levels) {
     ASSERT_STR_EQ(cbm_risk_label(CBM_RISK_LOW), "LOW");
     /* Out-of-range enum value falls to default → LOW */
     ASSERT_STR_EQ(cbm_risk_label((cbm_risk_level_t)99), "LOW");
-    PASS();
-}
-
-TEST(store_impact_summary_empty) {
-    /* Zero hops and edges */
-    cbm_impact_summary_t s = cbm_build_impact_summary(NULL, 0, NULL, 0);
-    ASSERT_EQ(s.total, 0);
-    ASSERT_EQ(s.critical, 0);
-    ASSERT_EQ(s.high, 0);
-    ASSERT_EQ(s.medium, 0);
-    ASSERT_EQ(s.low, 0);
-    ASSERT_FALSE(s.has_cross_service);
     PASS();
 }
 
@@ -2583,7 +2034,7 @@ SUITE(store_search) {
     RUN_TEST(store_search_ranked_range_without_name_index);
     RUN_TEST(store_search_rank_prefix_sparse);
     RUN_TEST(store_search_rank_prefix_tail);
-    RUN_TEST(store_search_rank_prefix_routes_before_definitions_by_name);
+    RUN_TEST(store_search_rank_prefix_macros_before_definitions_by_name);
     RUN_TEST(store_search_prefer_definitions_with_degree_filter);
     RUN_TEST(store_search_empty_label_ignored);
     RUN_TEST(store_search_by_file_pattern);
@@ -2606,24 +2057,11 @@ SUITE(store_search) {
     RUN_TEST(store_bfs_depth_chain);
     RUN_TEST(store_transaction_commit);
     RUN_TEST(store_transaction_rollback);
-    RUN_TEST(store_bulk_write_mode);
-    RUN_TEST(store_schema_info);
-    RUN_TEST(store_schema_counts_ties_in_name_order);
-    RUN_TEST(store_dump_to_file);
     RUN_TEST(store_hop_to_risk);
-    RUN_TEST(store_build_impact_summary);
-    RUN_TEST(store_cross_service_detection);
-    RUN_TEST(store_deduplicate_hops);
     RUN_TEST(store_bfs_with_risk_labels);
     RUN_TEST(store_bfs_reachability_is_not_trail_capped);
-    RUN_TEST(store_bfs_trail_warns_when_path_rows_are_truncated);
-    RUN_TEST(store_bfs_trail_preserves_deeper_match_under_hub_budget);
-    RUN_TEST(store_bfs_cross_service_summary);
     RUN_TEST(store_glob_to_like);
     RUN_TEST(store_extract_like_hints);
-    RUN_TEST(store_ensure_case_insensitive);
-    RUN_TEST(store_strip_case_flag);
-    RUN_TEST(store_batch_count_degrees);
     /* Edge case tests */
     RUN_TEST(store_glob_to_like_empty);
     RUN_TEST(store_glob_to_like_only_star);
@@ -2637,25 +2075,8 @@ SUITE(store_search) {
     RUN_TEST(store_extract_like_hints_complex_multi_segment);
     RUN_TEST(store_extract_like_hints_max_out_limit);
     RUN_TEST(store_extract_like_hints_escaped_chars);
-    RUN_TEST(store_ensure_case_insensitive_null);
-    RUN_TEST(store_ensure_case_insensitive_already_ci);
-    RUN_TEST(store_ensure_case_insensitive_plain);
-    RUN_TEST(store_strip_case_flag_null);
-    RUN_TEST(store_strip_case_flag_no_flag);
-    RUN_TEST(store_strip_case_flag_empty);
-    RUN_TEST(store_qn_to_package_single_segment);
-    RUN_TEST(store_qn_to_package_two_segments);
-    RUN_TEST(store_qn_to_package_many_segments);
-    RUN_TEST(store_qn_to_package_null);
-    RUN_TEST(store_qn_to_package_empty);
-    RUN_TEST(store_qn_to_top_package_single_segment);
-    RUN_TEST(store_qn_to_top_package_two_segments);
-    RUN_TEST(store_qn_to_top_package_many_segments);
-    RUN_TEST(store_qn_to_top_package_null);
-    RUN_TEST(store_is_test_file_various);
     RUN_TEST(store_hop_to_risk_all_levels);
     RUN_TEST(store_risk_label_all_levels);
-    RUN_TEST(store_impact_summary_empty);
     RUN_TEST(store_find_nodes_rejects_null_store_without_ub);
     /* #518/#519 — nodes_fts prose column */
     RUN_TEST(store_fts_rebuild_indexes_docstring_as_body_issue518);

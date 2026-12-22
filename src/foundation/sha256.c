@@ -169,15 +169,6 @@ static void sha256_blocks(cbm_sha256_ctx *c, const uint8_t *data, size_t blocks)
 }
 
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
-const char *cbm_sha256_backend_name_for_testing(void) {
-    switch (sha256_backend()) {
-    case SHA256_BACKEND_X86:
-        return "x86-sha-ni";
-    default:
-        return "portable";
-    }
-}
-
 void cbm_sha256_force_portable_for_testing(bool force) {
     atomic_store_explicit(&g_sha256_force_portable, force, memory_order_relaxed);
 }

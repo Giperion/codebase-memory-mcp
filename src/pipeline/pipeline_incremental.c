@@ -70,33 +70,10 @@ cbm_incremental_route_t cbm_pipeline_incremental_test_last_route(void) {
     return (cbm_incremental_route_t)atomic_load(&g_incr_test_last_route);
 }
 
-/* The last closure plan's counters (an accepted plan) or decline reason. */
-static atomic_int g_incr_test_plan_files = -1;
-static atomic_int g_incr_test_plan_surface_changed = -1;
-static atomic_int g_incr_test_plan_dependents = -1;
-static _Atomic(const char *) g_incr_test_plan_decline = NULL;
-
-cbm_incremental_closure_plan_t cbm_pipeline_incremental_test_last_closure_plan(void) {
-    return (cbm_incremental_closure_plan_t){.files = atomic_load(&g_incr_test_plan_files),
-                                            .surface_changed =
-                                                atomic_load(&g_incr_test_plan_surface_changed),
-                                            .dependents = atomic_load(&g_incr_test_plan_dependents),
-                                            .decline = atomic_load(&g_incr_test_plan_decline)};
-}
-
-static void incr_test_note_plan(int files, int surface_changed, int dependents,
-                                const char *decline) {
-    atomic_store(&g_incr_test_plan_files, files);
-    atomic_store(&g_incr_test_plan_surface_changed, surface_changed);
-    atomic_store(&g_incr_test_plan_dependents, dependents);
-    atomic_store(&g_incr_test_plan_decline, decline);
-}
-
 void cbm_pipeline_incremental_test_reset_faults(void) {
     atomic_store(&g_incr_test_fail_result_cache_alloc, false);
     atomic_store(&g_incr_test_force_legacy_partial, false);
     atomic_store(&g_incr_test_last_route, CBM_INCREMENTAL_ROUTE_NONE);
-    incr_test_note_plan(-1, -1, -1, NULL);
     cbm_pipeline_persist_test_reset_faults();
 }
 
@@ -2125,9 +2102,6 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                  itoa_buf(dependent_count));
     cbm_log_info("incremental.closure_plan_done", "closure", itoa_buf(plan->count), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
-#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
-    incr_test_note_plan(plan->count, n_surface_changed, dependent_count, NULL);
-#endif
 
 done:
     free(probe_files);
@@ -2141,9 +2115,6 @@ done:
     if (decline) {
         cbm_log_info("incremental.closure_decline", "reason", decline, "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
-#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
-        incr_test_note_plan(-1, -1, -1, decline);
-#endif
         cbm_store_free_lsp_surfaces(plan->stored_rows, plan->stored_count);
         memset(plan, 0, sizeof(*plan));
         return 0;

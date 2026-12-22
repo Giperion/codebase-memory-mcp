@@ -63,11 +63,6 @@ int cbm_pipeline_worker_count(const cbm_pipeline_t *p);
  * automatic refresh keeps the parallel route. */
 int cbm_pipeline_background_worker_width(int foreground, int headroom);
 
-#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
-void cbm_pipeline_worker_count_test_reset(void);
-int cbm_pipeline_worker_count_test_last(void);
-#endif
-
 /* Free a pipeline and all its internal state. NULL-safe. */
 void cbm_pipeline_free(cbm_pipeline_t *p);
 

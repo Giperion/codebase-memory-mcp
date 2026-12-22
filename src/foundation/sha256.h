@@ -28,8 +28,6 @@ void cbm_sha256_hex(const void *data, size_t len, char out[CBM_SHA256_HEX_LEN + 
 
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
 #include <stdbool.h>
-/* The block backend in use: "x86-sha-ni" or "portable". */
-const char *cbm_sha256_backend_name_for_testing(void);
 /* Force the portable transform (true) or return to the probed backend (false),
  * so a test can hash the same input both ways. */
 void cbm_sha256_force_portable_for_testing(bool force);

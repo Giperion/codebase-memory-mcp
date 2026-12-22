@@ -2,21 +2,18 @@
  * repro_call_node_behaviors.c — raw CALL/USAGE ownership for overloaded and
  * call-shaped expressions.
  *
- * C++ and CUDA deliberately register several expression containers as call
+ * C++ deliberately registers several expression containers as call
  * nodes. A container may own one synthetic operator call, one semantic-only
  * implicit-call candidate, or no call at all; none of those roles allows it to erase
- * operand references. Scala and Elixir operator syntax follows the same rule.
- * Puppet resource declarations belong to the DSL extractor and must not be
- * reinterpreted as generic code calls.
+ * operand references.
  *
  * Every fixture has exactly one target AST node. Every raw count is exact and
- * joined to the exact qualified name of its caller (or exact module QN for the
- * top-level Puppet DSL case), so duplicate emissions and scope drift stay RED.
+ * joined to the exact qualified name of its caller, so duplicate
+ * emissions and scope drift fail.
  */
 #include "test_framework.h"
 #include "cbm.h"
 #include "lang_specs.h"
-#include "macro_table.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -99,11 +96,10 @@ static void check_exact_ast_kind(const BehaviorCase *test_case, int *failures) {
     ts_parser_delete(parser);
 }
 
-static CBMFileResult *extract_case_with_macros(const BehaviorCase *test_case,
-                                               const CBMMacroTable *macro_table, int *failures) {
+static CBMFileResult *extract_case(const BehaviorCase *test_case, int *failures) {
     CBMFileResult *result =
-        cbm_extract_file_ex(test_case->source, (int)strlen(test_case->source), test_case->language,
-                            "repro", test_case->filename, 0, NULL, NULL, macro_table, NULL);
+        cbm_extract_file(test_case->source, (int)strlen(test_case->source), test_case->language,
+                            "repro", test_case->filename, 0, NULL, NULL);
     if (!result) {
         fprintf(stderr,
                 "  [call-node-behavior] case=%s invariant=extract_result expected=non-null "
@@ -115,66 +111,6 @@ static CBMFileResult *extract_case_with_macros(const BehaviorCase *test_case,
     check_exact(test_case, "clean_parse", (result->has_error || result->parse_incomplete) ? 1 : 0,
                 0, failures);
     return result;
-}
-
-static CBMFileResult *extract_case(const BehaviorCase *test_case, int *failures) {
-    return extract_case_with_macros(test_case, NULL, failures);
-}
-
-static int call_count_exact(const CBMFileResult *result, const char *caller_qn,
-                            const char *callee) {
-    int count = 0;
-    for (int i = 0; i < result->calls.count; i++) {
-        const CBMCall *call = &result->calls.items[i];
-        if (call->callee_name && call->enclosing_func_qn &&
-            strcmp(call->callee_name, callee) == 0 &&
-            strcmp(call->enclosing_func_qn, caller_qn) == 0)
-            count++;
-    }
-    return count;
-}
-
-static int usage_count_exact(const CBMFileResult *result, const char *caller_qn,
-                             const char *reference) {
-    int count = 0;
-    for (int i = 0; i < result->usages.count; i++) {
-        const CBMUsage *usage = &result->usages.items[i];
-        if (usage->ref_name && usage->enclosing_func_qn &&
-            strcmp(usage->ref_name, reference) == 0 &&
-            strcmp(usage->enclosing_func_qn, caller_qn) == 0)
-            count++;
-    }
-    return count;
-}
-
-static int value_usage_count_exact(const CBMFileResult *result, const char *caller_qn,
-                                   const char *reference) {
-    int count = 0;
-    for (int i = 0; i < result->usages.count; i++) {
-        const CBMUsage *usage = &result->usages.items[i];
-        if (usage->kind == CBM_USAGE_VALUE && usage->ref_name && usage->enclosing_func_qn &&
-            strcmp(usage->ref_name, reference) == 0 &&
-            strcmp(usage->enclosing_func_qn, caller_qn) == 0) {
-            count++;
-        }
-    }
-    return count;
-}
-
-static int callable_definition_count_exact(const CBMFileResult *result, const char *name,
-                                           const char *qualified_name) {
-    int count = 0;
-    for (int i = 0; i < result->defs.count; i++) {
-        const CBMDefinition *definition = &result->defs.items[i];
-        int callable_label = definition->label && (strcmp(definition->label, "Function") == 0 ||
-                                                   strcmp(definition->label, "Method") == 0);
-        if (callable_label && definition->name && definition->qualified_name &&
-            strcmp(definition->name, name) == 0 &&
-            strcmp(definition->qualified_name, qualified_name) == 0) {
-            count++;
-        }
-    }
-    return count;
 }
 
 static int call_count_in_routine(const CBMFileResult *result, const char *caller,
@@ -216,20 +152,7 @@ static int usage_count_in_routine(const CBMFileResult *result, const char *calle
     int count = 0;
     for (int i = 0; i < result->usages.count; i++) {
         const CBMUsage *usage = &result->usages.items[i];
-        if (usage->kind == CBM_USAGE_VALUE && usage->ref_name &&
-            strcmp(usage->ref_name, reference) == 0 &&
-            terminal_name_matches(usage->enclosing_func_qn, caller))
-            count++;
-    }
-    return count;
-}
-
-static int callable_reference_count_in_routine(const CBMFileResult *result, const char *caller,
-                                               const char *reference) {
-    int count = 0;
-    for (int i = 0; i < result->usages.count; i++) {
-        const CBMUsage *usage = &result->usages.items[i];
-        if (usage->kind == CBM_USAGE_CALL_REFERENCE && usage->ref_name &&
+        if (usage->ref_name &&
             strcmp(usage->ref_name, reference) == 0 &&
             terminal_name_matches(usage->enclosing_func_qn, caller))
             count++;
@@ -243,7 +166,7 @@ static int semantic_reference_candidate_count_in_routine(const CBMFileResult *re
     int count = 0;
     for (int i = 0; i < result->usages.count; i++) {
         const CBMUsage *usage = &result->usages.items[i];
-        if (usage->kind == CBM_USAGE_VALUE && usage->may_be_call_reference && usage->ref_name &&
+        if (usage->may_be_call_reference && usage->ref_name &&
             strcmp(usage->ref_name, reference) == 0 &&
             terminal_name_matches(usage->enclosing_func_qn, caller)) {
             count++;
@@ -304,17 +227,6 @@ static void check_caller_definition(const BehaviorCase *test_case, const CBMFile
         }
     }
     check_exact(test_case, "caller_callable_definition", count, 1, failures);
-}
-
-static const char *checked_module_qn(const BehaviorCase *test_case, const CBMFileResult *result,
-                                     int *failures) {
-    if (result->module_qn && result->module_qn[0])
-        return result->module_qn;
-    fprintf(stderr,
-            "  [call-node-behavior] case=%s invariant=module_qn expected=non-empty reason=%s\n",
-            test_case->tag, test_case->reason);
-    (*failures)++;
-    return "<missing-module-qn>";
 }
 
 static int begin_routine_case(const BehaviorCase *test_case, CBMFileResult **result_out,
@@ -446,9 +358,7 @@ static int run_field_behavior(const BehaviorCase *test_case) {
     return finish_case(result, failures);
 }
 
-static int run_callable_value_behavior(const BehaviorCase *test_case,
-                                       int expect_raw_typed_reference,
-                                       int expect_semantic_reference) {
+static int run_callable_value_behavior(const BehaviorCase *test_case) {
     int failures = 0;
     CBMFileResult *result = NULL;
     if (begin_routine_case(test_case, &result, &failures)) {
@@ -456,29 +366,23 @@ static int run_callable_value_behavior(const BehaviorCase *test_case,
         check_exact(test_case, "outer_accept_call_in_run",
                     call_count_in_routine(result, "run", "accept"), 1, &failures);
         check_exact(test_case, "handler_value_usage_in_run",
-                    usage_count_in_routine(result, "run", "handler"),
-                    expect_raw_typed_reference ? 0 : 1, &failures);
-        check_exact(test_case, "handler_callable_reference_in_run",
-                    callable_reference_count_in_routine(result, "run", "handler"),
-                    expect_raw_typed_reference ? 1 : 0, &failures);
+                    usage_count_in_routine(result, "run", "handler"), 1,
+                    &failures);
         check_exact(test_case, "handler_semantic_reference_candidate_in_run",
-                    semantic_reference_candidate_count_in_routine(result, "run", "handler"),
-                    !expect_raw_typed_reference && expect_semantic_reference ? 1 : 0, &failures);
+                    semantic_reference_candidate_count_in_routine(result, "run", "handler"), 1,
+                    &failures);
         check_exact(test_case, "handler_value_not_invoked_in_run",
                     call_count_in_routine(result, "run", "handler"), 0, &failures);
         check_exact(test_case, "total_calls", result->calls.count, 1, &failures);
-
-        if (expect_semantic_reference) {
-            check_exact(test_case, "lsp_outer_accept_call_in_run",
-                        resolved_call_count_in_routine(result, "run", "accept"), 1, &failures);
-            check_exact(test_case, "lsp_handler_value_not_invoked_in_run",
-                        resolved_call_count_in_routine(result, "run", "handler"), 0, &failures);
-            check_exact(test_case, "lsp_handler_callable_reference_in_run",
-                        resolved_reference_count_in_routine(result, "run", "handler"), 1,
-                        &failures);
-            check_exact(test_case, "lsp_total_calls_in_run",
-                        resolved_call_total_in_routine(result, "run"), 1, &failures);
-        }
+        check_exact(test_case, "lsp_outer_accept_call_in_run",
+                    resolved_call_count_in_routine(result, "run", "accept"), 1, &failures);
+        check_exact(test_case, "lsp_handler_value_not_invoked_in_run",
+                    resolved_call_count_in_routine(result, "run", "handler"), 0, &failures);
+        check_exact(test_case, "lsp_handler_callable_reference_in_run",
+                    resolved_reference_count_in_routine(result, "run", "handler"), 1,
+                    &failures);
+        check_exact(test_case, "lsp_total_calls_in_run",
+                    resolved_call_total_in_routine(result, "run"), 1, &failures);
     }
     return finish_case(result, failures);
 }
@@ -497,29 +401,6 @@ static int run_arrow_behavior(const BehaviorCase *test_case) {
                     call_count_in_routine(result, "run", "receiver"), 0, &failures);
         check_exact(test_case, "member_not_call_in_run",
                     call_count_in_routine(result, "run", "member"), 0, &failures);
-        check_exact(test_case, "total_calls", result->calls.count, 1, &failures);
-    }
-    return finish_case(result, failures);
-}
-
-static int run_objectscript_call_behavior(const BehaviorCase *test_case, const char *caller_qn,
-                                          const char *callee, const char *callee_reference,
-                                          const CBMMacroTable *macro_table) {
-    int failures = 0;
-    CBMFileResult *result = NULL;
-    check_exact_ast_kind(test_case, &failures);
-    result = extract_case_with_macros(test_case, macro_table, &failures);
-    if (result) {
-        check_exact(test_case, "exact_caller_definition",
-                    callable_definition_count_exact(result, "run", caller_qn), 1, &failures);
-        check_exact(test_case, "exact_call_owner_and_target",
-                    call_count_exact(result, caller_qn, callee), 1, &failures);
-        check_exact(test_case, "argument_usage_in_exact_caller",
-                    value_usage_count_exact(result, caller_qn, "watched"), 1, &failures);
-        check_exact(test_case, "argument_not_call_in_exact_caller",
-                    call_count_exact(result, caller_qn, "watched"), 0, &failures);
-        check_exact(test_case, "callee_not_usage_in_exact_caller",
-                    value_usage_count_exact(result, caller_qn, callee_reference), 0, &failures);
         check_exact(test_case, "total_calls", result->calls.count, 1, &failures);
     }
     return finish_case(result, failures);
@@ -562,17 +443,6 @@ static const char CPP_DELETE_COLLISION_SOURCE[] = "struct Value { ~Value() {} };
                                                   "void victim() {}\n"
                                                   "void run(Value* victim) { delete victim; }\n";
 
-static const char JAVA_METHOD_REFERENCE_SOURCE[] = "interface Task { void invoke(); }\n"
-                                                   "class Sample {\n"
-                                                   "  void handler() {}\n"
-                                                   "  void accept(Task callback) {}\n"
-                                                   "  void run() { accept(this::handler); }\n"
-                                                   "}\n";
-
-static const char KOTLIN_CALLABLE_REFERENCE_SOURCE[] = "fun handler() {}\n"
-                                                       "fun accept(callback: () -> Unit) {}\n"
-                                                       "fun run() { accept(::handler) }\n";
-
 static const char CSHARP_METHOD_GROUP_SOURCE[] = "delegate void Task();\n"
                                                  "class Sample {\n"
                                                  "  static void handler() {}\n"
@@ -588,285 +458,36 @@ static const char RUST_FUNCTION_ITEM_SOURCE[] = "fn handler() {}\n"
                                                 "fn accept(_callback: fn()) {}\n"
                                                 "fn run() { accept(handler); }\n";
 
-static const char OBJECTSCRIPT_CLASS_METHOD_SOURCE[] =
-    "Class Sample.Behavior Extends %RegisteredObject\n"
-    "{\n"
-    "Method run(watched As %String) As %Status\n"
-    "{\n"
-    "    Do ##class(Sample.Target).accept(watched)\n"
-    "    Quit\n"
-    "}\n"
-    "}\n";
-
-static const char OBJECTSCRIPT_METHOD_SOURCE[] =
-    "Class Sample.Behavior Extends %RegisteredObject\n"
-    "{\n"
-    "Method run(target As Sample.Target, watched As %String) As %Status\n"
-    "{\n"
-    "    Do target.accept(watched)\n"
-    "    Quit\n"
-    "}\n"
-    "}\n";
-
-static const char OBJECTSCRIPT_RELATIVE_DOT_METHOD_SOURCE[] =
-    "Class Sample.Behavior Extends %RegisteredObject\n"
-    "{\n"
-    "Method accept(value As %String) As %Status\n"
-    "{\n"
-    "    Quit\n"
-    "}\n"
-    "Method run(watched As %String) As %Status\n"
-    "{\n"
-    "    Do ..accept(watched)\n"
-    "    Quit\n"
-    "}\n"
-    "}\n";
-
-static const char OBJECTSCRIPT_MACRO_SOURCE[] = "Class Sample.Behavior Extends %RegisteredObject\n"
-                                                "{\n"
-                                                "Method run(watched As %Status) As %Status\n"
-                                                "{\n"
-                                                "    Quit $$$ISERR(watched)\n"
-                                                "}\n"
-                                                "}\n";
-
-static const char OBJECTSCRIPT_EXTRINSIC_SOURCE[] = "run(watched)\n"
-                                                    "    Quit $$accept(watched)\n"
-                                                    "accept(value)\n"
-                                                    "    Quit value\n";
-
-static const char OBJECTSCRIPT_ROUTINE_TAG_SOURCE[] = "run(watched)\n"
-                                                      "    Do accept(watched)\n"
-                                                      "    Quit\n"
-                                                      "accept(value)\n"
-                                                      "    Quit value\n";
-
-static const char SCALA_INFIX_SOURCE[] = "class Box {\n"
-                                         "  def merge(other: Box): Box = this\n"
-                                         "}\n"
-                                         "object Sample {\n"
-                                         "  def run(lhs: Box, rhs: Box): Box = lhs merge rhs\n"
-                                         "}\n";
-
-static const char ELIXIR_BINARY_SOURCE[] = "defmodule Sample do\n"
-                                           "  def run(watched), do: watched + 1\n"
-                                           "end\n";
-
-static const char PUPPET_RESOURCE_SOURCE[] = "$watched = 'ready'\n"
-                                             "notify { 'call-node-behavior':\n"
-                                             "  message => $watched,\n"
-                                             "}\n";
-
-#define DEFINE_CPP_CUDA_BEHAVIOR_TESTS(name, source_value, ast_value, runner, reason_value) \
+#define DEFINE_CPP_BEHAVIOR_TEST(name, source_value, ast_value, runner, reason_value) \
     TEST(repro_call_node_behavior_cpp_##name) {                                             \
         static const BehaviorCase test_case = {"cpp/" #name, CBM_LANG_CPP, "behavior.cpp",  \
                                                source_value, ast_value,    reason_value};   \
         return runner(&test_case);                                                          \
-    }                                                                                       \
-    TEST(repro_call_node_behavior_cuda_##name) {                                            \
-        static const BehaviorCase test_case = {"cuda/" #name, CBM_LANG_CUDA, "behavior.cu", \
-                                               source_value,  ast_value,     reason_value}; \
-        return runner(&test_case);                                                          \
     }
 
-DEFINE_CPP_CUDA_BEHAVIOR_TESTS(
+DEFINE_CPP_BEHAVIOR_TEST(
     binary, CPP_BINARY_SOURCE, "binary_expression", run_binary_behavior,
     "binary operator call exists, but operands remain independently visible usages")
-DEFINE_CPP_CUDA_BEHAVIOR_TESTS(
+DEFINE_CPP_BEHAVIOR_TEST(
     subscript, CPP_SUBSCRIPT_SOURCE, "subscript_expression", run_subscript_behavior,
     "subscript operator needs one synthetic call without consuming receiver or index usages")
-DEFINE_CPP_CUDA_BEHAVIOR_TESTS(
+DEFINE_CPP_BEHAVIOR_TEST(
     unary, CPP_UNARY_SOURCE, "unary_expression", run_unary_behavior,
     "unary overload needs its exact synthetic operator name and operand usage")
-DEFINE_CPP_CUDA_BEHAVIOR_TESTS(
+DEFINE_CPP_BEHAVIOR_TEST(
     update, CPP_UPDATE_SOURCE, "update_expression", run_update_behavior,
     "update overload needs one operator++ call while retaining its operand usage")
-DEFINE_CPP_CUDA_BEHAVIOR_TESTS(
+DEFINE_CPP_BEHAVIOR_TEST(
     delete, CPP_DELETE_SOURCE, "delete_expression", run_delete_behavior,
     "delete keeps an exact-span semantic candidate plus the independent operand usage")
-DEFINE_CPP_CUDA_BEHAVIOR_TESTS(
+DEFINE_CPP_BEHAVIOR_TEST(
     field, CPP_FIELD_SOURCE, "field_expression", run_field_behavior,
     "ordinary member access is a callee wrapper, not a call, and both names are usages")
-DEFINE_CPP_CUDA_BEHAVIOR_TESTS(
+DEFINE_CPP_BEHAVIOR_TEST(
     overloaded_arrow, CPP_ARROW_SOURCE, "field_expression", run_arrow_behavior,
     "overloaded operator-> is an actual invocation while receiver and member remain usages")
 
-#undef DEFINE_CPP_CUDA_BEHAVIOR_TESTS
-
-TEST(repro_call_node_behavior_objectscript_udl_class_method_call) {
-    static const BehaviorCase test_case = {
-        "objectscript-udl/class-method-call",
-        CBM_LANG_OBJECTSCRIPT_UDL,
-        "Behavior.cls",
-        OBJECTSCRIPT_CLASS_METHOD_SOURCE,
-        "class_method_call",
-        "##class(Sample.Target).accept(watched) has one exact class-method callee while its "
-        "argument remains a value usage"};
-    return run_objectscript_call_behavior(&test_case, "repro.Behavior.Sample.Behavior.run",
-                                          "Sample.Target.accept", "accept", NULL);
-}
-
-TEST(repro_call_node_behavior_objectscript_udl_method_call) {
-    static const BehaviorCase test_case = {
-        "objectscript-udl/method-call",
-        CBM_LANG_OBJECTSCRIPT_UDL,
-        "Behavior.cls",
-        OBJECTSCRIPT_METHOD_SOURCE,
-        "do_parameter",
-        "a typed ObjectScript receiver resolves one exact instance-method call without "
-        "consuming its argument usage"};
-    return run_objectscript_call_behavior(&test_case, "repro.Behavior.Sample.Behavior.run",
-                                          "Sample.Target.accept", "accept", NULL);
-}
-
-TEST(repro_call_node_behavior_objectscript_udl_relative_dot_method) {
-    static const BehaviorCase test_case = {
-        "objectscript-udl/relative-dot-method",
-        CBM_LANG_OBJECTSCRIPT_UDL,
-        "Behavior.cls",
-        OBJECTSCRIPT_RELATIVE_DOT_METHOD_SOURCE,
-        "relative_dot_method",
-        "..accept(watched) resolves against the exact enclosing class while watched remains a "
-        "value usage"};
-    return run_objectscript_call_behavior(&test_case, "repro.Behavior.Sample.Behavior.run",
-                                          "repro.Behavior.Sample.Behavior.accept", "accept", NULL);
-}
-
-TEST(repro_call_node_behavior_objectscript_udl_macro) {
-    static const BehaviorCase test_case = {
-        "objectscript-udl/macro",
-        CBM_LANG_OBJECTSCRIPT_UDL,
-        "Behavior.cls",
-        OBJECTSCRIPT_MACRO_SOURCE,
-        "macro",
-        "the system $$$ISERR(watched) macro maps to %SYSTEM.Status.IsError while watched "
-        "remains a value usage"};
-    CBMMacroTable *macro_table = calloc(1, sizeof(*macro_table));
-    ASSERT_NOT_NULL(macro_table);
-    cbm_macro_table_init_system(macro_table);
-    int status = run_objectscript_call_behavior(&test_case, "repro.Behavior.Sample.Behavior.run",
-                                                "%SYSTEM.Status.IsError", "ISERR", macro_table);
-    cbm_macro_table_free(macro_table);
-    return status;
-}
-
-TEST(repro_call_node_behavior_objectscript_routine_extrinsic_function) {
-    static const BehaviorCase test_case = {
-        "objectscript-routine/extrinsic-function",
-        CBM_LANG_OBJECTSCRIPT_ROUTINE,
-        "Behavior.mac",
-        OBJECTSCRIPT_EXTRINSIC_SOURCE,
-        "extrinsic_function",
-        "$$accept(watched) belongs to the exact run tag and retains watched as its argument "
-        "usage"};
-    return run_objectscript_call_behavior(&test_case, "repro.Behavior.run", "accept", "accept",
-                                          NULL);
-}
-
-TEST(repro_call_node_behavior_objectscript_routine_tag_call) {
-    static const BehaviorCase test_case = {
-        "objectscript-routine/routine-tag-call",
-        CBM_LANG_OBJECTSCRIPT_ROUTINE,
-        "Behavior.mac",
-        OBJECTSCRIPT_ROUTINE_TAG_SOURCE,
-        "routine_tag_call",
-        "Do accept(watched) belongs to the exact run tag and retains watched as its argument "
-        "usage"};
-    return run_objectscript_call_behavior(&test_case, "repro.Behavior.run", "accept", "accept",
-                                          NULL);
-}
-
-TEST(repro_call_node_behavior_scala_user_infix) {
-    static const BehaviorCase test_case = {
-        "scala/user-infix",
-        CBM_LANG_SCALA,
-        "Behavior.scala",
-        SCALA_INFIX_SOURCE,
-        "infix_expression",
-        "user-defined infix merge is the callee while lhs and rhs remain value usages"};
-    int failures = 0;
-    CBMFileResult *result = NULL;
-    if (begin_routine_case(&test_case, &result, &failures)) {
-        check_exact(&test_case, "merge_call_in_run", call_count_in_routine(result, "run", "merge"),
-                    1, &failures);
-        check_exact(&test_case, "lhs_usage_in_run", usage_count_in_routine(result, "run", "lhs"), 1,
-                    &failures);
-        check_exact(&test_case, "rhs_usage_in_run", usage_count_in_routine(result, "run", "rhs"), 1,
-                    &failures);
-        check_exact(&test_case, "lhs_not_call_in_run", call_count_in_routine(result, "run", "lhs"),
-                    0, &failures);
-        check_exact(&test_case, "rhs_not_call_in_run", call_count_in_routine(result, "run", "rhs"),
-                    0, &failures);
-        check_exact(&test_case, "total_calls", result->calls.count, 1, &failures);
-    }
-    return finish_case(result, failures);
-}
-
-TEST(repro_call_node_behavior_elixir_binary_plus) {
-    static const BehaviorCase test_case = {
-        "elixir/binary-plus",
-        CBM_LANG_ELIXIR,
-        "behavior.ex",
-        ELIXIR_BINARY_SOURCE,
-        "binary_operator",
-        "binary + belongs to the operator callee, not to its watched operand"};
-    int failures = 0;
-    CBMFileResult *result = NULL;
-    if (begin_routine_case(&test_case, &result, &failures)) {
-        check_exact(&test_case, "plus_call_in_run", call_count_in_routine(result, "run", "+"), 1,
-                    &failures);
-        check_exact(&test_case, "operand_usage_in_run",
-                    usage_count_in_routine(result, "run", "watched"), 1, &failures);
-        check_exact(&test_case, "operand_not_call_in_run",
-                    call_count_in_routine(result, "run", "watched"), 0, &failures);
-        check_exact(&test_case, "total_calls", result->calls.count, 1, &failures);
-    }
-    return finish_case(result, failures);
-}
-
-TEST(repro_call_node_behavior_puppet_resource_ownership) {
-    static const BehaviorCase test_case = {
-        "puppet/resource",
-        CBM_LANG_PUPPET,
-        "behavior.pp",
-        PUPPET_RESOURCE_SOURCE,
-        "resource_declaration",
-        "resource declarations are Puppet DSL ownership and must not fabricate generic calls"};
-    int failures = 0;
-    check_exact_ast_kind(&test_case, &failures);
-    CBMFileResult *result = extract_case(&test_case, &failures);
-    if (result) {
-        const char *module_qn = checked_module_qn(&test_case, result, &failures);
-        check_exact(&test_case, "resource_value_usage_in_module",
-                    usage_count_exact(result, module_qn, "$watched"), 1, &failures);
-        check_exact(&test_case, "variable_not_call_in_module",
-                    call_count_exact(result, module_qn, "$watched"), 0, &failures);
-        check_exact(&test_case, "total_calls", result->calls.count, 0, &failures);
-    }
-    return finish_case(result, failures);
-}
-
-TEST(repro_call_node_behavior_java_method_reference_value) {
-    static const BehaviorCase test_case = {
-        "java/method-reference-value",
-        CBM_LANG_JAVA,
-        "Behavior.java",
-        JAVA_METHOD_REFERENCE_SOURCE,
-        "method_reference",
-        "a Java method reference is a value, not an invocation at the reference site"};
-    return run_callable_value_behavior(&test_case, 1, 1);
-}
-
-TEST(repro_call_node_behavior_kotlin_callable_reference_value) {
-    static const BehaviorCase test_case = {
-        "kotlin/callable-reference-value",
-        CBM_LANG_KOTLIN,
-        "Behavior.kt",
-        KOTLIN_CALLABLE_REFERENCE_SOURCE,
-        "callable_reference",
-        "a Kotlin callable reference is a value, not an invocation at the reference site"};
-    return run_callable_value_behavior(&test_case, 0, 1);
-}
+#undef DEFINE_CPP_BEHAVIOR_TEST
 
 TEST(repro_call_node_behavior_csharp_method_group_value) {
     static const BehaviorCase test_case = {
@@ -876,7 +497,7 @@ TEST(repro_call_node_behavior_csharp_method_group_value) {
         CSHARP_METHOD_GROUP_SOURCE,
         "invocation_expression",
         "a C# method group passed as an argument is a value, not a handler invocation"};
-    return run_callable_value_behavior(&test_case, 0, 1);
+    return run_callable_value_behavior(&test_case);
 }
 
 TEST(repro_call_node_behavior_cpp_function_value) {
@@ -887,7 +508,7 @@ TEST(repro_call_node_behavior_cpp_function_value) {
         CPP_FUNCTION_VALUE_SOURCE,
         "call_expression",
         "a C++ function value passed as an argument is referenced but not invoked"};
-    return run_callable_value_behavior(&test_case, 0, 1);
+    return run_callable_value_behavior(&test_case);
 }
 
 TEST(repro_call_node_behavior_rust_function_item_value) {
@@ -898,7 +519,7 @@ TEST(repro_call_node_behavior_rust_function_item_value) {
         RUST_FUNCTION_ITEM_SOURCE,
         "call_expression",
         "a Rust function item passed as an argument is referenced but not invoked"};
-    return run_callable_value_behavior(&test_case, 0, 1);
+    return run_callable_value_behavior(&test_case);
 }
 
 TEST(repro_call_node_behavior_cpp_delete_name_collision) {
@@ -935,19 +556,6 @@ TEST(repro_call_node_behavior_cpp_delete_name_collision) {
     return finish_case(result, failures);
 }
 
-enum {
-    CPP_BEHAVIOR_COUNT = 9,
-    CUDA_BEHAVIOR_COUNT = 7,
-    OTHER_BEHAVIOR_COUNT = 7,
-    OBJECTSCRIPT_BEHAVIOR_COUNT = 6,
-    CALL_NODE_BEHAVIOR_COUNT = CPP_BEHAVIOR_COUNT + CUDA_BEHAVIOR_COUNT + OTHER_BEHAVIOR_COUNT +
-                               OBJECTSCRIPT_BEHAVIOR_COUNT,
-};
-
-_Static_assert(CALL_NODE_BEHAVIOR_COUNT == 29,
-               "call-node behavior suite must retain 23 contracts and add 6 ObjectScript "
-               "call-role guards");
-
 SUITE(repro_call_node_behaviors) {
     RUN_TEST(repro_call_node_behavior_cpp_binary);
     RUN_TEST(repro_call_node_behavior_cpp_subscript);
@@ -959,26 +567,6 @@ SUITE(repro_call_node_behaviors) {
     RUN_TEST(repro_call_node_behavior_cpp_function_value);
     RUN_TEST(repro_call_node_behavior_cpp_delete_name_collision);
 
-    RUN_TEST(repro_call_node_behavior_cuda_binary);
-    RUN_TEST(repro_call_node_behavior_cuda_subscript);
-    RUN_TEST(repro_call_node_behavior_cuda_unary);
-    RUN_TEST(repro_call_node_behavior_cuda_update);
-    RUN_TEST(repro_call_node_behavior_cuda_delete);
-    RUN_TEST(repro_call_node_behavior_cuda_field);
-    RUN_TEST(repro_call_node_behavior_cuda_overloaded_arrow);
-
-    RUN_TEST(repro_call_node_behavior_objectscript_udl_class_method_call);
-    RUN_TEST(repro_call_node_behavior_objectscript_udl_method_call);
-    RUN_TEST(repro_call_node_behavior_objectscript_udl_relative_dot_method);
-    RUN_TEST(repro_call_node_behavior_objectscript_udl_macro);
-    RUN_TEST(repro_call_node_behavior_objectscript_routine_extrinsic_function);
-    RUN_TEST(repro_call_node_behavior_objectscript_routine_tag_call);
-
-    RUN_TEST(repro_call_node_behavior_scala_user_infix);
-    RUN_TEST(repro_call_node_behavior_elixir_binary_plus);
-    RUN_TEST(repro_call_node_behavior_puppet_resource_ownership);
-    RUN_TEST(repro_call_node_behavior_java_method_reference_value);
-    RUN_TEST(repro_call_node_behavior_kotlin_callable_reference_value);
     RUN_TEST(repro_call_node_behavior_csharp_method_group_value);
     RUN_TEST(repro_call_node_behavior_rust_function_item_value);
 }

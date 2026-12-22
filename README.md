@@ -17,6 +17,9 @@ build.bat
 
 The result is `build\release\codebase-memory-mcp.exe`, a single file without dependencies.
 
+`build.bat test` builds and runs the tests; `build.bat test mcp watcher` runs only these suites, or single tests, with all
+their output. `git` must be on `PATH`.
+
 ## Use
 
 Index a project once, then ask:

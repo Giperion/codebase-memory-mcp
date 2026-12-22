@@ -36,11 +36,30 @@ set_source_files_properties(vendored/sqlite3/sqlite3.c PROPERTIES COMPILE_DEFINI
 file(GLOB CORE CONFIGURE_DEPENDS src/cli/*.c src/discover/*.c src/foundation/*.c src/git/*.c src/graph_buffer/*.c
   src/mcp/*.c src/pipeline/*.c src/store/*.c src/watcher/*.c ${X}/*.c)
 list(FILTER CORE EXCLUDE REGEX "/(ts_runtime|grammar_[a-z_]+)\\.c$")
-add_library(core STATIC ${CORE} ${X}/preprocessor.cpp)
-target_include_directories(core PUBLIC src ${X} ${X}/vendored ${X}/vendored/ts_runtime/src)
-target_link_libraries(core PUBLIC vendored ws2_32 psapi shell32 advapi32 bcrypt)
-target_compile_options(core PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare)
+list(APPEND CORE ${X}/preprocessor.cpp)
+
+function(add_core NAME)
+  add_library(${NAME} STATIC ${ARGN} ${CORE})
+  target_include_directories(${NAME} PUBLIC src ${X} ${X}/vendored ${X}/vendored/ts_runtime/src)
+  target_link_libraries(${NAME} PUBLIC vendored ws2_32 psapi shell32 advapi32 bcrypt)
+  target_compile_options(${NAME} PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare)
+endfunction()
+add_core(core)
 
 add_executable(codebase-memory-mcp src/main.c)
 target_link_libraries(codebase-memory-mcp PRIVATE mimalloc core)
 target_link_options(codebase-memory-mcp PRIVATE LINKER:/STACK:8388608)
+
+# --- tests: "build.bat test" ---------------------------------------------------
+# They need a second copy of our code, compiled with the test hooks.
+add_core(core_tests EXCLUDE_FROM_ALL)
+target_compile_definitions(core_tests PUBLIC CBM_ENABLE_TEST_SEAMS=1 CBM_INCREMENTAL_TEST_API=1
+  CBM_CALL_REFERENCE_LOOKUP_TEST_API=1 CBM_MEM_TEST_API=1)
+
+file(GLOB TESTS CONFIGURE_DEPENDS tests/*.c tests/repro/*.c)
+add_executable(tests EXCLUDE_FROM_ALL ${TESTS})
+target_include_directories(tests PRIVATE tests tests/repro)
+target_link_libraries(tests PRIVATE mimalloc core_tests)
+target_compile_options(tests PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare)
+target_link_options(tests PRIVATE LINKER:/STACK:8388608)
+add_dependencies(tests codebase-memory-mcp) # test_exe.c runs it

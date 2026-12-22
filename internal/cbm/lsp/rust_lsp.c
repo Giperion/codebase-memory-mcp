@@ -43,6 +43,13 @@
 
 /* Forward declarations for early callers in the file. */
 static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node);
+
+/* One limit for the functions of this file that call themselves once per level of the
+ * syntax tree; their frames take up to 1 KB of a worker's 8 MB stack. Calls nested
+ * deeper keep their name but get no typed target. Without it one generated file with
+ * thousands of nested expressions overflowed the stack and ended the whole index. */
+#define RUST_MAX_RECURSION 4096
+
 static void rust_emit_resolved_call(RustLSPContext *ctx, const char *callee_qn,
                                     const char *strategy, float confidence);
 static void rust_inject_syn_call(RustLSPContext *ctx, const char *callee_qn);
@@ -825,7 +832,18 @@ static const char *resolve_path_to_type_qn(RustLSPContext *ctx, const char *path
     return qn; /* may not be registered yet but caller can still wrap as NAMED */
 }
 
+static const CBMType *rust_parse_type_node_inner(RustLSPContext *ctx, TSNode node);
+
 const CBMType *rust_parse_type_node(RustLSPContext *ctx, TSNode node) {
+    if (ctx->recursion_depth >= RUST_MAX_RECURSION)
+        return cbm_type_unknown();
+    ctx->recursion_depth++;
+    const CBMType *type = rust_parse_type_node_inner(ctx, node);
+    ctx->recursion_depth--;
+    return type;
+}
+
+static const CBMType *rust_parse_type_node_inner(RustLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node)) {
         return cbm_type_unknown();
     }
@@ -1377,7 +1395,18 @@ static const CBMType *rust_eval_literal_type(RustLSPContext *ctx, const char *ki
 static const CBMType *rust_eval_member_access(RustLSPContext *ctx, const CBMType *recv,
                                               const char *member);
 
+static const CBMType *rust_eval_expr_type_inner(RustLSPContext *ctx, TSNode node);
+
 const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
+    if (ctx->recursion_depth >= RUST_MAX_RECURSION)
+        return cbm_type_unknown();
+    ctx->recursion_depth++;
+    const CBMType *type = rust_eval_expr_type_inner(ctx, node);
+    ctx->recursion_depth--;
+    return type;
+}
+
+static const CBMType *rust_eval_expr_type_inner(RustLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node)) {
         return cbm_type_unknown();
     }
@@ -3709,7 +3738,17 @@ static void rust_resolve_macro_arg_exprs(RustLSPContext *ctx, TSNode invocation,
 /* Recursively bind every identifier inside a pattern node to the given
  * fallback type. Handles tuple_pattern, struct_pattern, tuple_struct_pattern,
  * ref_pattern, mut_pattern, captured_pattern, identifier. */
+static void rust_bind_pattern_inner(RustLSPContext *ctx, TSNode pattern, const CBMType *type);
+
 static void rust_bind_pattern(RustLSPContext *ctx, TSNode pattern, const CBMType *type) {
+    if (ctx->recursion_depth >= RUST_MAX_RECURSION)
+        return;
+    ctx->recursion_depth++;
+    rust_bind_pattern_inner(ctx, pattern, type);
+    ctx->recursion_depth--;
+}
+
+static void rust_bind_pattern_inner(RustLSPContext *ctx, TSNode pattern, const CBMType *type) {
     if (ts_node_is_null(pattern))
         return;
     const char *kind = ts_node_type(pattern);
@@ -4734,9 +4773,17 @@ static void rust_resolve_call_expression(RustLSPContext *ctx, TSNode node) {
 /* Walk every node in a function body, recording calls and refining scope
  * for control-flow constructs that bind variables. */
 #define CBM_RUST_EVAL_STEP_CAP 200000 /* per-file budget */
+static void rust_resolve_calls_in_node_inner(RustLSPContext *ctx, TSNode node);
+
 static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
-    if (ts_node_is_null(node))
+    if (ts_node_is_null(node) || ctx->recursion_depth >= RUST_MAX_RECURSION)
         return;
+    ctx->recursion_depth++;
+    rust_resolve_calls_in_node_inner(ctx, node);
+    ctx->recursion_depth--;
+}
+
+static void rust_resolve_calls_in_node_inner(RustLSPContext *ctx, TSNode node) {
     /* Pathological-input guard: bail out once we've spent too many
      * eval steps on this file. Prevents hangs on adversarial input. */
     if (ctx->eval_step_count > CBM_RUST_EVAL_STEP_CAP)

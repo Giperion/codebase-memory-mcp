@@ -1,7 +1,7 @@
 /*
  * test_rust_lsp.c — Tests for Rust LSP type-aware call resolution.
  *
- * Categories (mirrors test_go_lsp.c, adapted for Rust idioms):
+ * Categories:
  *   - Free function calls
  *   - Struct + impl method dispatch (inherent)
  *   - Trait dispatch with single-impl preference
@@ -12,10 +12,6 @@
  *   - Macros: vec!, format!, println!, dbg!, vec![foo()] inner calls
  *   - Stdlib: HashMap.insert/get, String.push_str, Iterator chains
  *   - Cross-file: cbm_run_rust_lsp_cross resolves project + stdlib defs
- *
- * The test harness reuses test_framework.h's pass/fail counters and
- * RUN_TEST macro from test_main.c. The whole suite is wired by
- * `suite_rust_lsp` at the bottom; test_main.c registers it via RUN_SUITE.
  */
 #include "test_framework.h"
 #include "foundation/arena.h"
@@ -889,7 +885,7 @@ TEST(rustlsp_shared_registry_macro_hidden_call_has_carrier) {
                           result.resolved_calls.items[resolved].site_start_byte == expected_start &&
                           result.resolved_calls.items[resolved].site_end_byte == expected_end;
     const CBMResolvedCall *joined =
-        carrier ? cbm_pipeline_find_lsp_resolution(&result.resolved_calls, carrier, false) : NULL;
+        carrier ? cbm_pipeline_find_lsp_resolution(&result.resolved_calls, carrier) : NULL;
     bool joined_target =
         joined && joined->callee_qn && strcmp(joined->callee_qn, "test.lib.render") == 0;
 
@@ -990,7 +986,7 @@ TEST(rustlsp_shared_dispatch_merges_existing_exact_occurrence) {
     }
     const CBMResolvedCall *joined =
         render_carrier
-            ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, render_carrier, false)
+            ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, render_carrier)
             : NULL;
     bool exact_join = render_carrier && render_carrier->requires_lsp_resolution && joined &&
                       joined->callee_qn && strcmp(joined->callee_qn, "test.lib.render") == 0;
@@ -1063,7 +1059,7 @@ TEST(rustlsp_scratch_cross_macro_carrier_survives_copy) {
                   carrier->requires_lsp_resolution && carrier->site_start_byte == expected_start &&
                   carrier->site_end_byte == expected_end;
     const CBMResolvedCall *joined =
-        carrier ? cbm_pipeline_find_lsp_resolution(&result.resolved_calls, carrier, false) : NULL;
+        carrier ? cbm_pipeline_find_lsp_resolution(&result.resolved_calls, carrier) : NULL;
     bool joined_target =
         joined && joined->callee_qn && strcmp(joined->callee_qn, "test.lib.render") == 0;
 
@@ -1121,9 +1117,9 @@ TEST(rustlsp_macro_same_leaf_carriers_are_occurrence_exact) {
             b_call = call;
     }
     const CBMResolvedCall *a_hit =
-        a_call ? cbm_pipeline_find_lsp_resolution(&result.resolved_calls, a_call, false) : NULL;
+        a_call ? cbm_pipeline_find_lsp_resolution(&result.resolved_calls, a_call) : NULL;
     const CBMResolvedCall *b_hit =
-        b_call ? cbm_pipeline_find_lsp_resolution(&result.resolved_calls, b_call, false) : NULL;
+        b_call ? cbm_pipeline_find_lsp_resolution(&result.resolved_calls, b_call) : NULL;
     bool a_exact = a_call && a_call->requires_lsp_resolution &&
                    a_call->site_end_byte == a_start + strlen("a::render()") && a_hit &&
                    a_hit->callee_qn && strcmp(a_hit->callee_qn, "test.a.render") == 0;
@@ -1171,10 +1167,10 @@ TEST(rustlsp_operator_carriers_are_occurrence_exact) {
             beta_call = call;
     }
     const CBMResolvedCall *alpha_hit =
-        alpha_call ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, alpha_call, false)
+        alpha_call ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, alpha_call)
                    : NULL;
     const CBMResolvedCall *beta_hit =
-        beta_call ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, beta_call, false)
+        beta_call ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, beta_call)
                   : NULL;
     bool alpha_exact = alpha_call && alpha_call->requires_lsp_resolution &&
                        alpha_call->site_end_byte == alpha_start + strlen("a + b") && alpha_hit &&
@@ -1217,7 +1213,7 @@ TEST(rustlsp_macro_operator_has_one_exact_carrier) {
         carrier = call;
     }
     const CBMResolvedCall *hit =
-        carrier ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, carrier, false) : NULL;
+        carrier ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, carrier) : NULL;
     bool exact = carrier && carrier->requires_lsp_resolution && carrier->site_start_byte == start &&
                  carrier->site_end_byte == start + strlen("a + b") && hit && hit->callee_qn &&
                  strstr(hit->callee_qn, "Alpha.add");
@@ -1316,10 +1312,10 @@ TEST(rustlsp_known_std_macro_carriers_join_exact_sites) {
         }
     }
     const CBMResolvedCall *first_join =
-        first_call ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, first_call, false)
+        first_call ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, first_call)
                    : NULL;
     const CBMResolvedCall *second_join =
-        second_call ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, second_call, false)
+        second_call ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, second_call)
                     : NULL;
     const bool first_exact = first_call && first_call->requires_lsp_resolution && first_join &&
                              first_join->site_start_byte == first_start &&
@@ -1507,10 +1503,10 @@ TEST(rustlsp_ordinary_same_leaf_calls_join_by_exact_site) {
         calls[1] = tmp;
     }
     const CBMResolvedCall *alpha_hit =
-        calls[0] ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[0], false)
+        calls[0] ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[0])
                  : NULL;
     const CBMResolvedCall *beta_hit =
-        calls[1] ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[1], false)
+        calls[1] ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[1])
                  : NULL;
     bool alpha_exact = alpha_hit && alpha_hit->callee_qn &&
                        strstr(alpha_hit->callee_qn, "Alpha.render") &&
@@ -6494,7 +6490,6 @@ TEST(rustlsp_followup_a6_assoc_type_one_hop) {
  *      precisely; the strict ones prove the upgrades happened. */
 
 #include "lsp/rust_cargo.h"
-#include "lsp/rust_rustdoc.h"
 
 /* Registry hash lookup — proven by build perf, plus a sanity test that
  * lookups still find the right entries after finalize. */
@@ -7213,7 +7208,7 @@ TEST(rustlsp_partial_hm_tuple_return) {
     cbm_free_result(r); PASS();
 }
 
-/* ── EXTRA battery — Cargo wiring, proc-macro attrs, rustdoc JSON ── */
+/* ── EXTRA battery — Cargo wiring, proc-macro attrs ── */
 
 /* A3 wiring: with a manifest, workspace member paths route through
  * the canonical `<member>.<tail>` form. */
@@ -7473,90 +7468,9 @@ TEST(rustlsp_proc_macro_match_requires_exact_attribute_path) {
     PASS();
 }
 
-/* Option A: rustdoc JSON ingestion. */
-TEST(rustlsp_extra_rustdoc_ingest_basic_function) {
-    CBMArena a; cbm_arena_init(&a);
-    CBMTypeRegistry reg;
-    cbm_registry_init(&reg, &a);
-    const char* json =
-        "{\n"
-        "  \"format_version\": 28,\n"
-        "  \"root\": \"0:0\",\n"
-        "  \"index\": {\n"
-        "    \"0:1\": {\n"
-        "      \"name\": \"hello\",\n"
-        "      \"visibility\": \"public\",\n"
-        "      \"inner\": {\n"
-        "        \"function\": {\n"
-        "          \"decl\": { \"output\": { \"primitive\": \"i32\" } },\n"
-        "          \"header\": {}\n"
-        "        }\n"
-        "      }\n"
-        "    }\n"
-        "  },\n"
-        "  \"paths\": {\n"
-        "    \"0:1\": { \"path\": [\"my_crate\", \"hello\"], \"kind\": \"function\" }\n"
-        "  }\n"
-        "}\n";
-    int n = cbm_rust_rustdoc_ingest(&reg, &a, json, (int)strlen(json), "my_crate");
-    ASSERT_GTE(n, 1);
-    /* hello should be findable. */
-    const CBMRegisteredFunc* f = cbm_registry_lookup_func(&reg, "my_crate.hello");
-    ASSERT_NOT_NULL(f);
-    cbm_arena_destroy(&a);
-    PASS();
-}
-
-TEST(rustlsp_extra_rustdoc_ingest_struct_and_trait) {
-    CBMArena a; cbm_arena_init(&a);
-    CBMTypeRegistry reg;
-    cbm_registry_init(&reg, &a);
-    const char* json =
-        "{\n"
-        "  \"format_version\": 28,\n"
-        "  \"index\": {\n"
-        "    \"0:1\": { \"name\": \"Foo\", \"inner\": { \"struct\": {} } },\n"
-        "    \"0:2\": { \"name\": \"Bar\", \"inner\": { \"trait\": {} } }\n"
-        "  },\n"
-        "  \"paths\": {\n"
-        "    \"0:1\": { \"path\": [\"my_crate\", \"Foo\"], \"kind\": \"struct\" },\n"
-        "    \"0:2\": { \"path\": [\"my_crate\", \"Bar\"], \"kind\": \"trait\" }\n"
-        "  }\n"
-        "}\n";
-    int n = cbm_rust_rustdoc_ingest(&reg, &a, json, (int)strlen(json), "my_crate");
-    ASSERT_GTE(n, 2);
-    const CBMRegisteredType* foo = cbm_registry_lookup_type(&reg, "my_crate.Foo");
-    ASSERT_NOT_NULL(foo);
-    const CBMRegisteredType* bar = cbm_registry_lookup_type(&reg, "my_crate.Bar");
-    ASSERT_NOT_NULL(bar);
-    ASSERT_EQ(true, bar->is_interface);
-    cbm_arena_destroy(&a);
-    PASS();
-}
-
-TEST(rustlsp_extra_rustdoc_handles_malformed) {
-    CBMArena a; cbm_arena_init(&a);
-    CBMTypeRegistry reg;
-    cbm_registry_init(&reg, &a);
-    /* Empty JSON object — should not crash, should ingest 0 items. */
-    int n = cbm_rust_rustdoc_ingest(&reg, &a, "{}", 2, "x");
-    ASSERT_EQ(0, n);
-    /* Truly broken — also should not crash. */
-    int n2 = cbm_rust_rustdoc_ingest(&reg, &a, "not json", 8, "x");
-    ASSERT_EQ(0, n2);
-    cbm_arena_destroy(&a);
-    PASS();
-}
-
 /* ── C: real-world idiom corpus (compressed) ──────────────── */
 /*
- * RUST_LSP_FOLLOWUP §C asks for a real-corpus harness. The shell
- * helper `scripts/test-rust-corpus.sh` handles full crate clones. The
- * fixture below is the unit-test counterpart — a single source blob
- * that re-creates the most-frequent idioms found in clap / serde /
- * tokio / anyhow / ripgrep in one extract call, so we have ASan + UBSan
- * coverage on the call-attribution path even when the full clone isn't
- * available.
+ * The most frequent idioms of clap, serde, tokio, anyhow and ripgrep in one source.
  */
 TEST(rustlsp_followup_c_real_world_idioms) {
     CBMFileResult *r = extract_rust(
@@ -7664,7 +7578,7 @@ TEST(rustlsp_followup_b_pathological_no_hang) {
     cbm_free_result(r); PASS();
 }
 
-void suite_rust_lsp(void) {
+SUITE(rust_lsp) {
     /* Free function dispatch */
     RUN_TEST(rustlsp_free_function_call);
     RUN_TEST(rustlsp_two_free_functions);
@@ -8259,7 +8173,7 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_followup_a6_blanket_impl_method);
     RUN_TEST(rustlsp_followup_a6_assoc_type_one_hop);
 
-    /* EXTRA: Cargo manifest wiring, proc-macro attrs, rustdoc JSON */
+    /* EXTRA: Cargo manifest wiring, proc-macro attrs */
     RUN_TEST(rustlsp_extra_cargo_wires_workspace_member);
     RUN_TEST(rustlsp_extra_cargo_wires_external_dep);
     RUN_TEST(rustlsp_external_trait_ufcs_requires_trait_leaf);
@@ -8269,9 +8183,6 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_extra_proc_macro_tracing_instrument);
     RUN_TEST(rustlsp_extra_proc_macro_unknown_attr_no_false_edge);
     RUN_TEST(rustlsp_proc_macro_match_requires_exact_attribute_path);
-    RUN_TEST(rustlsp_extra_rustdoc_ingest_basic_function);
-    RUN_TEST(rustlsp_extra_rustdoc_ingest_struct_and_trait);
-    RUN_TEST(rustlsp_extra_rustdoc_handles_malformed);
 
     /* PARTIAL: registry hash, GAT, HRTB, Cargo.toml, Chalk-lite, HM */
     RUN_TEST(rustlsp_partial_registry_hash_lookup_correctness);

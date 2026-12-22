@@ -5,7 +5,7 @@
  * The public CBMDefinition.param_types array is a legacy type-usage projection:
  * it is not positional.  Cross-LSP registration instead receives the internal
  * CBMLSPDef.signature_param_types + signature_param_count carrier.  These tests
- * start at the production registry-population boundary so a GREEN result means
+ * start at the production registry-population boundary so a pass means
  * the registry consumer, not merely extraction, retained every argument slot.
  *
  * Contracts exercised per typed language:
@@ -17,11 +17,6 @@
  *   - signature_param_count is authoritative.  The non-palindromic carrier has
  *     a fourth, out-of-count bool entry which must not be scanned or merged, and
  *     a non-NULL carrier with count zero must materialize zero parameters.
- *
- * JavaScript has no source annotations in its primary carrier, so its contract
- * is three explicit UNKNOWN slots (rather than silently collapsing to zero).
- * Every listed frontend now consumes the counted carrier. These cases are
- * permanent gating guards against reordering, deduplication, or truncation.
  */
 
 #include "test_framework.h"
@@ -31,13 +26,7 @@
 #include "lang_specs.h"
 #include "lsp/c_lsp.h"
 #include "lsp/cs_lsp.h"
-#include "lsp/go_lsp.h"
-#include "lsp/java_lsp.h"
-#include "lsp/kotlin_lsp.h"
-#include "lsp/php_lsp.h"
-#include "lsp/py_lsp.h"
 #include "lsp/rust_lsp.h"
-#include "lsp/ts_lsp.h"
 #include "lsp/type_registry.h"
 #include "lsp/type_rep.h"
 #include "tree_sitter/api.h"
@@ -82,38 +71,6 @@ static TSNode find_first_lsp_node_of_kind(TSNode node, const char *kind) {
 
     TSNode missing = {0};
     return missing;
-}
-
-static CBMTypeRegistry *alloc_test_registry(CBMArena *arena) {
-    CBMTypeRegistry *registry = (CBMTypeRegistry *)cbm_arena_alloc(arena, sizeof(*registry));
-    if (!registry)
-        return NULL;
-    cbm_registry_init(registry, arena);
-    return registry;
-}
-
-static CBMTypeRegistry *build_java_cross_registry_for_contract(CBMArena *arena, CBMLSPDef *defs,
-                                                               int def_count) {
-    CBMTypeRegistry *registry = alloc_test_registry(arena);
-    if (registry)
-        cbm_java_register_lsp_defs(arena, registry, defs, def_count);
-    return registry;
-}
-
-static CBMTypeRegistry *build_kotlin_cross_registry_for_contract(CBMArena *arena, CBMLSPDef *defs,
-                                                                 int def_count) {
-    CBMTypeRegistry *registry = alloc_test_registry(arena);
-    if (registry)
-        cbm_kotlin_register_lsp_defs(arena, registry, defs, def_count, NULL);
-    return registry;
-}
-
-static CBMTypeRegistry *build_php_cross_registry_for_contract(CBMArena *arena, CBMLSPDef *defs,
-                                                              int def_count) {
-    CBMTypeRegistry *registry = alloc_test_registry(arena);
-    if (registry)
-        cbm_php_register_lsp_defs(arena, NULL, registry, defs, def_count);
-    return registry;
 }
 
 static int func_param_count(const CBMType *signature) {
@@ -283,12 +240,6 @@ static int run_typed_language_contract(const OrderedSignatureLanguage *language)
     init_function_def(&defs[2], &arena, language, "trailing_unknown", trailing_carrier, 3);
     init_function_def(&defs[3], &arena, language, "nullable", nullable_carrier, 1);
     init_function_def(&defs[4], &arena, language, "count_zero", count_zero_carrier, 0);
-    /* Kotlin names a project type through the declared-type step's identity
-     * (type_scope.h), which the pipeline hands every definition; a bare name
-     * without one has no type. The nullable slot carries its identity. */
-    if (language->lang == CBM_LANG_KOTLIN) {
-        defs[3].type_scope = cbm_arena_sprintf(&arena, "Thing=cbm.ordered.%s.Thing", language->tag);
-    }
 
     CBMTypeRegistry *registry = language->build(&arena, defs, 5);
     if (!registry) {
@@ -320,65 +271,15 @@ static int run_typed_language_contract(const OrderedSignatureLanguage *language)
     return failures;
 }
 
-static int run_javascript_unknown_contract(const OrderedSignatureLanguage *language) {
-    CBMArena arena;
-    cbm_arena_init(&arena);
-
-    const char *unknown_carrier[] = {"?", "?", "?", "number", NULL};
-    const char *count_zero_carrier[] = {"number", NULL};
-    CBMLSPDef defs[2];
-    init_function_def(&defs[0], &arena, language, "three_unknowns", unknown_carrier, 3);
-    init_function_def(&defs[1], &arena, language, "count_zero", count_zero_carrier, 0);
-
-    CBMTypeRegistry *registry = language->build(&arena, defs, 2);
-    if (!registry) {
-        fprintf(stderr, "  [ordered-signature] lang=%s registry build failed\n", language->tag);
-        cbm_arena_destroy(&arena);
-        return 1;
-    }
-
-    const char *expected[] = {"?", "?", "?"};
-    int failures = check_signature(registry, defs[0].qualified_name, "three_unknowns", expected, 3);
-    failures += check_signature(registry, defs[1].qualified_name, "count_zero", NULL, 0);
-    cbm_arena_destroy(&arena);
-    return failures;
-}
-
 static const OrderedSignatureLanguage C_LANGUAGE = {
     "c", CBM_LANG_C, cbm_c_build_cross_registry, "int", "string", "Thing *", "void"};
 static const OrderedSignatureLanguage CPP_LANGUAGE = {
     "cpp", CBM_LANG_CPP, cbm_c_build_cross_registry, "int", "string", "std::optional<Thing>",
     "void"};
-static const OrderedSignatureLanguage CUDA_LANGUAGE = {
-    "cuda", CBM_LANG_CUDA, cbm_c_build_cross_registry, "int", "string", "Thing *", "void"};
-static const OrderedSignatureLanguage GO_LANGUAGE = {
-    "go", CBM_LANG_GO, cbm_go_build_cross_registry, "int", "string", "*Thing", "void"};
-static const OrderedSignatureLanguage JS_LANGUAGE = {
-    "javascript", CBM_LANG_JAVASCRIPT, cbm_ts_build_cross_registry, NULL, NULL, NULL, "void"};
-static const OrderedSignatureLanguage TS_LANGUAGE = {"typescript",
-                                                     CBM_LANG_TYPESCRIPT,
-                                                     cbm_ts_build_cross_registry,
-                                                     "number",
-                                                     "string",
-                                                     "Thing | null",
-                                                     "void"};
-static const OrderedSignatureLanguage TSX_LANGUAGE = {
-    "tsx", CBM_LANG_TSX, cbm_ts_build_cross_registry, "number", "string", "Thing | null", "void"};
-static const OrderedSignatureLanguage PYTHON_LANGUAGE = {
-    "python", CBM_LANG_PYTHON, cbm_py_build_cross_registry, "int", "str", "Thing | None", "None"};
 static const OrderedSignatureLanguage CSHARP_LANGUAGE = {
     "csharp", CBM_LANG_CSHARP, cbm_cs_build_cross_registry, "int", "string", "Thing?", "void"};
 static const OrderedSignatureLanguage RUST_LANGUAGE = {
     "rust", CBM_LANG_RUST, cbm_rust_build_cross_registry, "i32", "String", "Option<Thing>", "()"};
-static const OrderedSignatureLanguage JAVA_LANGUAGE = {
-    "java", CBM_LANG_JAVA, build_java_cross_registry_for_contract,
-    "int",  "String",      "java.util.List<?>",
-    "void"};
-static const OrderedSignatureLanguage KOTLIN_LANGUAGE = {
-    "kotlin", CBM_LANG_KOTLIN, build_kotlin_cross_registry_for_contract, "Int", "String",
-    "Thing?", "Unit"};
-static const OrderedSignatureLanguage PHP_LANGUAGE = {
-    "php", CBM_LANG_PHP, build_php_cross_registry_for_contract, "int", "string", "?Thing", "void"};
 
 static void add_fixture_type(CBMTypeRegistry *registry, const char *qualified_name,
                              const char *short_name) {
@@ -386,23 +287,6 @@ static void add_fixture_type(CBMTypeRegistry *registry, const char *qualified_na
     type.qualified_name = qualified_name;
     type.short_name = short_name;
     cbm_registry_add_type(registry, type);
-}
-
-static void add_php_seeded_method(CBMArena *arena, CBMTypeRegistry *registry,
-                                  const char *qualified_name, const char *short_name,
-                                  const char *receiver_type, const char *thing_qn,
-                                  const CBMType *return_type) {
-    const char *param_names[] = {"first", "middle", "last", NULL};
-    const CBMType *param_types[] = {cbm_type_builtin(arena, "int"), cbm_type_named(arena, thing_qn),
-                                    cbm_type_builtin(arena, "int"), NULL};
-    const CBMType *return_types[] = {return_type, NULL};
-    CBMRegisteredFunc function = {0};
-    function.qualified_name = qualified_name;
-    function.short_name = short_name;
-    function.receiver_type = receiver_type;
-    function.min_params = 3;
-    function.signature = cbm_type_func(arena, param_names, param_types, return_types);
-    cbm_registry_add_func(registry, function);
 }
 
 static void add_csharp_seeded_method(CBMArena *arena, CBMTypeRegistry *registry,
@@ -630,36 +514,6 @@ TEST(repro_lsp_ordered_signatures_cpp_control) {
     PASS();
 }
 
-TEST(repro_lsp_ordered_signatures_cuda_control) {
-    ASSERT_EQ(run_typed_language_contract(&CUDA_LANGUAGE), 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_go) {
-    ASSERT_EQ(run_typed_language_contract(&GO_LANGUAGE), 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_javascript) {
-    ASSERT_EQ(run_javascript_unknown_contract(&JS_LANGUAGE), 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_typescript) {
-    ASSERT_EQ(run_typed_language_contract(&TS_LANGUAGE), 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_tsx) {
-    ASSERT_EQ(run_typed_language_contract(&TSX_LANGUAGE), 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_python) {
-    ASSERT_EQ(run_typed_language_contract(&PYTHON_LANGUAGE), 0);
-    PASS();
-}
-
 TEST(repro_lsp_ordered_signatures_csharp) {
     ASSERT_EQ(run_typed_language_contract(&CSHARP_LANGUAGE), 0);
     PASS();
@@ -684,21 +538,6 @@ TEST(repro_lsp_ordered_signatures_csharp_cross_return) {
 
 TEST(repro_lsp_ordered_signatures_rust) {
     ASSERT_EQ(run_typed_language_contract(&RUST_LANGUAGE), 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_java) {
-    ASSERT_EQ(run_typed_language_contract(&JAVA_LANGUAGE), 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_kotlin) {
-    ASSERT_EQ(run_typed_language_contract(&KOTLIN_LANGUAGE), 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_php) {
-    ASSERT_EQ(run_typed_language_contract(&PHP_LANGUAGE), 0);
     PASS();
 }
 
@@ -812,163 +651,6 @@ TEST(repro_lsp_ordered_signatures_rust_ast_return_refinement) {
     PASS();
 }
 
-TEST(repro_lsp_ordered_signatures_kotlin_local_registry) {
-    const char *source =
-        "class Thing {}\n"
-        "class Result {}\n"
-        "class Holder {\n"
-        "  fun method(first: Int, middle: Thing?, last: Int): Result { return Result() }\n"
-        "}\n"
-        "fun top(first: Int, middle: Thing?, last: Int): Result { return Result() }\n";
-    TSTree *tree = parse_lsp_fixture(CBM_LANG_KOTLIN, source);
-    ASSERT_NOT_NULL(tree);
-    TSNode root = ts_tree_root_node(tree);
-    ASSERT_FALSE(ts_node_has_error(root));
-
-    CBMArena arena;
-    cbm_arena_init(&arena);
-    CBMTypeRegistry registry;
-    cbm_registry_init(&registry, &arena);
-    CBMResolvedCallArray out = {0};
-    KotlinLSPContext ctx;
-    kotlin_lsp_init(&ctx, &arena, source, (int)strlen(source), &registry,
-                    "cbm.ordered.kotlin.local", "cbm.ordered.kotlin.local", "cbm", "Local.kt",
-                    &out);
-    kotlin_lsp_process_file(&ctx, root);
-
-    /* Kotlin intentionally erases nullability in the registry model, but
-     * Thing? must still become the real named Thing rather than UNKNOWN. */
-    const char *expected[] = {"Int", "Thing", "Int"};
-    int failures = check_signature(&registry, "cbm.ordered.kotlin.local.Holder.method",
-                                   "kotlin-local-method", expected, 3);
-    failures += check_single_return(&registry, "cbm.ordered.kotlin.local.Holder.method",
-                                    "kotlin-local-method", "Result");
-    failures +=
-        check_signature(&registry, "cbm.ordered.kotlin.local.top", "kotlin-local-top", expected, 3);
-    failures += check_single_return(&registry, "cbm.ordered.kotlin.local.top", "kotlin-local-top",
-                                    "Result");
-
-    ts_tree_delete(tree);
-    cbm_arena_destroy(&arena);
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_php_return_refinement) {
-    const char *module_qn = "cbm.ordered.php.local";
-    const char *subject_qn = "cbm.ordered.php.local.Subject";
-    const char *thing_qn = "cbm.ordered.php.local.Thing";
-    const char *result_qn = "cbm.ordered.php.local.Result";
-    const char *source =
-        "<?php\n"
-        "class Thing {}\n"
-        "class Result {}\n"
-        "class Subject {\n"
-        "  public function declared(int $first, ?Thing $middle, int $last): Result {\n"
-        "    return new Result();\n"
-        "  }\n"
-        "  /** @return Result */\n"
-        "  public function documented(int $first, ?Thing $middle, int $last) {\n"
-        "    return new Result();\n"
-        "  }\n"
-        "}\n";
-    TSTree *tree = parse_lsp_fixture(CBM_LANG_PHP, source);
-    ASSERT_NOT_NULL(tree);
-    TSNode root = ts_tree_root_node(tree);
-    ASSERT_FALSE(ts_node_has_error(root));
-
-    CBMArena arena;
-    cbm_arena_init(&arena);
-    CBMTypeRegistry registry;
-    cbm_registry_init(&registry, &arena);
-    add_fixture_type(&registry, thing_qn, "Thing");
-    add_fixture_type(&registry, result_qn, "Result");
-    add_fixture_type(&registry, subject_qn, "Subject");
-    /* Seed the state expected immediately before AST return refinement. This
-     * isolates whether a declared/PHPDoc return rewrite preserves parameters;
-     * it does not depend on the still-RED PHP registration materializer. */
-    add_php_seeded_method(&arena, &registry, "cbm.ordered.php.local.Subject.declared", "declared",
-                          subject_qn, thing_qn, cbm_type_unknown());
-    add_php_seeded_method(&arena, &registry, "cbm.ordered.php.local.Subject.documented",
-                          "documented", subject_qn, thing_qn, cbm_type_unknown());
-
-    CBMResolvedCallArray out = {0};
-    PHPLSPContext ctx;
-    php_lsp_init(&ctx, &arena, source, (int)strlen(source), &registry, module_qn, &out);
-    cbm_php_refine_lsp_registry(&ctx, &registry, root);
-
-    const char *expected[] = {"int", "Thing", "int"};
-    int failures = check_signature(&registry, "cbm.ordered.php.local.Subject.declared",
-                                   "php-declared-return-refinement", expected, 3);
-    failures += check_single_return(&registry, "cbm.ordered.php.local.Subject.declared",
-                                    "php-declared-return-refinement", "Result");
-    failures += check_signature(&registry, "cbm.ordered.php.local.Subject.documented",
-                                "phpdoc-return-refinement", expected, 3);
-    failures += check_single_return(&registry, "cbm.ordered.php.local.Subject.documented",
-                                    "phpdoc-return-refinement", "Result");
-
-    ts_tree_delete(tree);
-    cbm_arena_destroy(&arena);
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_php_trait_self_refinement) {
-    const char *module_qn = "cbm.ordered.php.trait";
-    const char *thing_qn = "cbm.ordered.php.trait.Thing";
-    const char *trait_qn = "cbm.ordered.php.trait.Fluent";
-    const char *consumer_qn = "cbm.ordered.php.trait.Consumer";
-    const char *source =
-        "<?php\n"
-        "class Thing {}\n"
-        "trait Fluent {\n"
-        "  public function tap(int $first, ?Thing $middle, int $last) { return $this; }\n"
-        "}\n"
-        "class Consumer { use Fluent; }\n";
-    TSTree *tree = parse_lsp_fixture(CBM_LANG_PHP, source);
-    ASSERT_NOT_NULL(tree);
-    TSNode root = ts_tree_root_node(tree);
-    ASSERT_FALSE(ts_node_has_error(root));
-
-    CBMArena arena;
-    cbm_arena_init(&arena);
-    CBMTypeRegistry registry;
-    cbm_registry_init(&registry, &arena);
-    add_fixture_type(&registry, thing_qn, "Thing");
-    add_fixture_type(&registry, trait_qn, "Fluent");
-    add_fixture_type(&registry, consumer_qn, "Consumer");
-    /* No AST return annotation is deliberate: only trait self-substitution
-     * may rebuild this seeded signature, so parameter loss has one cause. */
-    add_php_seeded_method(&arena, &registry, "cbm.ordered.php.trait.Fluent.tap", "tap", trait_qn,
-                          thing_qn, cbm_type_named(&arena, trait_qn));
-
-    CBMResolvedCallArray out = {0};
-    PHPLSPContext ctx;
-    php_lsp_init(&ctx, &arena, source, (int)strlen(source), &registry, module_qn, &out);
-    cbm_php_refine_lsp_registry(&ctx, &registry, root);
-
-    /* The trait's method as the class that uses it reports it (the member
-     * lookup, php_find_method): the copy PHP makes, its `self` the class. */
-    php_members_begin(&ctx, &registry);
-    const CBMRegisteredFunc *tap = php_find_method(&ctx, consumer_qn, "tap");
-    CBMTypeRegistry seen;
-    cbm_registry_init(&seen, &arena);
-    if (tap) {
-        cbm_registry_add_func(&seen, *tap);
-    }
-    php_members_end(&ctx);
-    const char *expected[] = {"int", "Thing", "int"};
-    int failures = check_signature(&seen, "cbm.ordered.php.trait.Consumer.tap",
-                                   "php-trait-self-refinement", expected, 3);
-    failures += check_single_return(&seen, "cbm.ordered.php.trait.Consumer.tap",
-                                    "php-trait-self-refinement", "Consumer");
-
-    ts_tree_delete(tree);
-    cbm_arena_destroy(&arena);
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
 SUITE(repro_lsp_ordered_signatures) {
     RUN_TEST(repro_lsp_signature_param_materializer_contract);
     RUN_TEST(repro_lsp_func_replace_returns_contract);
@@ -976,21 +658,9 @@ SUITE(repro_lsp_ordered_signatures) {
     RUN_TEST(repro_lsp_c_qualified_explicit_template_value_preserves_signature);
     RUN_TEST(repro_lsp_ordered_signatures_c_control);
     RUN_TEST(repro_lsp_ordered_signatures_cpp_control);
-    RUN_TEST(repro_lsp_ordered_signatures_cuda_control);
-    RUN_TEST(repro_lsp_ordered_signatures_go);
-    RUN_TEST(repro_lsp_ordered_signatures_javascript);
-    RUN_TEST(repro_lsp_ordered_signatures_typescript);
-    RUN_TEST(repro_lsp_ordered_signatures_tsx);
-    RUN_TEST(repro_lsp_ordered_signatures_python);
     RUN_TEST(repro_lsp_ordered_signatures_csharp);
     RUN_TEST(repro_lsp_ordered_signatures_csharp_cross_return);
     RUN_TEST(repro_lsp_ordered_signatures_rust);
-    RUN_TEST(repro_lsp_ordered_signatures_java);
-    RUN_TEST(repro_lsp_ordered_signatures_kotlin);
-    RUN_TEST(repro_lsp_ordered_signatures_php);
     RUN_TEST(repro_lsp_ordered_signatures_csharp_ast_return_refinement);
     RUN_TEST(repro_lsp_ordered_signatures_rust_ast_return_refinement);
-    RUN_TEST(repro_lsp_ordered_signatures_kotlin_local_registry);
-    RUN_TEST(repro_lsp_ordered_signatures_php_return_refinement);
-    RUN_TEST(repro_lsp_ordered_signatures_php_trait_self_refinement);
 }

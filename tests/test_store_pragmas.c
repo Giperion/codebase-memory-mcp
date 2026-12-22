@@ -16,7 +16,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static void clear_mmap_env(void) {
     cbm_unsetenv("CBM_SQLITE_MMAP_SIZE");
@@ -88,6 +87,20 @@ TEST(store_open_with_mmap_disabled) {
     PASS();
 }
 
+/* #1419: effective pragmas per store role, read on the handle itself —
+ * synchronous is per-connection and never persisted, so an external sqlite3
+ * shell reports its own default (FULL), not what the indexer runs with. */
+static int role_pragma_int(cbm_store_t *s, const char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    int value = -1;
+    if (sqlite3_prepare_v2(cbm_store_get_db(s), sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        value = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return value;
+}
+
 /* #1083: on-disk write connections must bound the WAL via journal_size_limit
  * so a checkpoint-starved log is physically reclaimed once a checkpoint can
  * reset it. On main this is UNSET (-1 = unlimited), so the -wal file only ever
@@ -103,7 +116,7 @@ TEST(journal_size_limit_bounds_wal_issue1083) {
     /* 256 MiB — far above the healthy WAL (~64 MiB: 1000 autocheckpoint pages
      * of 64 KiB), so no truncate/regrow churn in normal operation; it only
      * fires after abnormal (starved) growth. */
-    ASSERT(cbm_store_journal_size_limit(s) == (int64_t)268435456);
+    ASSERT(role_pragma_int(s, "PRAGMA journal_size_limit;") == 268435456);
     cbm_store_close(s);
 
     unlink(tmp_path);
@@ -114,20 +127,6 @@ TEST(journal_size_limit_bounds_wal_issue1083) {
     unlink(tmp_wal);
     unlink(tmp_shm);
     PASS();
-}
-
-/* #1419: effective pragmas per store role, read on the handle itself —
- * synchronous is per-connection and never persisted, so an external sqlite3
- * shell reports its own default (FULL), not what the indexer runs with. */
-static int role_pragma_int(cbm_store_t *s, const char *sql) {
-    sqlite3_stmt *stmt = NULL;
-    int value = -1;
-    if (sqlite3_prepare_v2(cbm_store_get_db(s), sql, -1, &stmt, NULL) == SQLITE_OK &&
-        sqlite3_step(stmt) == SQLITE_ROW) {
-        value = sqlite3_column_int(stmt, 0);
-    }
-    sqlite3_finalize(stmt);
-    return value;
 }
 
 static bool role_journal_mode_is(cbm_store_t *s, const char *want) {
@@ -145,7 +144,6 @@ static bool role_journal_mode_is(cbm_store_t *s, const char *want) {
 
 TEST(store_role_pragmas_issue1419) {
     enum {
-        SYNC_OFF = 0,
         SYNC_NORMAL = 1,
         SYNC_FULL = 2,
         /* 64 MiB = 1024 of the 64 KiB pages every index is written with. */
@@ -156,18 +154,11 @@ TEST(store_role_pragmas_issue1419) {
     snprintf(tmp_path, sizeof(tmp_path), "%s/cbm_test_roles_%d.db", cbm_tmpdir(), (int)getpid());
     unlink(tmp_path);
 
-    /* Read-write role (live ADR writes, staging generations): WAL at NORMAL,
+    /* Read-write role (staging generations): WAL at NORMAL,
      * with a page cache that holds more than a few 64 KiB pages. */
     cbm_store_t *s = cbm_store_open_path(tmp_path);
     ASSERT(s != NULL);
     ASSERT_TRUE(role_journal_mode_is(s, "wal"));
-    ASSERT_EQ(role_pragma_int(s, "PRAGMA synchronous;"), SYNC_NORMAL);
-    ASSERT_EQ(role_pragma_int(s, "PRAGMA cache_size;"), WRITE_CACHE_KIB);
-    /* Bulk role: sync off for the write burst, then back to the read-write
-     * settings rather than SQLite's defaults. */
-    ASSERT_EQ(cbm_store_begin_bulk(s), CBM_STORE_OK);
-    ASSERT_EQ(role_pragma_int(s, "PRAGMA synchronous;"), SYNC_OFF);
-    ASSERT_EQ(cbm_store_end_bulk(s), CBM_STORE_OK);
     ASSERT_EQ(role_pragma_int(s, "PRAGMA synchronous;"), SYNC_NORMAL);
     ASSERT_EQ(role_pragma_int(s, "PRAGMA cache_size;"), WRITE_CACHE_KIB);
     /* Seal role: the durable checkpoint before the atomic rename runs at FULL
@@ -280,7 +271,7 @@ TEST(corrupt_page_scan_returns_error_not_truncation) {
                         .label = "Function",
                         .name = name,
                         .qualified_name = qn,
-                        .file_path = "src/corrupt_probe.py",
+                        .file_path = "src/corrupt_probe.cpp",
                         .start_line = i + 1,
                         .end_line = i + 2};
         ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
@@ -359,8 +350,11 @@ static char *read_batch_name(cbm_store_t *s) {
 }
 
 static bool read_batch_rename(cbm_store_t *writer, const char *name) {
-    cbm_node_t node = {
-        .project = "p", .label = "Function", .name = name, .qualified_name = "p.a", .file_path = "a.c"};
+    cbm_node_t node = {.project = "p",
+                       .label = "Function",
+                       .name = name,
+                       .qualified_name = "p.a",
+                       .file_path = "a.c"};
     return cbm_store_upsert_node(writer, &node) > 0;
 }
 

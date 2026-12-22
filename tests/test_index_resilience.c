@@ -20,13 +20,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <limits.h>
-
-/* glibc's _FORTIFY_SOURCE realpath() aborts unless the output buffer is at
- * least PATH_MAX bytes, independent of the actual path length. */
-#ifndef PATH_MAX
-#define PATH_MAX 4096
-#endif
 
 /* Sleep before rewriting a fixture so its mtime_ns strictly increases and the
  * incremental change classifier reliably sees the edit (10 ms). */
@@ -44,9 +37,9 @@ static void ri_write_text(const char *dir, const char *name, const char *content
     }
 }
 
-/* Write a comment-only python file padded well past `bytes`. The file is never
+/* Write a comment-only source file padded well past `bytes`. The file is never
  * parsed (the size cap rejects it before extraction), so its content only needs
- * to make it a discoverable .py source that exceeds the cap. */
+ * to make it a discoverable source that exceeds the cap. */
 static void ri_write_big(const char *dir, const char *name, size_t bytes) {
     char path[700];
     snprintf(path, sizeof(path), "%s/%s", dir, name);
@@ -54,7 +47,7 @@ static void ri_write_big(const char *dir, const char *name, size_t bytes) {
     if (!f) {
         return;
     }
-    static const char line[] = "# oversized filler line padding this file past the size cap\n";
+    static const char line[] = "// oversized filler line padding this file past the size cap\n";
     size_t linelen = sizeof(line) - 1;
     size_t written = 0;
     while (written < bytes) {
@@ -142,9 +135,9 @@ TEST(index_oversized_file_reported) {
     }
     rh_to_fwd_slashes(lp.tmpdir);
 
-    ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 1\n");
-    ri_write_text(lp.tmpdir, "good.go", "package main\n\nfunc beta() int { return 2 }\n");
-    ri_write_big(lp.tmpdir, "big.py", (size_t)2 * 1024 * 1024); /* ~2 MiB > 1 MiB cap */
+    ri_write_text(lp.tmpdir, "good.cpp", "int alpha() {\n    return 1;\n}\n");
+    ri_write_text(lp.tmpdir, "good.rs", "pub fn beta() -> i32 { 2 }\n");
+    ri_write_big(lp.tmpdir, "big.cpp", (size_t)2 * 1024 * 1024); /* ~2 MiB > 1 MiB cap */
 
     char logpath[700];
     snprintf(logpath, sizeof(logpath), "%s/skip.log", lp.tmpdir);
@@ -194,7 +187,7 @@ TEST(index_oversized_file_reported) {
     yyjson_arr_foreach(files, idx, fmax, fe) {
         const char *fp = yyjson_get_str(yyjson_obj_get(fe, "path"));
         const char *phase = yyjson_get_str(yyjson_obj_get(fe, "phase"));
-        if (fp && strstr(fp, "big.py")) {
+        if (fp && strstr(fp, "big.cpp")) {
             found_big = 1;
             ASSERT_NOT_NULL(phase);
             ASSERT_STR_EQ("oversized", phase);
@@ -208,7 +201,7 @@ TEST(index_oversized_file_reported) {
     ASSERT_STR_EQ(logpath, logfile);
     char *logtext = ri_slurp(logfile);
     ASSERT_NOT_NULL(logtext);
-    ASSERT_NOT_NULL(strstr(logtext, "big.py"));
+    ASSERT_NOT_NULL(strstr(logtext, "big.cpp"));
     ASSERT_NOT_NULL(strstr(logtext, "oversized"));
     free(logtext);
 
@@ -233,8 +226,8 @@ TEST(index_clean_run_no_logfile) {
     }
     rh_to_fwd_slashes(lp.tmpdir);
 
-    ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 1\n");
-    ri_write_text(lp.tmpdir, "good.go", "package main\n\nfunc beta() int { return 2 }\n");
+    ri_write_text(lp.tmpdir, "good.cpp", "int alpha() {\n    return 1;\n}\n");
+    ri_write_text(lp.tmpdir, "good.rs", "pub fn beta() -> i32 { 2 }\n");
 
     /* Defensive: make sure no stray low cap / log override leaks in. */
     cbm_unsetenv("CBM_MAX_FILE_BYTES");
@@ -289,8 +282,8 @@ TEST(index_long_log_override_writes_no_cut_path) {
         FAIL("mkdtemp failed");
     }
     rh_to_fwd_slashes(lp.tmpdir);
-    ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 1\n");
-    ri_write_big(lp.tmpdir, "big.py", (size_t)2 * 1024 * 1024); /* ~2 MiB > 1 MiB cap */
+    ri_write_text(lp.tmpdir, "good.cpp", "int alpha() {\n    return 1;\n}\n");
+    ri_write_big(lp.tmpdir, "big.cpp", (size_t)2 * 1024 * 1024); /* ~2 MiB > 1 MiB cap */
 
     /* Outside the indexed repo: <root>/ddd…(x4) is a real directory, and the
      * override adds a 255-byte file name, so the whole path runs past 1 KiB and
@@ -420,7 +413,7 @@ TEST(index_parse_partial_reported) {
                   "#endif\n"
                   "    return x + 1;\n"
                   "}\n");
-    ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 1\n");
+    ri_write_text(lp.tmpdir, "good.cpp", "int alpha() {\n    return 1;\n}\n");
 
     char logpath[700];
     snprintf(logpath, sizeof(logpath), "%s/coverage.log", lp.tmpdir);
@@ -452,7 +445,7 @@ TEST(index_parse_partial_reported) {
     /* The coverage signal is surfaced with ranges + the best-effort note.
      * Both bounds matter. The floor catches the signal going missing. The
      * ceiling catches the opposite failure: exactly one of the two files has
-     * a gap, so a count above 1 means the clean Python neighbour got flagged
+     * a gap, so a count above 1 means the clean neighbour got flagged
      * as well, which is how over-flagging looks from the outside. */
     ASSERT_GTE(yyjson_get_int(yyjson_obj_get(sc, "parse_partial_count")), 1);
     ASSERT_EQ(yyjson_get_int(yyjson_obj_get(sc, "parse_partial_count")), 1);
@@ -480,7 +473,7 @@ TEST(index_parse_partial_reported) {
             ASSERT_NULL(strstr(ranges, "1-8"));
         }
         /* The clean file must not appear in the list at all. */
-        ASSERT_NULL(fp ? strstr(fp, "good.py") : NULL);
+        ASSERT_NULL(fp ? strstr(fp, "good.cpp") : NULL);
     }
     ASSERT_TRUE(found_split);
     const char *note = yyjson_get_str(yyjson_obj_get(pp, "note"));
@@ -538,29 +531,8 @@ TEST(index_parse_partial_reported) {
     snprintf(qargs, sizeof(qargs), "{\"project\":\"%s\",\"qualified_name\":\"alpha\"}", lp.project);
     char *cresp2 = cbm_mcp_handle_tool(lp.srv, "get_code_snippet", qargs);
     ASSERT_NOT_NULL(cresp2);
-    ASSERT_NULL(strstr(cresp2, "coverage_note")); /* good.py: no note */
+    ASSERT_NULL(strstr(cresp2, "coverage_note")); /* good.cpp: no note */
     free(cresp2);
-
-    /* The missed GRAPH: the same signal is queryable as a file-structure
-     * graph via query_graph(graph="missed") — exactly the query the tool
-     * description advertises — and it lives under the shadow project, so the
-     * REAL code graph gained no coverage rows. */
-    snprintf(qargs, sizeof(qargs),
-             "{\"project\":\"%s\",\"graph\":\"missed\",\"query\":\"MATCH (f:File) WHERE "
-             "f.kind = \\\"parse_partial\\\" RETURN f.file_path, f.detail\"}",
-             lp.project);
-    char *gresp = cbm_mcp_handle_tool(lp.srv, "query_graph", qargs);
-    ASSERT_NOT_NULL(gresp);
-    ASSERT_NOT_NULL(strstr(gresp, "split.c"));
-    free(gresp);
-    snprintf(qargs, sizeof(qargs),
-             "{\"project\":\"%s\",\"query\":\"MATCH (f:File) WHERE f.kind = "
-             "\\\"parse_partial\\\" RETURN f.file_path\"}",
-             lp.project);
-    char *cresp = cbm_mcp_handle_tool(lp.srv, "query_graph", qargs);
-    ASSERT_NOT_NULL(cresp);
-    ASSERT_NULL(strstr(cresp, "split.c")); /* code graph: no coverage rows */
-    free(cresp);
 
     /* Clean neighbors still extract. */
     int funcs = rh_count_label(store, lp.project, "Function");
@@ -572,8 +544,8 @@ TEST(index_parse_partial_reported) {
      * errors, but its response must still describe the persisted current
      * coverage state for the untouched partial file. */
     struct timespec delay = {.tv_sec = 0, .tv_nsec = INCR_FIX_SLEEP_NS};
-    nanosleep(&delay, NULL);
-    ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 2\n");
+    cbm_nanosleep(&delay, NULL);
+    ri_write_text(lp.tmpdir, "good.cpp", "int alpha() {\n    return 2;\n}\n");
     char iargs[700];
     snprintf(iargs, sizeof(iargs), "{\"repo_path\":\"%s\"}", lp.tmpdir);
     char *iresp = cbm_mcp_handle_tool(lp.srv, "index_repository", iargs);
@@ -605,8 +577,7 @@ TEST(index_parse_partial_reported) {
  * Each parse_unusable entry reports the END of the file's one range. The field
  * was called "lines", which reads as the length of the file, and the two are
  * not the same number — a grammar can end an error node past the last line,
- * which this repo has already seen (a 326-line PowerShell file whose range
- * ended at 327). "lines" also already means a definition's line span in the
+ * which this repo has already seen. "lines" also already means a definition's line span in the
  * rest of this response, so the old name collided as well.
  *
  * The end line is checked against the persisted coverage row rather than a
@@ -620,10 +591,10 @@ TEST(index_parse_unusable_names_the_range_end) {
     }
     rh_to_fwd_slashes(lp.tmpdir);
 
-    /* Python gets no C preprocessor refinement, so a root-level ERROR still
+    /* Rust gets no C preprocessor refinement, so a root-level ERROR still
      * reports one range over the whole file — the parse_unusable class. */
-    ri_write_text(lp.tmpdir, "unparseable.py", ")))\n((( \n]]] [[[\ndef x(:\n");
-    ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 1\n");
+    ri_write_text(lp.tmpdir, "unparseable.rs", ")))\n((( \n]]] [[[\nfn x(:\n");
+    ri_write_text(lp.tmpdir, "good.cpp", "int alpha() {\n    return 1;\n}\n");
 
     char *resp = NULL;
     cbm_store_t *store = ri_index_capture(&lp, &resp);
@@ -641,7 +612,7 @@ TEST(index_parse_unusable_names_the_range_end) {
     ASSERT_EQ(cbm_store_coverage_get(store, lp.project, &rows, &cov_count), CBM_STORE_OK);
     int want_end = 0;
     for (int i = 0; i < cov_count; i++) {
-        if (rows[i].rel_path && strstr(rows[i].rel_path, "unparseable.py") && rows[i].detail) {
+        if (rows[i].rel_path && strstr(rows[i].rel_path, "unparseable.rs") && rows[i].detail) {
             const char *dash = strchr(rows[i].detail, '-');
             if (dash) {
                 want_end = atoi(dash + 1);
@@ -668,8 +639,8 @@ TEST(index_parse_unusable_names_the_range_end) {
     yyjson_arr_foreach(files, idx, fmax, fe) {
         const char *fp = yyjson_get_str(yyjson_obj_get(fe, "path"));
         /* The clean neighbour must not be listed at all. */
-        ASSERT_NULL(fp ? strstr(fp, "good.py") : NULL);
-        if (!fp || !strstr(fp, "unparseable.py")) {
+        ASSERT_NULL(fp ? strstr(fp, "good.cpp") : NULL);
+        if (!fp || !strstr(fp, "unparseable.rs")) {
             continue;
         }
         found = 1;
@@ -704,8 +675,7 @@ TEST(index_parse_partial_clears_on_fix) {
 
     /* The #ifdef-split-brace pattern: an UNRECOVERED miss (the first branch's
      * `guarded` never becomes a def), so the flag survives recovery
-     * subtraction. A `def broken(:`-style fixture would NOT work here — its
-     * def is recovered and the region is dropped. */
+     * subtraction. */
     ri_write_text(lp.tmpdir, "flaky.c",
                   "void ok_before(void) { }\n"
                   "#ifdef A\n"
@@ -715,7 +685,7 @@ TEST(index_parse_partial_clears_on_fix) {
                   "#endif\n"
                   "    return x + 1;\n"
                   "}\n");
-    ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 1\n");
+    ri_write_text(lp.tmpdir, "good.cpp", "int alpha() {\n    return 1;\n}\n");
 
     char *resp = NULL;
     cbm_store_t *store = ri_index_capture(&lp, &resp);
@@ -738,7 +708,7 @@ TEST(index_parse_partial_clears_on_fix) {
 
     /* Fix the file; ensure a newer mtime so change detection can't miss it. */
     struct timespec ts = {0, INCR_FIX_SLEEP_NS};
-    nanosleep(&ts, NULL);
+    cbm_nanosleep(&ts, NULL);
     ri_write_text(lp.tmpdir, "flaky.c",
                   "void ok_before(void) { }\n"
                   "static int fixed(int x) {\n"
@@ -772,8 +742,6 @@ TEST(index_parse_partial_clears_on_fix) {
  *     and the by-design note; "excluded" lists the ignored dir; the failure
  *     surfaces stay clean (skipped_count == 0, parse_partial_count == 0),
  *   - index_status: "not_indexed" carries dirs + files with the note,
- *   - the missed graph (failures only) does NOT contain them — the UI's
- *     report-an-edge-case callout must never fire for gitignored paths,
  *   - the persisted rows survive a re-index (the deleted-file prune must not
  *     eat them — deliberately-unindexed paths have no file_hashes rows). */
 TEST(index_not_indexed_by_design_reported) {
@@ -785,13 +753,13 @@ TEST(index_not_indexed_by_design_reported) {
     }
     rh_to_fwd_slashes(lp.tmpdir);
 
-    ri_write_text(lp.tmpdir, ".gitignore", "secret.py\ngenerated/\n");
-    ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 1\n");
-    ri_write_text(lp.tmpdir, "secret.py", "def hidden():\n    return 42\n");
+    ri_write_text(lp.tmpdir, ".gitignore", "secret.cpp\ngenerated/\n");
+    ri_write_text(lp.tmpdir, "good.cpp", "int alpha() {\n    return 1;\n}\n");
+    ri_write_text(lp.tmpdir, "secret.cpp", "int hidden() { return 42; }\n");
     char gen_dir[700];
     snprintf(gen_dir, sizeof(gen_dir), "%s/generated", lp.tmpdir);
     cbm_mkdir(gen_dir);
-    ri_write_text(gen_dir, "gen.py", "def generated():\n    return 3\n");
+    ri_write_text(gen_dir, "gen.cpp", "int generated() { return 3; }\n");
 
     char *resp = NULL;
     cbm_store_t *store = ri_index_capture(&lp, &resp);
@@ -826,7 +794,7 @@ TEST(index_not_indexed_by_design_reported) {
     yyjson_arr_foreach(files, idx, fmax, fe) {
         const char *fp = yyjson_get_str(yyjson_obj_get(fe, "path"));
         const char *reason = yyjson_get_str(yyjson_obj_get(fe, "reason"));
-        if (fp && strcmp(fp, "secret.py") == 0) {
+        if (fp && strcmp(fp, "secret.cpp") == 0) {
             found_secret = 1;
             ASSERT_NOT_NULL(reason);
             ASSERT_STR_EQ("gitignore", reason);
@@ -853,22 +821,10 @@ TEST(index_not_indexed_by_design_reported) {
     char *sresp = cbm_mcp_handle_tool(lp.srv, "index_status", qargs);
     ASSERT_NOT_NULL(sresp);
     ASSERT_NOT_NULL(strstr(sresp, "not_indexed"));
-    ASSERT_NOT_NULL(strstr(sresp, "secret.py"));
+    ASSERT_NOT_NULL(strstr(sresp, "secret.cpp"));
     ASSERT_NOT_NULL(strstr(sresp, "generated"));
     ASSERT_NOT_NULL(strstr(sresp, "BY DESIGN"));
     free(sresp);
-
-    /* The missed graph shows FAILURES only — no by-design paths, so the UI
-     * callout can never fire for them. */
-    snprintf(qargs, sizeof(qargs),
-             "{\"project\":\"%s\",\"graph\":\"missed\",\"query\":\"MATCH (f) RETURN "
-             "f.file_path\"}",
-             lp.project);
-    char *gresp = cbm_mcp_handle_tool(lp.srv, "query_graph", qargs);
-    ASSERT_NOT_NULL(gresp);
-    ASSERT_NULL(strstr(gresp, "secret.py"));
-    ASSERT_NULL(strstr(gresp, "generated"));
-    free(gresp);
 
     /* Re-index (DB exists → incremental route): the by-design rows survive
      * the rebuild + deleted-file prune and stay fresh. */
@@ -880,12 +836,11 @@ TEST(index_not_indexed_by_design_reported) {
     snprintf(qargs, sizeof(qargs), "{\"project\":\"%s\",\"diagnostics\":\"full\"}", lp.project);
     char *sresp2 = cbm_mcp_handle_tool(lp.srv, "index_status", qargs);
     ASSERT_NOT_NULL(sresp2);
-    ASSERT_NOT_NULL(strstr(sresp2, "secret.py"));
+    ASSERT_NOT_NULL(strstr(sresp2, "secret.cpp"));
     ASSERT_NOT_NULL(strstr(sresp2, "generated"));
     free(sresp2);
 
-    /* The ignored constructs are genuinely absent from the graph (label
-     * counts include <python-builtins> stubs, so assert by name). */
+    /* The ignored constructs are genuinely absent from the graph. */
     cbm_node_t *hits = NULL;
     int hit_count = 0;
     ASSERT_EQ(cbm_store_find_nodes_by_name(store, lp.project, "hidden", &hits, &hit_count),
@@ -915,12 +870,6 @@ TEST(index_not_indexed_by_design_reported) {
  * "root"), an absolute stored root_path, and a DB that persists and stays
  * queryable after the run. */
 TEST(index_relative_repo_path_canonicalized) {
-#ifdef _WIN32
-    /* realpath/chdir are POSIX; the assertions are POSIX-path-shaped. The
-     * #794 canonicalization logic under guard is platform-independent, so
-     * the four Unix legs carry this regression guard. */
-    SKIP_PLATFORM("POSIX-only guard (realpath/chdir); #794 logic is platform-independent");
-#else
     RProj lp;
     memset(&lp, 0, sizeof(lp));
     snprintf(lp.tmpdir, sizeof(lp.tmpdir), "/tmp/cbm_resil_XXXXXX");
@@ -928,14 +877,15 @@ TEST(index_relative_repo_path_canonicalized) {
         FAIL("mkdtemp failed");
     }
     rh_to_fwd_slashes(lp.tmpdir);
-    ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 1\n");
+    ri_write_text(lp.tmpdir, "good.cpp", "int alpha() {\n    return 1;\n}\n");
 
-    /* Resolve the canonical form of tmpdir (macOS: /tmp -> /private/tmp) so
+    /* The canonical form of tmpdir (%TEMP% may hold a short 8.3 name), so that
      * the derived-name and stored-root assertions compare like with like. */
-    char canon[PATH_MAX];
-    if (!realpath(lp.tmpdir, canon)) {
-        snprintf(canon, sizeof(canon), "%s", lp.tmpdir);
+    char canon[1024];
+    if (!cbm_canonical_path(lp.tmpdir, canon, sizeof(canon))) {
+        FAIL("canonical fixture path failed");
     }
+    cbm_normalize_path_sep(canon);
     lp.project = cbm_project_name_from_path(canon);
     if (!lp.project) {
         FAIL("project name derivation failed");
@@ -957,15 +907,15 @@ TEST(index_relative_repo_path_canonicalized) {
     }
 
     /* chdir into the repo and index "." — restore cwd immediately after. */
-    char oldcwd[PATH_MAX];
-    if (!getcwd(oldcwd, sizeof(oldcwd))) {
+    char oldcwd[1024];
+    if (!_getcwd(oldcwd, sizeof(oldcwd))) {
         FAIL("getcwd failed");
     }
-    if (chdir(lp.tmpdir) != 0) {
+    if (_chdir(lp.tmpdir) != 0) {
         FAIL("chdir failed");
     }
     char *resp = cbm_mcp_handle_tool(lp.srv, "index_repository", "{\"repo_path\":\".\"}");
-    int rc_back = chdir(oldcwd);
+    int rc_back = _chdir(oldcwd);
     if (rc_back != 0) {
         free(resp);
         FAIL("chdir back failed");
@@ -989,7 +939,7 @@ TEST(index_relative_repo_path_canonicalized) {
     cbm_project_t info = {0};
     ASSERT_EQ(cbm_store_get_project(store, lp.project, &info), CBM_STORE_OK);
     ASSERT_NOT_NULL(info.root_path);
-    ASSERT_TRUE(info.root_path[0] == '/');
+    ASSERT_TRUE(info.root_path[1] == ':');
     ASSERT_STR_EQ(info.root_path, canon);
     free((char *)info.name);
     free((char *)info.indexed_at);
@@ -1005,7 +955,6 @@ TEST(index_relative_repo_path_canonicalized) {
 
     rh_cleanup(&lp, store);
     PASS();
-#endif /* !_WIN32 */
 }
 
 SUITE(index_resilience) {

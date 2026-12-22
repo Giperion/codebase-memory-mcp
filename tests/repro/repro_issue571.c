@@ -1,52 +1,14 @@
 /*
- * repro_issue571.c — Reproduce-first case for OPEN bug #571.
+ * repro_issue571.c — Regression case for bug #571: "Project name strips
+ * non-ASCII (CJK) characters from path, resulting in truncated/unrecognizable
+ * names".
  *
- * BUG: "Project name strips non-ASCII (CJK) characters from path,
- *       resulting in truncated/unrecognizable names"
- *   https://github.com/DeusData/codebase-memory-mcp/issues/571
- *
- * ROOT CAUSE (src/pipeline/fqn.c, cbm_project_name_from_path, lines ~341-348):
- *
- *   The function maps every byte that is not in [A-Za-z0-9._-] to '-':
- *
- *     unsigned char c = (unsigned char)path[i];
- *     bool safe = (c >= 'a' && c <= 'z') || ... || c == '-';
- *     if (!safe) path[i] = '-';
- *
- *   UTF-8 encodes each CJK code-point as 3 consecutive bytes, all with
- *   values >= 0x80 (> 127). Every one of those bytes fails the safe-char
- *   test and is rewritten to '-'. The subsequent dash-collapse pass then
- *   folds the run of dashes from a CJK segment into a single '-', and the
- *   leading/trailing trim can erase it entirely if it was the final segment.
- *
- *   For the exact path from the issue report:
- *     Input:  "/Users/yunxin/Desktop/开发/后端/信租风控通后端"
- *     Buggy:  "Users-yunxin-Desktop"   (all three CJK segments stripped)
- *     Correct: result MUST contain something beyond "Users-yunxin-Desktop"
- *              and MUST NOT be empty.  Whether the fix preserves the raw
- *              UTF-8 bytes ("开发"), percent-encodes them ("%E5%BC%80%E5%8F%91"),
- *              or uses another scheme is left to the implementer — this test
- *              pins the invariants:
- *                (a) non-NULL and non-empty result
- *                (b) for a path whose last segment is purely CJK, the output
- *                    is LONGER than the result produced from the ASCII-only
- *                    prefix of that same path (proving the CJK segment
- *                    contributes something rather than collapsing to nothing)
- *                (c) the result is NOT equal to the ASCII-prefix-only slug
- *                    "Users-yunxin-Desktop" that the buggy code returns
- *
- * EXPECTED vs ACTUAL:
- *   Input path : /Users/yunxin/Desktop/开发/后端/信租风控通后端
- *   Expected   : non-empty slug that encodes the CJK components somehow
- *   Actual     : "Users-yunxin-Desktop"  (CJK segments silently dropped)
- *
- *   The PRIMARY assertion — ASSERT_STR_NEQ(name, ascii_only_slug) — is RED
- *   on unpatched code because the buggy function returns exactly
- *   "Users-yunxin-Desktop", which IS the ascii_only_slug.
- *
- * DECLARATION:
- *   char *cbm_project_name_from_path(const char *abs_path);
- *   declared in  <pipeline/pipeline.h>
+ * cbm_project_name_from_path mapped every byte outside [A-Za-z0-9._-] to '-'
+ * and collapsed the dashes, so a segment written in CJK vanished:
+ *   Input:  "/Users/yunxin/Desktop/开发/后端/信租风控通后端"
+ *   Buggy:  "Users-yunxin-Desktop"
+ * The test pins that such a segment contributes something, not which encoding
+ * is used for it.
  */
 
 #include "test_framework.h"

@@ -70,18 +70,6 @@ static inline void *intptr_to_ptr(intptr_t v) {
 static atomic_int g_pipeline_busy = 0;
 
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
-static atomic_int g_last_worker_count = 0;
-
-void cbm_pipeline_worker_count_test_reset(void) {
-    atomic_store(&g_last_worker_count, 0);
-}
-
-int cbm_pipeline_worker_count_test_last(void) {
-    return atomic_load(&g_last_worker_count);
-}
-#endif
-
-#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
 static atomic_bool g_persist_test_fail_after_stage_dump = false;
 static atomic_bool g_persist_test_cancel_after_predump = false;
 static atomic_bool g_persist_test_cancel_after_destination_prepare = false;
@@ -1082,9 +1070,6 @@ int cbm_pipeline_worker_count(const cbm_pipeline_t *p) {
     } else {
         workers = cbm_default_worker_count(true);
     }
-#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
-    atomic_store(&g_last_worker_count, workers);
-#endif
     return workers;
 }
 

@@ -591,13 +591,6 @@ void cbm_destroy_thread_parser(void) {
     cbm_ts_field_cache_release_thread();
 }
 
-void cbm_shutdown(void) {
-    // Clean up thread-local parser for the calling thread.
-    // Note: other threads' TLS parsers are freed when those threads exit.
-    cbm_destroy_thread_parser();
-    cbm_initialized = 0;
-}
-
 // --- Bottleneck call-name classification (language-agnostic heuristics) ---
 
 // Case-insensitive equality for short callee names.

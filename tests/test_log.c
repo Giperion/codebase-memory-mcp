@@ -1,5 +1,5 @@
 /*
- * test_log.c — RED phase tests for foundation/log.
+ * test_log.c — Tests for foundation/log.
  *
  * Testing logging is tricky since output goes to stderr.
  * We redirect stderr to a pipe and read back the output.
@@ -8,13 +8,8 @@
 #include "../src/foundation/log.h"
 #include "../src/foundation/compat.h"
 #include <stdbool.h>
-#ifndef _WIN32
-#include <unistd.h>
-#include <fcntl.h>
-#else
 #include <io.h>
 #include <fcntl.h>
-#endif
 
 /* Simple strstr wrapper used by log tests (avoids circular dep on str_util) */
 static inline bool cbm_str_contains_raw(const char *s, const char *sub) {
@@ -32,19 +27,15 @@ static void test_log_sink(const char *line) {
 
 static void capture_start(void) {
     fflush(stderr);
-    saved_stderr = dup(STDERR_FILENO);
-    cbm_pipe(pipe_fds);
-#ifndef _WIN32
-    /* Set read end to non-blocking */
-    fcntl(pipe_fds[0], F_SETFL, O_NONBLOCK);
-#endif
-    dup2(pipe_fds[1], STDERR_FILENO);
+    saved_stderr = dup(2);
+    (void)_pipe(pipe_fds, sizeof(log_buf), _O_BINARY);
+    dup2(pipe_fds[1], 2);
     close(pipe_fds[1]);
 }
 
 static const char *capture_end(void) {
     fflush(stderr);
-    dup2(saved_stderr, STDERR_FILENO);
+    dup2(saved_stderr, 2);
     close(saved_stderr);
     ssize_t n = read(pipe_fds[0], log_buf, sizeof(log_buf) - 1);
     close(pipe_fds[0]);
@@ -145,17 +136,6 @@ TEST(log_error_output) {
     PASS();
 }
 
-TEST(log_int_helper) {
-    cbm_log_set_level(CBM_LOG_DEBUG);
-    capture_start();
-    cbm_log_int(CBM_LOG_INFO, "pass.timing", "elapsed_ms", 42);
-    const char *output = capture_end();
-    cbm_log_set_level(CBM_LOG_INFO);
-
-    ASSERT(cbm_str_contains_raw(output, "elapsed_ms=42"));
-    PASS();
-}
-
 TEST(log_json_output) {
     cbm_log_set_level(CBM_LOG_DEBUG);
     cbm_log_set_format(CBM_LOG_FORMAT_JSON);
@@ -228,7 +208,6 @@ TEST(log_operational_helpers) {
     capture_start();
     cbm_log_mcp_request("tools/call", "search_graph", false, 1250000, 1000000, 250000, false,
                         false, NULL, NULL);
-    cbm_log_http_request("graph_ui", "GET", "/api/layout", 200, 7, 0, 42);
     const char *output = capture_end();
     cbm_log_set_level(CBM_LOG_INFO);
 
@@ -240,10 +219,6 @@ TEST(log_operational_helpers) {
     ASSERT(cbm_str_contains_raw(output, "response_serialization_ms=250"));
     ASSERT(cbm_str_contains_raw(output, "cancelled=false"));
     ASSERT(cbm_str_contains_raw(output, "timed_out=false"));
-    ASSERT(cbm_str_contains_raw(output, "msg=http.request"));
-    ASSERT(cbm_str_contains_raw(output, "method=GET"));
-    ASSERT(cbm_str_contains_raw(output, "path=/api/layout"));
-    ASSERT(cbm_str_contains_raw(output, "status=200"));
 
     /* A request that hit its deadline reports status=timeout, even though the
      * tool result itself is an error. */
@@ -367,7 +342,6 @@ SUITE(log) {
     RUN_TEST(log_info_output);
     RUN_TEST(log_filtered_by_level);
     RUN_TEST(log_error_output);
-    RUN_TEST(log_int_helper);
     RUN_TEST(log_json_output);
     RUN_TEST(log_text_sanitizes_control_chars);
     RUN_TEST(log_sink_tee_keeps_stderr);

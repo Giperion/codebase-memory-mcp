@@ -127,11 +127,7 @@ TEST(repro_issue56_cross_crate_calls) {
      * Only a crate-qualified resolver (workspace metadata wired into the
      * pipeline, OR Rust lsp_cross enabled) can route `crate_a::helper` to
      * (A).  The generic bare-name resolver either picks (B) (local,
-     * same-file-as-caller) or abstains when both are present.
-     *
-     * RED if no edge with target QN containing "crate_a" is found.
-     * GREEN when cross-crate resolution is correctly implemented.
-     */
+     * same-file-as-caller) or abstains when both are present. */
     cbm_edge_t *edges = NULL;
     int edge_count = 0;
     int rc = cbm_store_find_edges_by_type(store, lp.project, "CALLS", &edges, &edge_count);
@@ -149,10 +145,6 @@ TEST(repro_issue56_cross_crate_calls) {
     }
     cbm_store_free_edges(edges, edge_count);
 
-    /*
-     * RED: no CALLS edge routes into crate_a's namespace.
-     * The cross-crate boundary was not crossed.
-     */
     ASSERT_TRUE(found_cross_crate);
 
     rh_cleanup(&lp, store);

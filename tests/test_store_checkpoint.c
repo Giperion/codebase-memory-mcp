@@ -12,6 +12,7 @@
 #include "../src/foundation/compat.h"
 #include "test_framework.h"
 #include "test_helpers.h"
+#include <graph_buffer/graph_buffer.h>
 #include <store/store.h>
 #include <errno.h>
 #include <sqlite3.h>
@@ -19,7 +20,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #include "../src/foundation/compat_thread.h"
 #include <stdatomic.h>
 
@@ -296,8 +296,12 @@ TEST(cached_node_lookups_release_delete_mode_reader_lock) {
     ASSERT_EQ(cbm_store_find_node_by_qn(reader, "lookup_lock", "lookup_lock.target", &found),
               CBM_STORE_OK);
     cbm_node_free_fields(&found);
-    ASSERT_EQ(cbm_store_find_node_by_qn_any(reader, "lookup_lock.target", &found), CBM_STORE_OK);
-    cbm_node_free_fields(&found);
+    cbm_node_t *named = NULL;
+    int named_count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_name(reader, "lookup_lock", "target", &named, &named_count),
+              CBM_STORE_OK);
+    ASSERT_EQ(named_count, 1);
+    cbm_store_free_nodes(named, named_count);
 
     cbm_store_t *writer = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(writer);
@@ -360,7 +364,7 @@ TEST(dump_install_ignores_stale_wal_sidecar) {
                         .label = "Function",
                         .name = "stale_gen_node",
                         .qualified_name = "walgen.mod.stale_gen_node",
-                        .file_path = "mod.py",
+                        .file_path = "mod.cpp",
                         .start_line = 1,
                         .end_line = 2};
     ASSERT_TRUE(cbm_store_upsert_node(s1, &stale) > 0);
@@ -375,20 +379,13 @@ TEST(dump_install_ignores_stale_wal_sidecar) {
     /* Simulate the crashed previous session's leftover sidecar. */
     ASSERT_EQ(tsc_copy_file(stale_copy, wal_path), 0);
 
-    /* Generation 2: fresh store installed over db_path. */
-    cbm_store_t *s2 = cbm_store_open_memory();
-    ASSERT_NOT_NULL(s2);
-    cbm_store_upsert_project(s2, "walgen", "/tmp/walgen");
-    cbm_node_t fresh = {.project = "walgen",
-                        .label = "Function",
-                        .name = "fresh_gen_node",
-                        .qualified_name = "walgen.mod.fresh_gen_node",
-                        .file_path = "mod.py",
-                        .start_line = 1,
-                        .end_line = 2};
-    ASSERT_TRUE(cbm_store_upsert_node(s2, &fresh) > 0);
-    ASSERT_EQ(cbm_store_dump_to_file(s2, db_path), CBM_STORE_OK);
-    cbm_store_close(s2);
+    /* Generation 2: a fresh graph dumped over db_path. */
+    cbm_gbuf_t *fresh = cbm_gbuf_new("walgen", "/tmp/walgen");
+    ASSERT_NOT_NULL(fresh);
+    ASSERT_TRUE(cbm_gbuf_upsert_node(fresh, "Function", "fresh_gen_node",
+                                     "walgen.mod.fresh_gen_node", "mod.cpp", 1, 2, NULL) > 0);
+    ASSERT_EQ(cbm_gbuf_dump_to_sqlite(fresh, db_path), 0);
+    cbm_gbuf_free(fresh);
 
     /* Reader: the stale WAL must not have been replayed onto gen 2. */
     cbm_store_t *s3 = cbm_store_open_path(db_path);

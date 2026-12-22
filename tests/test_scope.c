@@ -1,10 +1,6 @@
 /*
- * test_scope.c — Tests for the chunked linked-frame CBMScope.
- *
- * Phase 0 of Python LSP integration: replaces the legacy fixed 64-binding
- * array with growable per-scope chunks. Tests verify dynamic growth,
- * binding-shadowing semantics, and the parent-chain lookup contract that
- * Go and C/C++ LSP implementations rely on.
+ * test_scope.c — Growth of a scope, shadowing and lookup through parent scopes
+ * (internal/cbm/lsp/scope.c).
  */
 #include "test_framework.h"
 #include "cbm.h"

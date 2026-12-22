@@ -594,9 +594,6 @@ void cbm_destroy_thread_parser(void);
 // call on this thread; released with the thread parser.
 TSTreeCursor *cbm_thread_cursor(TSNode node);
 
-// Shutdown the library. Call once at exit.
-void cbm_shutdown(void);
-
 // Number of 1-based lines in a source buffer. The single line-count convention
 // for coverage reporting (#1967): a trailing '\n' ends the last line and opens
 // no new one; an empty buffer counts as 1 line. See the definition in cbm.c.
@@ -609,14 +606,6 @@ void cbm_set_macro_extraction(int enabled);
 int cbm_macro_extraction_enabled(void);
 
 // --- Internal helpers used by extractors ---
-
-#ifdef CBM_ENABLE_TEST_SEAMS
-/* Lexical tracking failures, on this thread: the next `successful_pushes`
- * re-entries of an existing lexical scope (a body taking its signature's
- * scope) succeed and every one after them fails, until reset with -1 (the
- * default: none fails). */
-void cbm_extract_test_scope_reentry_fail_after(int successful_pushes);
-#endif
 
 // Growable array push functions (arena-allocated, no individual free needed).
 void cbm_defs_push(CBMDefArray *arr, CBMArena *a, CBMDefinition def);

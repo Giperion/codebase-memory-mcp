@@ -33,7 +33,7 @@ TEST(gbuf_free_null) {
 
 TEST(gbuf_upsert_node) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "main", "pkg.main", "main.go", 1, 10, "{}");
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "main", "pkg.main", "main.cpp", 1, 10, "{}");
     ASSERT_GT(id, 0);
     ASSERT_EQ(cbm_gbuf_node_count(gb), 1);
 
@@ -42,7 +42,7 @@ TEST(gbuf_upsert_node) {
     ASSERT_STR_EQ(n->label, "Function");
     ASSERT_STR_EQ(n->name, "main");
     ASSERT_STR_EQ(n->qualified_name, "pkg.main");
-    ASSERT_STR_EQ(n->file_path, "main.go");
+    ASSERT_STR_EQ(n->file_path, "main.cpp");
     ASSERT_EQ(n->start_line, 1);
     ASSERT_EQ(n->end_line, 10);
     ASSERT_EQ(n->id, id);
@@ -53,9 +53,9 @@ TEST(gbuf_upsert_node) {
 
 TEST(gbuf_upsert_updates) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t id1 = cbm_gbuf_upsert_node(gb, "Function", "main", "pkg.main", "main.go", 1, 10, "{}");
+    int64_t id1 = cbm_gbuf_upsert_node(gb, "Function", "main", "pkg.main", "main.cpp", 1, 10, "{}");
     /* Upsert same QN with different fields */
-    int64_t id2 = cbm_gbuf_upsert_node(gb, "Method", "main", "pkg.main", "main.go", 5, 20,
+    int64_t id2 = cbm_gbuf_upsert_node(gb, "Method", "main", "pkg.main", "main.cpp", 5, 20,
                                        "{\"key\":\"val\"}");
     ASSERT_EQ(id1, id2);                   /* same temp ID */
     ASSERT_EQ(cbm_gbuf_node_count(gb), 1); /* still one node */
@@ -69,46 +69,9 @@ TEST(gbuf_upsert_updates) {
     PASS();
 }
 
-TEST(gbuf_swift_declaration_and_extension_keep_both_markers) {
-    const char *declaration = "{\"swift_type_path\":\"Service\",\"swift_extension\":null,"
-                              "\"base_classes\":[\"Base\"],\"docstring\":\"Nominal type\"}";
-    const char *extension =
-        "{\"swift_extension\":\"Service\",\"swift_type_path\":null,\"base_classes\":[]}";
-    for (int merge = 0; merge < 2; merge++) {
-        for (int reverse = 0; reverse < 2; reverse++) {
-            for (int extension_first = 0; extension_first < 2; extension_first++) {
-                cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-                cbm_gbuf_t *worker = merge ? cbm_gbuf_new("test", "/tmp") : NULL;
-                ASSERT_NOT_NULL(gb);
-                for (int i = 0; i < 2; i++) {
-                    bool is_extension = (i == reverse);
-                    int line = (is_extension == (extension_first != 0)) ? 1 : 10;
-                    cbm_gbuf_t *target = merge && i ? worker : gb;
-                    ASSERT_GT(cbm_gbuf_upsert_node(target, "Class", "Service", "test.Types.Service",
-                                                   "Types.swift", line, line + 2,
-                                                   is_extension ? extension : declaration),
-                              0);
-                }
-                if (merge) {
-                    cbm_gbuf_merge(gb, worker);
-                }
-                const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, "test.Types.Service");
-                ASSERT_NOT_NULL(node);
-                ASSERT_NOT_NULL(strstr(node->properties_json, "\"swift_type_path\":\"Service\""));
-                ASSERT_NOT_NULL(strstr(node->properties_json, "\"swift_extension\":\"Service\""));
-                ASSERT_NOT_NULL(strstr(node->properties_json, "\"base_classes\":[\"Base\"]"));
-                ASSERT_NOT_NULL(strstr(node->properties_json, "\"docstring\":\"Nominal type\""));
-                cbm_gbuf_free(worker);
-                cbm_gbuf_free(gb);
-            }
-        }
-    }
-    PASS();
-}
-
 TEST(gbuf_find_by_id) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "foo.go", 1, 5, "{}");
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "foo.cpp", 1, 5, "{}");
 
     const cbm_gbuf_node_t *n = cbm_gbuf_find_by_id(gb, id);
     ASSERT_NOT_NULL(n);
@@ -123,9 +86,9 @@ TEST(gbuf_find_by_id) {
 
 TEST(gbuf_find_by_label) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "f.go", 1, 5, "{}");
-    cbm_gbuf_upsert_node(gb, "Function", "bar", "pkg.bar", "f.go", 6, 10, "{}");
-    cbm_gbuf_upsert_node(gb, "Class", "Baz", "pkg.Baz", "f.go", 11, 20, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "f.cpp", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "bar", "pkg.bar", "f.cpp", 6, 10, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Baz", "pkg.Baz", "f.cpp", 11, 20, "{}");
 
     const cbm_gbuf_node_t **nodes = NULL;
     int count = 0;
@@ -147,8 +110,8 @@ TEST(gbuf_find_by_label) {
 
 TEST(gbuf_find_by_name) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    cbm_gbuf_upsert_node(gb, "Function", "main", "a.main", "a.go", 1, 5, "{}");
-    cbm_gbuf_upsert_node(gb, "Function", "main", "b.main", "b.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "main", "a.main", "a.cpp", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "main", "b.main", "b.cpp", 1, 5, "{}");
 
     const cbm_gbuf_node_t **nodes = NULL;
     int count = 0;
@@ -167,178 +130,21 @@ static int gbuf_named(const cbm_gbuf_t *gb, const char *name) {
     return cbm_gbuf_find_by_name(gb, name, &nodes, &count) == 0 ? count : -1;
 }
 
-TEST(gbuf_typed_only_node_not_found_by_name) {
-    /* Name-strategy exclusion (cbm.h CBM_PROP_TYPED_ONLY): a node only typed
-     * rules reach is found by qualified name and by label, never by name, so a
-     * resolver that looks names up in the buffer answers as it does without
-     * the node. The mark is followed through insertion, an upsert that clears
-     * or sets it, and a merge that clears or sets it or adds a marked node. */
-    const char *marked = "{\"generated\":\"local\",\"typed_only\":\"true\"}";
-    const char *const in_text[] = {"{\"docstring\":\"typed_only true\"}",
-                                   "{\"note\":\"\\\"typed_only\\\":\\\"true\\\"\"}"};
-    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.Real.close", "m.ts", 1, 3, "{}"), 0);
-    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.close", "m.ts", 5, 6, marked), 0);
-    ASSERT_EQ(gbuf_named(gb, "close"), 1);
-    const cbm_gbuf_node_t **nodes = NULL;
-    int count = 0;
-    ASSERT_EQ(cbm_gbuf_find_by_name(gb, "close", &nodes, &count), 0);
-    ASSERT_STR_EQ(nodes[0]->qualified_name, "m.Real.close");
-    ASSERT_TRUE(cbm_gbuf_node_name_lookup(nodes[0]));
-    const cbm_gbuf_node_t *local = cbm_gbuf_find_by_qn(gb, "m.close");
-    ASSERT_NOT_NULL(local);
-    ASSERT_FALSE(cbm_gbuf_node_name_lookup(local));
-    ASSERT_FALSE(cbm_gbuf_node_name_lookup(NULL));
-    ASSERT_EQ(cbm_gbuf_find_by_label(gb, "Method", &nodes, &count), 0);
-    ASSERT_EQ(count, 2);
-    /* The mark is a property, not text inside one. */
-    for (int i = 0; i < 2; i++) {
-        char qn[32];
-        snprintf(qn, sizeof(qn), "m.text%d.close", i);
-        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", qn, "m.ts", 10 + i, 10 + i,
-                                       in_text[i]),
-                  0);
-    }
-    ASSERT_EQ(gbuf_named(gb, "close"), 3);
-    /* A generated member (a record's accessor, qn-only in the registry)
-     * stays listed by name. */
-    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.Rec.close", "m.ts", 12, 12,
-                                   "{\"generated\":\"record\"}"),
-              0);
-    ASSERT_EQ(gbuf_named(gb, "close"), 4);
-    ASSERT_TRUE(cbm_gbuf_node_name_lookup(cbm_gbuf_find_by_qn(gb, "m.Rec.close")));
-    /* Upsert: clearing the mark lists the node, setting it again unlists it. */
-    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.close", "m.ts", 5, 6, "{}"), 0);
-    ASSERT_EQ(gbuf_named(gb, "close"), 5);
-    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.close", "m.ts", 5, 6, marked), 0);
-    ASSERT_EQ(gbuf_named(gb, "close"), 4);
-    /* Merge: the same, and a marked node the worker adds stays unlisted. */
-    const char *const arrivals[] = {"{}", NULL, NULL};
-    const char *const qns[] = {"m.close", "m.close", "m.Box.close"};
-    const int want[] = {5, 4, 4};
-    for (int i = 0; i < 3; i++) {
-        cbm_gbuf_t *worker = cbm_gbuf_new("test", "/tmp");
-        ASSERT_NOT_NULL(worker);
-        ASSERT_GT(cbm_gbuf_upsert_node(worker, "Method", "close", qns[i], "m.ts", 5, 6,
-                                       arrivals[i] ? arrivals[i] : marked),
-                  0);
-        ASSERT_EQ(cbm_gbuf_merge(gb, worker), 0);
-        cbm_gbuf_free(worker);
-        ASSERT_EQ(gbuf_named(gb, "close"), want[i]);
-    }
-    ASSERT_NOT_NULL(cbm_gbuf_find_by_qn(gb, "m.Box.close"));
-    cbm_gbuf_free(gb);
-    PASS();
-}
-
-/* A Swift declaration and its extension share one QN, and the survivor keeps
- * the declaration's properties whichever wins the span
- * (gb_swift_type_props), so the declaration's typed-only mark is the
- * survivor's mark. The name index follows it in every arrival order, on
- * upsert and on merge, also when the existing node wins and its properties
- * are replaced in place: a marked declaration leaves the node unlisted by
- * name, a marked extension beside an unmarked declaration leaves it listed. */
-TEST(gbuf_swift_merge_keeps_the_name_index_on_the_mark) {
-    const char *const declarations[] = {
-        "{\"swift_type_path\":\"Service\",\"swift_extension\":null,\"typed_only\":\"true\"}",
-        "{\"swift_type_path\":\"Service\",\"swift_extension\":null}"};
-    const char *const extensions[] = {
-        "{\"swift_extension\":\"Service\",\"swift_type_path\":null}",
-        "{\"swift_extension\":\"Service\",\"swift_type_path\":null,\"typed_only\":\"true\"}"};
-    const int want[] = {0, 1};
-    for (int marked = 0; marked < 2; marked++) {
-        for (int merge = 0; merge < 2; merge++) {
-            for (int reverse = 0; reverse < 2; reverse++) {
-                for (int extension_first = 0; extension_first < 2; extension_first++) {
-                    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-                    cbm_gbuf_t *worker = merge ? cbm_gbuf_new("test", "/tmp") : NULL;
-                    ASSERT_NOT_NULL(gb);
-                    for (int i = 0; i < 2; i++) {
-                        bool is_extension = (i == reverse);
-                        int line = (is_extension == (extension_first != 0)) ? 1 : 10;
-                        cbm_gbuf_t *target = merge && i ? worker : gb;
-                        ASSERT_GT(cbm_gbuf_upsert_node(
-                                      target, "Class", "Service", "test.Types.Service",
-                                      "Types.swift", line, line + 2,
-                                      is_extension ? extensions[marked] : declarations[marked]),
-                                  0);
-                    }
-                    if (merge) {
-                        ASSERT_EQ(cbm_gbuf_merge(gb, worker), 0);
-                    }
-                    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, "test.Types.Service");
-                    ASSERT_NOT_NULL(node);
-                    ASSERT_EQ(cbm_gbuf_node_name_lookup(node) ? 1 : 0, want[marked]);
-                    ASSERT_EQ(gbuf_named(gb, "Service"), want[marked]);
-                    cbm_gbuf_free(worker);
-                    cbm_gbuf_free(gb);
-                }
-            }
-        }
-    }
-    PASS();
-}
-
-/* The typed-only mark is kept as the node's flag, set with its properties
- * text: the property setter moves the node out of the name index when the
- * mark appears and back when it goes, and a worker buffer's flag survives the
- * merge (copied, not searched again). */
-TEST(gbuf_property_setter_keeps_the_name_index_on_the_mark) {
-    const char *marked = "{\"generated\":\"local\",\"typed_only\":\"true\"}";
+/* Replacing a node's properties keeps its one entry in the name index. */
+TEST(gbuf_property_setter_keeps_the_name_index) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     ASSERT_NOT_NULL(gb);
-    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "relay", "m.relay", "m.ts", 1, 2, "{}");
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "relay", "m.relay", "m.cpp", 1, 2, "{}");
     ASSERT_GT(id, 0);
     cbm_gbuf_node_t *n = (cbm_gbuf_node_t *)cbm_gbuf_find_by_id(gb, id);
     ASSERT_NOT_NULL(n);
     ASSERT_EQ(gbuf_named(gb, "relay"), 1);
-    ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, n, marked), 0);
-    ASSERT_TRUE(n->typed_only);
-    ASSERT_FALSE(cbm_gbuf_node_name_lookup(n));
-    ASSERT_EQ(gbuf_named(gb, "relay"), 0);
     ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, n, "{\"importance\":0.5}"), 0);
-    ASSERT_FALSE(n->typed_only);
-    ASSERT_TRUE(cbm_gbuf_node_name_lookup(n));
+    ASSERT_STR_EQ(n->properties_json, "{\"importance\":0.5}");
     ASSERT_EQ(gbuf_named(gb, "relay"), 1);
-    /* The same text again changes nothing: one entry, not two. */
-    ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, n, "{\"importance\":0.6}"), 0);
+    ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, n, NULL), 0);
+    ASSERT_STR_EQ(n->properties_json, "{}");
     ASSERT_EQ(gbuf_named(gb, "relay"), 1);
-    /* A worker buffer (no name index) flags its node; the merge copies it. */
-    _Atomic int64_t ids;
-    atomic_init(&ids, (int64_t)1000);
-    cbm_gbuf_t *w = cbm_gbuf_new_worker("test", "/tmp", &ids);
-    ASSERT_NOT_NULL(w);
-    ASSERT_GT(cbm_gbuf_upsert_node(w, "Function", "relay", "m.other.relay", "m.ts", 5, 6, marked),
-              0);
-    ASSERT_EQ(cbm_gbuf_merge(gb, w), 0);
-    cbm_gbuf_free(w);
-    const cbm_gbuf_node_t *merged = cbm_gbuf_find_by_qn(gb, "m.other.relay");
-    ASSERT_NOT_NULL(merged);
-    ASSERT_TRUE(merged->typed_only);
-    ASSERT_EQ(gbuf_named(gb, "relay"), 1);
-    cbm_gbuf_free(gb);
-    PASS();
-}
-
-TEST(gbuf_delete_by_label) {
-    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t f1 = cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "f.go", 1, 5, "{}");
-    int64_t f2 = cbm_gbuf_upsert_node(gb, "Function", "bar", "pkg.bar", "f.go", 6, 10, "{}");
-    cbm_gbuf_upsert_node(gb, "Class", "Baz", "pkg.Baz", "f.go", 11, 20, "{}");
-
-    /* Add edge between functions */
-    cbm_gbuf_insert_edge(gb, f1, f2, "CALLS", "{}");
-    ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
-
-    /* Delete all functions — should cascade-delete the CALLS edge */
-    cbm_gbuf_delete_by_label(gb, "Function");
-    ASSERT_EQ(cbm_gbuf_node_count(gb), 1); /* only Class remains */
-    ASSERT_EQ(cbm_gbuf_edge_count(gb), 0); /* edge cascade-deleted */
-
-    ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "pkg.foo"));
-    ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "pkg.bar"));
-    ASSERT_NOT_NULL(cbm_gbuf_find_by_qn(gb, "pkg.Baz"));
-
     cbm_gbuf_free(gb);
     PASS();
 }
@@ -347,8 +153,8 @@ TEST(gbuf_delete_by_label) {
 
 TEST(gbuf_insert_edge) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t n2 = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t n2 = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
 
     int64_t eid = cbm_gbuf_insert_edge(gb, n1, n2, "CALLS", "{}");
     ASSERT_GT(eid, 0);
@@ -362,8 +168,8 @@ TEST(gbuf_insert_edge) {
 TEST(gbuf_edge_append_oom_is_not_success) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     ASSERT_NOT_NULL(gb);
-    int64_t source = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t target = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t source = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t target = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
     ASSERT_GT(source, 0);
     ASSERT_GT(target, 0);
     ASSERT_EQ(cbm_gbuf_edge_count(gb), 0);
@@ -392,8 +198,8 @@ TEST(gbuf_edge_append_oom_is_not_success) {
 
 TEST(gbuf_edge_dedup) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t n2 = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t n2 = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
 
     int64_t eid1 = cbm_gbuf_insert_edge(gb, n1, n2, "CALLS", "{}");
     int64_t eid2 = cbm_gbuf_insert_edge(gb, n1, n2, "CALLS", "{\"weight\":5}");
@@ -422,14 +228,14 @@ TEST(gbuf_edge_props_merge_is_order_independent) {
     const char *txt = "{\"callee\":\"f\",\"confidence\":0.40,\"strategy\":\"registry\"}";
 
     cbm_gbuf_t *fwd = cbm_gbuf_new("test", "/tmp");
-    int64_t a1 = cbm_gbuf_upsert_node(fwd, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b1 = cbm_gbuf_upsert_node(fwd, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t a1 = cbm_gbuf_upsert_node(fwd, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b1 = cbm_gbuf_upsert_node(fwd, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
     cbm_gbuf_insert_edge(fwd, a1, b1, "CALLS", lsp);
     cbm_gbuf_insert_edge(fwd, a1, b1, "CALLS", txt);
 
     cbm_gbuf_t *rev = cbm_gbuf_new("test", "/tmp");
-    int64_t a2 = cbm_gbuf_upsert_node(rev, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b2 = cbm_gbuf_upsert_node(rev, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t a2 = cbm_gbuf_upsert_node(rev, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b2 = cbm_gbuf_upsert_node(rev, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
     cbm_gbuf_insert_edge(rev, a2, b2, "CALLS", txt);
     cbm_gbuf_insert_edge(rev, a2, b2, "CALLS", lsp);
 
@@ -456,8 +262,8 @@ TEST(gbuf_edge_props_merge_prefers_higher_confidence) {
     const char *txt = "{\"callee\":\"f\",\"confidence\":0.40,\"strategy\":\"registry\"}";
 
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", lsp);
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", txt); /* lower confidence, arrives last */
 
@@ -484,8 +290,8 @@ TEST(gbuf_edge_props_unreadable_confidence_does_not_displace_absent) {
     const char *bad_conf = "{\"callee\":\"f\",\"confidence\":null,\"strategy\":\"registry\"}";
 
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", no_conf);
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", bad_conf); /* unreadable, arrives last */
 
@@ -515,14 +321,15 @@ TEST(gbuf_calls_edge_keeps_earliest_call_site) {
                          "\"candidates\":1,\"args\":[{\"i\":0,\"e\":\"a\"}],\"line\":10}";
     const char *par_20 = "{\"callee\":\"Helper\",\"confidence\":0.95,\"strategy\":\"same_module\","
                          "\"candidates\":1,\"args\":[{\"i\":0,\"e\":\"b\"}],\"line\":20}";
-    const char *pairs[][2] = {{seq_10, seq_20}, {seq_20, seq_10}, {par_10, par_20}, {par_20, par_10}};
+    const char *pairs[][2] = {
+        {seq_10, seq_20}, {seq_20, seq_10}, {par_10, par_20}, {par_20, par_10}};
     const char *want[] = {seq_10, seq_10, par_10, par_10};
 
     for (int i = 0; i < 4; i++) {
         cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-        int64_t a = cbm_gbuf_upsert_node(gb, "Function", "Main", "pkg.Main", "f.go", 1, 30, "{}");
-        int64_t b = cbm_gbuf_upsert_node(gb, "Function", "Helper", "pkg.Helper", "f.go", 31, 35,
-                                         "{}");
+        int64_t a = cbm_gbuf_upsert_node(gb, "Function", "Main", "pkg.Main", "f.cpp", 1, 30, "{}");
+        int64_t b =
+            cbm_gbuf_upsert_node(gb, "Function", "Helper", "pkg.Helper", "f.cpp", 31, 35, "{}");
         cbm_gbuf_insert_edge(gb, a, b, "CALLS", pairs[i][0]);
         cbm_gbuf_insert_edge(gb, a, b, "CALLS", pairs[i][1]);
 
@@ -538,12 +345,13 @@ TEST(gbuf_calls_edge_keeps_earliest_call_site) {
 
 /* A higher confidence still outranks an earlier line. */
 TEST(gbuf_calls_edge_confidence_outranks_line) {
-    const char *early = "{\"callee\":\"f\",\"confidence\":0.40,\"strategy\":\"registry\",\"line\":3}";
+    const char *early =
+        "{\"callee\":\"f\",\"confidence\":0.40,\"strategy\":\"registry\",\"line\":3}";
     const char *late = "{\"callee\":\"f\",\"confidence\":0.95,\"strategy\":\"lsp\",\"line\":40}";
 
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 50, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 51, 60, "{}");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 50, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 51, 60, "{}");
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", late);
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", early);
 
@@ -562,8 +370,8 @@ TEST(gbuf_edge_props_merge_keeps_existing_on_empty) {
     const char *lsp = "{\"callee\":\"f\",\"confidence\":0.95,\"strategy\":\"lsp\"}";
 
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", lsp);
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}");
 
@@ -584,9 +392,9 @@ TEST(gbuf_edge_props_merge_keeps_existing_on_empty) {
  * must still dedup to one edge. */
 TEST(gbuf_imports_multi_symbol_dedup) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t consumer =
-        cbm_gbuf_upsert_node(gb, "File", "consumer.ts", "pkg.consumer", "consumer.ts", 1, 1, "{}");
-    int64_t lib = cbm_gbuf_upsert_node(gb, "File", "lib.ts", "pkg.lib", "lib.ts", 1, 1, "{}");
+    int64_t consumer = cbm_gbuf_upsert_node(gb, "File", "consumer.cpp", "pkg.consumer",
+                                            "consumer.cpp", 1, 1, "{}");
+    int64_t lib = cbm_gbuf_upsert_node(gb, "File", "lib.cpp", "pkg.lib", "lib.cpp", 1, 1, "{}");
 
     int64_t eid_a = cbm_gbuf_insert_edge(gb, consumer, lib, "IMPORTS", "{\"local_name\":\"A\"}");
     int64_t eid_b = cbm_gbuf_insert_edge(gb, consumer, lib, "IMPORTS", "{\"local_name\":\"B\"}");
@@ -621,9 +429,9 @@ TEST(gbuf_imports_multi_symbol_dedup) {
  * name still dedups to the same edge. */
 TEST(gbuf_imports_long_local_name_no_collision) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t consumer =
-        cbm_gbuf_upsert_node(gb, "File", "consumer.ts", "pkg.consumer", "consumer.ts", 1, 1, "{}");
-    int64_t lib = cbm_gbuf_upsert_node(gb, "File", "lib.ts", "pkg.lib", "lib.ts", 1, 1, "{}");
+    int64_t consumer = cbm_gbuf_upsert_node(gb, "File", "consumer.cpp", "pkg.consumer",
+                                            "consumer.cpp", 1, 1, "{}");
+    int64_t lib = cbm_gbuf_upsert_node(gb, "File", "lib.cpp", "pkg.lib", "lib.cpp", 1, 1, "{}");
 
     /* 300-char shared prefix, distinct 4-char tails — a truncated verbatim
      * key keeps only the shared prefix and would merge the two edges. */
@@ -658,9 +466,9 @@ TEST(gbuf_imports_long_local_name_no_collision) {
 
 TEST(gbuf_find_edges_by_source_type) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
-    int64_t c = cbm_gbuf_upsert_node(gb, "Function", "c", "pkg.c", "f.go", 11, 15, "{}");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
+    int64_t c = cbm_gbuf_upsert_node(gb, "Function", "c", "pkg.c", "f.cpp", 11, 15, "{}");
 
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}");
     cbm_gbuf_insert_edge(gb, a, c, "CALLS", "{}");
@@ -683,8 +491,8 @@ TEST(gbuf_find_edges_by_source_type) {
 
 TEST(gbuf_find_edges_by_target_type) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
 
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}");
 
@@ -702,8 +510,8 @@ TEST(gbuf_find_edges_by_target_type) {
 
 TEST(gbuf_find_edges_by_type) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
 
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}");
     cbm_gbuf_insert_edge(gb, b, a, "CALLS", "{}");
@@ -720,29 +528,11 @@ TEST(gbuf_find_edges_by_type) {
     PASS();
 }
 
-TEST(gbuf_delete_edges_by_type) {
-    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
-
-    cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}");
-    cbm_gbuf_insert_edge(gb, a, b, "IMPORTS", "{}");
-    ASSERT_EQ(cbm_gbuf_edge_count(gb), 2);
-
-    cbm_gbuf_delete_edges_by_type(gb, "CALLS");
-    ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
-    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "CALLS"), 0);
-    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "IMPORTS"), 1);
-
-    cbm_gbuf_free(gb);
-    PASS();
-}
-
 TEST(gbuf_edge_count_by_type) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
-    int64_t c = cbm_gbuf_upsert_node(gb, "Function", "c", "pkg.c", "f.go", 11, 15, "{}");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
+    int64_t c = cbm_gbuf_upsert_node(gb, "Function", "c", "pkg.c", "f.cpp", 11, 15, "{}");
 
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}");
     cbm_gbuf_insert_edge(gb, a, c, "CALLS", "{}");
@@ -758,33 +548,55 @@ TEST(gbuf_edge_count_by_type) {
 
 /* ── Dump to SQLite ────────────────────────────────────────────── */
 
+/* Dump the buffer to a fresh database and open it. close_dumped() removes it. */
+static char g_dump_path[256];
+
+static cbm_store_t *dump_and_open(cbm_gbuf_t *gb) {
+    snprintf(g_dump_path, sizeof(g_dump_path), "/tmp/cbm_gbuf_dump_XXXXXX");
+    int fd = cbm_mkstemp(g_dump_path);
+    if (fd < 0) {
+        return NULL;
+    }
+    _close(fd);
+    if (cbm_gbuf_dump_to_sqlite(gb, g_dump_path) != 0) {
+        return NULL;
+    }
+    return cbm_store_open_path_query(g_dump_path);
+}
+
+static void close_dumped(cbm_store_t *store) {
+    cbm_store_close(store);
+    (void)cbm_remove_db_sidecars(g_dump_path);
+    (void)cbm_unlink(g_dump_path);
+}
+
 TEST(gbuf_dump_empty) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_NEQ(cbm_gbuf_dump_to_sqlite(gb, NULL), 0);
+    ASSERT_NEQ(cbm_gbuf_dump_to_sqlite(NULL, "unused.db"), 0);
 
-    /* Dump empty buffer should succeed */
-    int rc = cbm_gbuf_flush_to_store(gb, NULL);
-    /* NULL store should be handled gracefully — we just skip */
-    (void)rc;
+    cbm_store_t *store = dump_and_open(gb);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_count_nodes(store, "test"), 0);
+    ASSERT_EQ(cbm_store_count_edges(store, "test"), 0);
 
+    close_dumped(store);
     cbm_gbuf_free(gb);
     PASS();
 }
 
-TEST(gbuf_flush_to_store) {
+TEST(gbuf_dump_counts) {
     /* Create a buffer with some data */
     cbm_gbuf_t *gb = cbm_gbuf_new("test-proj", "/tmp/repo");
-    int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "main", "test-proj::main.go::main", "main.go",
+    int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "main", "test-proj::main::main", "main.cpp",
                                       1, 10, "{}");
-    int64_t n2 = cbm_gbuf_upsert_node(gb, "Function", "helper", "test-proj::helper.go::helper",
-                                      "helper.go", 1, 5, "{}");
+    int64_t n2 = cbm_gbuf_upsert_node(gb, "Function", "helper", "test-proj::helper::helper",
+                                      "helper.cpp", 1, 5, "{}");
     cbm_gbuf_insert_edge(gb, n1, n2, "CALLS", "{}");
 
-    /* Open an in-memory store and flush */
-    cbm_store_t *store = cbm_store_open_memory();
+    /* Dump to a database */
+    cbm_store_t *store = dump_and_open(gb);
     ASSERT_NOT_NULL(store);
-
-    int rc = cbm_gbuf_flush_to_store(gb, store);
-    ASSERT_EQ(rc, 0);
 
     /* Verify data landed in store */
     int node_count = cbm_store_count_nodes(store, "test-proj");
@@ -793,7 +605,7 @@ TEST(gbuf_flush_to_store) {
     int edge_count = cbm_store_count_edges(store, "test-proj");
     ASSERT_EQ(edge_count, 1);
 
-    cbm_store_close(store);
+    close_dumped(store);
     cbm_gbuf_free(gb);
     PASS();
 }
@@ -806,7 +618,7 @@ TEST(gbuf_many_nodes) {
         char name[32], qn[64];
         snprintf(name, sizeof(name), "func_%d", i);
         snprintf(qn, sizeof(qn), "pkg.func_%d", i);
-        int64_t id = cbm_gbuf_upsert_node(gb, "Function", name, qn, "f.go", i, i + 5, "{}");
+        int64_t id = cbm_gbuf_upsert_node(gb, "Function", name, qn, "f.cpp", i, i + 5, "{}");
         ASSERT_GT(id, 0);
     }
     ASSERT_EQ(cbm_gbuf_node_count(gb), 1000);
@@ -825,7 +637,7 @@ TEST(gbuf_many_nodes) {
 TEST(gbuf_upsert_null_qn) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     /* NULL qualified_name → returns 0 (error), no node inserted */
-    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "foo", NULL, "f.go", 1, 5, "{}");
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "foo", NULL, "f.cpp", 1, 5, "{}");
     ASSERT_EQ(id, 0);
     ASSERT_EQ(cbm_gbuf_node_count(gb), 0);
     cbm_gbuf_free(gb);
@@ -835,7 +647,7 @@ TEST(gbuf_upsert_null_qn) {
 TEST(gbuf_upsert_empty_qn) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     /* Empty string QN is valid — it's a non-NULL key */
-    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "anon", "", "f.go", 1, 5, "{}");
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "anon", "", "f.cpp", 1, 5, "{}");
     ASSERT_GT(id, 0);
     ASSERT_EQ(cbm_gbuf_node_count(gb), 1);
 
@@ -849,9 +661,9 @@ TEST(gbuf_upsert_empty_qn) {
 
 TEST(gbuf_upsert_same_qn_updates_all_fields) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t id1 = cbm_gbuf_upsert_node(gb, "Function", "old_name", "pkg.fn", "old.go", 1, 10,
+    int64_t id1 = cbm_gbuf_upsert_node(gb, "Function", "old_name", "pkg.fn", "old.cpp", 1, 10,
                                        "{\"k\":\"v1\"}");
-    int64_t id2 = cbm_gbuf_upsert_node(gb, "Method", "new_name", "pkg.fn", "new.go", 20, 30,
+    int64_t id2 = cbm_gbuf_upsert_node(gb, "Method", "new_name", "pkg.fn", "new.cpp", 20, 30,
                                        "{\"k\":\"v2\"}");
     ASSERT_EQ(id1, id2);
     ASSERT_EQ(cbm_gbuf_node_count(gb), 1);
@@ -861,14 +673,15 @@ TEST(gbuf_upsert_same_qn_updates_all_fields) {
     ASSERT_NOT_NULL(n);
     ASSERT_STR_EQ(n->label, "Method");
     ASSERT_STR_EQ(n->name, "new_name");
-    ASSERT_STR_EQ(n->file_path, "new.go");
+    ASSERT_STR_EQ(n->file_path, "new.cpp");
     ASSERT_EQ(n->start_line, 20);
     ASSERT_EQ(n->end_line, 30);
     /* the winner's own properties, plus both definitions' spans: whichever
      * label survives, a change in either body lands on this node */
-    ASSERT_STR_EQ(n->properties_json,
-                  "{\"k\":\"v2\",\"variants\":[{\"file_path\":\"new.go\",\"start_line\":20,"
-                  "\"end_line\":30},{\"file_path\":\"old.go\",\"start_line\":1,\"end_line\":10}]}");
+    ASSERT_STR_EQ(
+        n->properties_json,
+        "{\"k\":\"v2\",\"variants\":[{\"file_path\":\"new.cpp\",\"start_line\":20,"
+        "\"end_line\":30},{\"file_path\":\"old.cpp\",\"start_line\":1,\"end_line\":10}]}");
 
     cbm_gbuf_free(gb);
     PASS();
@@ -940,10 +753,10 @@ TEST(gbuf_merge_definition_beats_same_qn_macro_c1) {
 }
 
 /* deckhouse pkg/log: a package function and three methods share the QN
- * `pkg.log.Error` (Go method QNs carry no receiver). Every definition that
+ * `pkg.log.Error` (a QN scheme without the receiver). Every definition that
  * collapsed into the node is a span a change can land in, so `variants`
  * holds all four -- in every arrival order. A Function arriving between the
- * methods used to replace the node's list, and logger.go's span came and went
+ * methods used to replace the node's list, and logger.cpp's span came and went
  * with worker scheduling. */
 TEST(gbuf_variants_cross_label_order_independent) {
     static const struct {
@@ -951,10 +764,10 @@ TEST(gbuf_variants_cross_label_order_independent) {
         const char *file;
         int start;
         int end;
-    } defs[] = {{"Method", "pkg/log/logger.go", 227, 232},
-                {"Function", "pkg/log/global.go", 83, 85},
-                {"Method", "pkg/log/fields_test.go", 76, 78},
-                {"Method", "pkg/log/fields_test.go", 85, 87}};
+    } defs[] = {{"Method", "pkg/log/logger.cpp", 227, 232},
+                {"Function", "pkg/log/global.cpp", 83, 85},
+                {"Method", "pkg/log/fields_test.cpp", 76, 78},
+                {"Method", "pkg/log/fields_test.cpp", 85, 87}};
     static const int perms[][4] = {{0, 1, 2, 3}, {1, 0, 2, 3}, {0, 2, 1, 3}, {3, 2, 1, 0},
                                    {1, 3, 0, 2}, {2, 0, 3, 1}, {3, 1, 2, 0}, {0, 3, 1, 2}};
     char first[1024] = "";
@@ -971,10 +784,10 @@ TEST(gbuf_variants_cross_label_order_independent) {
         ASSERT_NOT_NULL(n->properties_json);
         ASSERT_NOT_NULL(
             strstr(n->properties_json,
-                   "{\"file_path\":\"pkg/log/logger.go\",\"start_line\":227,\"end_line\":232}"));
+                   "{\"file_path\":\"pkg/log/logger.cpp\",\"start_line\":227,\"end_line\":232}"));
         ASSERT_NOT_NULL(
             strstr(n->properties_json,
-                   "{\"file_path\":\"pkg/log/global.go\",\"start_line\":83,\"end_line\":85}"));
+                   "{\"file_path\":\"pkg/log/global.cpp\",\"start_line\":83,\"end_line\":85}"));
         if (p == 0) {
             snprintf(first, sizeof(first), "%s", n->properties_json);
         } else {
@@ -995,7 +808,7 @@ TEST(gbuf_variants_keep_every_span) {
         for (int i = 0; i < N_DEFS; i++) {
             int k = order == 0 ? i : N_DEFS - 1 - i;
             char file[32];
-            snprintf(file, sizeof(file), "pb/m%03d.pb.go", k);
+            snprintf(file, sizeof(file), "pb/m%03d.pb.cpp", k);
             cbm_gbuf_upsert_node(gb, "Method", "String", "p.pb.String", file, 10, 12, "{}");
         }
         cbm_gbuf_settle_variants(gb);
@@ -1024,20 +837,20 @@ TEST(gbuf_variants_travel_through_worker_merge) {
         cbm_gbuf_t *main_gb = cbm_gbuf_new("test", "/tmp");
         cbm_gbuf_t *w1 = cbm_gbuf_new("test", "/tmp");
         cbm_gbuf_t *w2 = cbm_gbuf_new("test", "/tmp");
-        cbm_gbuf_upsert_node(w1, "Method", "X", "p.X", "a.go", 10, 12, "{}");
-        cbm_gbuf_upsert_node(w1, "Method", "X", "p.X", "b.go", 5, 6, "{}");
-        cbm_gbuf_upsert_node(w2, "Method", "X", "p.X", "c.go", 1, 2, "{}");
-        cbm_gbuf_upsert_node(w2, "Function", "X", "p.X", "d.go", 3, 4, "{}");
+        cbm_gbuf_upsert_node(w1, "Method", "X", "p.X", "a.cpp", 10, 12, "{}");
+        cbm_gbuf_upsert_node(w1, "Method", "X", "p.X", "b.cpp", 5, 6, "{}");
+        cbm_gbuf_upsert_node(w2, "Method", "X", "p.X", "c.cpp", 1, 2, "{}");
+        cbm_gbuf_upsert_node(w2, "Function", "X", "p.X", "d.cpp", 3, 4, "{}");
         ASSERT_EQ(cbm_gbuf_merge(main_gb, order == 0 ? w1 : w2), 0);
         ASSERT_EQ(cbm_gbuf_merge(main_gb, order == 0 ? w2 : w1), 0);
         cbm_gbuf_settle_variants(main_gb);
         const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(main_gb, "p.X");
         ASSERT_NOT_NULL(n);
         ASSERT_STR_EQ(n->properties_json,
-                      "{\"variants\":[{\"file_path\":\"a.go\",\"start_line\":10,\"end_line\":12},"
-                      "{\"file_path\":\"b.go\",\"start_line\":5,\"end_line\":6},"
-                      "{\"file_path\":\"c.go\",\"start_line\":1,\"end_line\":2},"
-                      "{\"file_path\":\"d.go\",\"start_line\":3,\"end_line\":4}]}");
+                      "{\"variants\":[{\"file_path\":\"a.cpp\",\"start_line\":10,\"end_line\":12},"
+                      "{\"file_path\":\"b.cpp\",\"start_line\":5,\"end_line\":6},"
+                      "{\"file_path\":\"c.cpp\",\"start_line\":1,\"end_line\":2},"
+                      "{\"file_path\":\"d.cpp\",\"start_line\":3,\"end_line\":4}]}");
         if (order == 0) {
             snprintf(first, sizeof(first), "%s", n->properties_json);
         } else {
@@ -1058,8 +871,8 @@ TEST(gbuf_variants_written_once_at_export) {
     for (int via_worker = 0; via_worker < 2; via_worker++) {
         cbm_gbuf_t *main_gb = cbm_gbuf_new("test", "/tmp");
         cbm_gbuf_t *w = via_worker ? cbm_gbuf_new("test", "/tmp") : main_gb;
-        cbm_gbuf_upsert_node(w, "Method", "X", "p.X", "a.go", 10, 12, "{\"k\":1}");
-        cbm_gbuf_upsert_node(w, "Method", "X", "p.X", "b.go", 5, 6, "{\"k\":1}");
+        cbm_gbuf_upsert_node(w, "Method", "X", "p.X", "a.cpp", 10, 12, "{\"k\":1}");
+        cbm_gbuf_upsert_node(w, "Method", "X", "p.X", "b.cpp", 5, 6, "{\"k\":1}");
         if (via_worker) {
             ASSERT_EQ(cbm_gbuf_merge(main_gb, w), 0);
             cbm_gbuf_free(w);
@@ -1087,7 +900,7 @@ TEST(gbuf_upsert_long_qn) {
     memset(long_qn, 'a', 1200);
     long_qn[1200] = '\0';
 
-    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "long", long_qn, "f.go", 1, 5, "{}");
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "long", long_qn, "f.cpp", 1, 5, "{}");
     ASSERT_GT(id, 0);
 
     const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gb, long_qn);
@@ -1100,7 +913,7 @@ TEST(gbuf_upsert_long_qn) {
 
 TEST(gbuf_find_by_qn_missing) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "f.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "f.cpp", 1, 5, "{}");
 
     ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "does.not.exist"));
     ASSERT_NULL(cbm_gbuf_find_by_qn(gb, ""));
@@ -1112,7 +925,7 @@ TEST(gbuf_find_by_qn_missing) {
 
 TEST(gbuf_find_by_id_missing) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "f.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "f.cpp", 1, 5, "{}");
 
     ASSERT_NULL(cbm_gbuf_find_by_id(gb, 0));
     ASSERT_NULL(cbm_gbuf_find_by_id(gb, -1));
@@ -1125,7 +938,7 @@ TEST(gbuf_find_by_id_missing) {
 
 TEST(gbuf_find_by_label_no_matches) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "f.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "f.cpp", 1, 5, "{}");
 
     const cbm_gbuf_node_t **nodes = NULL;
     int count = 0;
@@ -1139,10 +952,10 @@ TEST(gbuf_find_by_label_no_matches) {
 
 TEST(gbuf_find_by_name_multiple) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    cbm_gbuf_upsert_node(gb, "Function", "init", "a.init", "a.go", 1, 5, "{}");
-    cbm_gbuf_upsert_node(gb, "Function", "init", "b.init", "b.go", 1, 5, "{}");
-    cbm_gbuf_upsert_node(gb, "Method", "init", "c.S.init", "c.go", 1, 5, "{}");
-    cbm_gbuf_upsert_node(gb, "Function", "other", "d.other", "d.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "init", "a.init", "a.cpp", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "init", "b.init", "b.cpp", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "init", "c.S.init", "c.cpp", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "other", "d.other", "d.cpp", 1, 5, "{}");
 
     const cbm_gbuf_node_t **nodes = NULL;
     int count = 0;
@@ -1162,33 +975,6 @@ TEST(gbuf_find_by_name_multiple) {
     PASS();
 }
 
-TEST(gbuf_delete_by_label_cascades_edges) {
-    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t f = cbm_gbuf_upsert_node(gb, "Function", "fn", "pkg.fn", "f.go", 1, 5, "{}");
-    int64_t c = cbm_gbuf_upsert_node(gb, "Class", "Cls", "pkg.Cls", "f.go", 10, 20, "{}");
-    int64_t m = cbm_gbuf_upsert_node(gb, "Method", "meth", "pkg.Cls.meth", "f.go", 12, 18, "{}");
-
-    /* Edges: fn→Cls, fn→meth, meth→fn */
-    cbm_gbuf_insert_edge(gb, f, c, "CALLS", "{}");
-    cbm_gbuf_insert_edge(gb, f, m, "CALLS", "{}");
-    cbm_gbuf_insert_edge(gb, m, f, "CALLS", "{}");
-    ASSERT_EQ(cbm_gbuf_edge_count(gb), 3);
-
-    /* Delete all Class nodes — should remove fn→Cls edge only */
-    cbm_gbuf_delete_by_label(gb, "Class");
-    ASSERT_EQ(cbm_gbuf_node_count(gb), 2);
-    ASSERT_EQ(cbm_gbuf_edge_count(gb), 2); /* fn→meth and meth→fn survive */
-
-    /* Verify edge source/target type lookups are consistent after cascade */
-    const cbm_gbuf_edge_t **edges = NULL;
-    int ecount = 0;
-    cbm_gbuf_find_edges_by_source_type(gb, f, "CALLS", &edges, &ecount);
-    ASSERT_EQ(ecount, 1); /* only fn→meth remains */
-
-    cbm_gbuf_free(gb);
-    PASS();
-}
-
 TEST(gbuf_node_count_empty) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     ASSERT_EQ(cbm_gbuf_node_count(gb), 0);
@@ -1203,7 +989,7 @@ TEST(gbuf_upsert_100_nodes_stress) {
         char name[32], qn[64];
         snprintf(name, sizeof(name), "f%d", i);
         snprintf(qn, sizeof(qn), "pkg.f%d", i);
-        int64_t id = cbm_gbuf_upsert_node(gb, "Function", name, qn, "f.go", i, i + 1, "{}");
+        int64_t id = cbm_gbuf_upsert_node(gb, "Function", name, qn, "f.cpp", i, i + 1, "{}");
         ASSERT_GT(id, 0);
     }
     ASSERT_EQ(cbm_gbuf_node_count(gb), 100);
@@ -1234,8 +1020,8 @@ TEST(gbuf_edge_nonexistent_endpoints) {
 
 TEST(gbuf_edge_dedup_merges_properties) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
 
     int64_t eid1 = cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{\"weight\":1}");
     int64_t eid2 = cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{\"weight\":5}");
@@ -1270,41 +1056,11 @@ TEST(gbuf_edge_count_by_type_missing) {
     PASS();
 }
 
-TEST(gbuf_delete_edges_preserves_other_types) {
-    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
-    int64_t c = cbm_gbuf_upsert_node(gb, "Function", "c", "pkg.c", "f.go", 11, 15, "{}");
-
-    cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}");
-    cbm_gbuf_insert_edge(gb, b, c, "CALLS", "{}");
-    cbm_gbuf_insert_edge(gb, a, b, "IMPORTS", "{}");
-    cbm_gbuf_insert_edge(gb, a, c, "HTTP_CALLS", "{}");
-    ASSERT_EQ(cbm_gbuf_edge_count(gb), 4);
-
-    cbm_gbuf_delete_edges_by_type(gb, "CALLS");
-    ASSERT_EQ(cbm_gbuf_edge_count(gb), 2);
-    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "CALLS"), 0);
-    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "IMPORTS"), 1);
-    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "HTTP_CALLS"), 1);
-
-    /* Verify secondary indexes are consistent after rebuild */
-    const cbm_gbuf_edge_t **edges = NULL;
-    int count = 0;
-    cbm_gbuf_find_edges_by_source_type(gb, a, "IMPORTS", &edges, &count);
-    ASSERT_EQ(count, 1);
-    cbm_gbuf_find_edges_by_target_type(gb, c, "HTTP_CALLS", &edges, &count);
-    ASSERT_EQ(count, 1);
-
-    cbm_gbuf_free(gb);
-    PASS();
-}
-
 TEST(gbuf_find_edges_by_target_type_multiple) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
-    int64_t c = cbm_gbuf_upsert_node(gb, "Function", "c", "pkg.c", "f.go", 11, 15, "{}");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
+    int64_t c = cbm_gbuf_upsert_node(gb, "Function", "c", "pkg.c", "f.cpp", 11, 15, "{}");
 
     /* Both a and c call b */
     cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}");
@@ -1330,13 +1086,14 @@ TEST(gbuf_merge_overlapping_qns) {
     cbm_gbuf_t *src = cbm_gbuf_new("test", "/tmp");
 
     /* dst has node with QN "pkg.fn" */
-    cbm_gbuf_upsert_node(dst, "Function", "fn_old", "pkg.fn", "old.go", 1, 10,
+    cbm_gbuf_upsert_node(dst, "Function", "fn_old", "pkg.fn", "old.cpp", 1, 10,
                          "{\"from\":\"dst\"}");
-    cbm_gbuf_upsert_node(dst, "Function", "unique_dst", "pkg.unique_dst", "u.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(dst, "Function", "unique_dst", "pkg.unique_dst", "u.cpp", 1, 5, "{}");
 
     /* src has same QN with different fields — src should win */
-    cbm_gbuf_upsert_node(src, "Method", "fn_new", "pkg.fn", "new.go", 20, 30, "{\"from\":\"src\"}");
-    cbm_gbuf_upsert_node(src, "Function", "unique_src", "pkg.unique_src", "s.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(src, "Method", "fn_new", "pkg.fn", "new.cpp", 20, 30,
+                         "{\"from\":\"src\"}");
+    cbm_gbuf_upsert_node(src, "Function", "unique_src", "pkg.unique_src", "s.cpp", 1, 5, "{}");
 
     int rc = cbm_gbuf_merge(dst, src);
     ASSERT_EQ(rc, 0);
@@ -1350,12 +1107,13 @@ TEST(gbuf_merge_overlapping_qns) {
     ASSERT_NOT_NULL(n);
     ASSERT_STR_EQ(n->label, "Method");
     ASSERT_STR_EQ(n->name, "fn_new");
-    ASSERT_STR_EQ(n->file_path, "new.go");
+    ASSERT_STR_EQ(n->file_path, "new.cpp");
     ASSERT_EQ(n->start_line, 20);
     /* src's properties, plus both definitions' spans (same rule as upsert) */
-    ASSERT_STR_EQ(n->properties_json,
-                  "{\"from\":\"src\",\"variants\":[{\"file_path\":\"new.go\",\"start_line\":20,"
-                  "\"end_line\":30},{\"file_path\":\"old.go\",\"start_line\":1,\"end_line\":10}]}");
+    ASSERT_STR_EQ(
+        n->properties_json,
+        "{\"from\":\"src\",\"variants\":[{\"file_path\":\"new.cpp\",\"start_line\":20,"
+        "\"end_line\":30},{\"file_path\":\"old.cpp\",\"start_line\":1,\"end_line\":10}]}");
 
     /* Both unique nodes present */
     ASSERT_NOT_NULL(cbm_gbuf_find_by_qn(dst, "pkg.unique_dst"));
@@ -1371,13 +1129,13 @@ TEST(gbuf_merge_edge_dedup) {
     cbm_gbuf_t *dst = cbm_gbuf_new_shared_ids("test", "/tmp", &shared);
     cbm_gbuf_t *src = cbm_gbuf_new_shared_ids("test", "/tmp", &shared);
 
-    int64_t a = cbm_gbuf_upsert_node(dst, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(dst, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t a = cbm_gbuf_upsert_node(dst, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(dst, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
     cbm_gbuf_insert_edge(dst, a, b, "CALLS", "{}");
 
     /* src has same nodes (by QN) and same edge */
-    cbm_gbuf_upsert_node(src, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    cbm_gbuf_upsert_node(src, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    cbm_gbuf_upsert_node(src, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    cbm_gbuf_upsert_node(src, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
     /* This edge's src/target IDs differ from dst's, but after merge remap
      * it becomes the same (src, tgt, type) tuple → deduped */
     int64_t sa = cbm_gbuf_find_by_qn(src, "pkg.a")->id;
@@ -1399,8 +1157,8 @@ TEST(gbuf_merge_empty_src_into_populated_dst) {
     cbm_gbuf_t *dst = cbm_gbuf_new("test", "/tmp");
     cbm_gbuf_t *src = cbm_gbuf_new("test", "/tmp");
 
-    cbm_gbuf_upsert_node(dst, "Function", "foo", "pkg.foo", "f.go", 1, 5, "{}");
-    cbm_gbuf_upsert_node(dst, "Function", "bar", "pkg.bar", "f.go", 6, 10, "{}");
+    cbm_gbuf_upsert_node(dst, "Function", "foo", "pkg.foo", "f.cpp", 1, 5, "{}");
+    cbm_gbuf_upsert_node(dst, "Function", "bar", "pkg.bar", "f.cpp", 6, 10, "{}");
 
     int rc = cbm_gbuf_merge(dst, src);
     ASSERT_EQ(rc, 0);
@@ -1415,8 +1173,8 @@ TEST(gbuf_merge_populated_src_into_empty_dst) {
     cbm_gbuf_t *dst = cbm_gbuf_new("test", "/tmp");
     cbm_gbuf_t *src = cbm_gbuf_new("test", "/tmp");
 
-    int64_t a = cbm_gbuf_upsert_node(src, "Function", "foo", "pkg.foo", "f.go", 1, 5, "{}");
-    int64_t b = cbm_gbuf_upsert_node(src, "Function", "bar", "pkg.bar", "f.go", 6, 10, "{}");
+    int64_t a = cbm_gbuf_upsert_node(src, "Function", "foo", "pkg.foo", "f.cpp", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(src, "Function", "bar", "pkg.bar", "f.cpp", 6, 10, "{}");
     cbm_gbuf_insert_edge(src, a, b, "CALLS", "{}");
 
     int rc = cbm_gbuf_merge(dst, src);
@@ -1444,30 +1202,16 @@ TEST(gbuf_merge_null_args) {
 
 /* ── Flush / merge-into-store tests ───────────────────────────── */
 
-TEST(gbuf_flush_to_store_null) {
-    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
-    /* NULL store returns -1 */
-    ASSERT_EQ(cbm_gbuf_flush_to_store(gb, NULL), -1);
-    /* NULL gbuf returns -1 */
-    cbm_store_t *store = cbm_store_open_memory();
-    ASSERT_EQ(cbm_gbuf_flush_to_store(NULL, store), -1);
-    cbm_store_close(store);
-    cbm_gbuf_free(gb);
-    PASS();
-}
-
-TEST(gbuf_flush_verify_store_data) {
+TEST(gbuf_dump_verify_store_data) {
     cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/repo");
-    int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "alpha", "proj::alpha", "a.go", 1, 10, "{}");
-    int64_t n2 = cbm_gbuf_upsert_node(gb, "Class", "Beta", "proj::Beta", "b.go", 1, 20, "{}");
-    int64_t n3 = cbm_gbuf_upsert_node(gb, "Function", "gamma", "proj::gamma", "c.go", 1, 5, "{}");
+    int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "alpha", "proj::alpha", "a.cpp", 1, 10, "{}");
+    int64_t n2 = cbm_gbuf_upsert_node(gb, "Class", "Beta", "proj::Beta", "b.cpp", 1, 20, "{}");
+    int64_t n3 = cbm_gbuf_upsert_node(gb, "Function", "gamma", "proj::gamma", "c.cpp", 1, 5, "{}");
     cbm_gbuf_insert_edge(gb, n1, n2, "CALLS", "{}");
     cbm_gbuf_insert_edge(gb, n1, n3, "IMPORTS", "{}");
 
-    cbm_store_t *store = cbm_store_open_memory();
+    cbm_store_t *store = dump_and_open(gb);
     ASSERT_NOT_NULL(store);
-    int rc = cbm_gbuf_flush_to_store(gb, store);
-    ASSERT_EQ(rc, 0);
 
     /* Verify counts */
     ASSERT_EQ(cbm_store_count_nodes(store, "proj"), 3);
@@ -1475,7 +1219,7 @@ TEST(gbuf_flush_verify_store_data) {
 
     /* Verify node lookup by QN */
     cbm_node_t out;
-    rc = cbm_store_find_node_by_qn(store, "proj", "proj::alpha", &out);
+    int rc = cbm_store_find_node_by_qn(store, "proj", "proj::alpha", &out);
     ASSERT_EQ(rc, CBM_STORE_OK);
     ASSERT_STR_EQ(out.name, "alpha");
     ASSERT_STR_EQ(out.label, "Function");
@@ -1486,45 +1230,8 @@ TEST(gbuf_flush_verify_store_data) {
     ASSERT_STR_EQ(out.label, "Class");
     cbm_node_free_fields(&out);
 
-    cbm_store_close(store);
+    close_dumped(store);
     cbm_gbuf_free(gb);
-    PASS();
-}
-
-TEST(gbuf_merge_into_store_preserves) {
-    /* First, flush initial data via flush_to_store */
-    cbm_gbuf_t *gb1 = cbm_gbuf_new("proj", "/tmp/repo");
-    cbm_gbuf_upsert_node(gb1, "Function", "existing", "proj::existing", "e.go", 1, 10, "{}");
-
-    cbm_store_t *store = cbm_store_open_memory();
-    ASSERT_NOT_NULL(store);
-    cbm_store_upsert_project(store, "proj", "/tmp/repo");
-    int rc = cbm_gbuf_flush_to_store(gb1, store);
-    ASSERT_EQ(rc, 0);
-    ASSERT_EQ(cbm_store_count_nodes(store, "proj"), 1);
-
-    /* Now merge_into_store with new data — should NOT delete existing */
-    cbm_gbuf_t *gb2 = cbm_gbuf_new("proj", "/tmp/repo");
-    cbm_gbuf_upsert_node(gb2, "Function", "newone", "proj::newone", "n.go", 1, 5, "{}");
-
-    rc = cbm_gbuf_merge_into_store(gb2, store);
-    ASSERT_EQ(rc, 0);
-
-    /* Both nodes should exist */
-    ASSERT_EQ(cbm_store_count_nodes(store, "proj"), 2);
-
-    cbm_node_t out;
-    rc = cbm_store_find_node_by_qn(store, "proj", "proj::existing", &out);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    cbm_node_free_fields(&out);
-
-    rc = cbm_store_find_node_by_qn(store, "proj", "proj::newone", &out);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    cbm_node_free_fields(&out);
-
-    cbm_store_close(store);
-    cbm_gbuf_free(gb1);
-    cbm_gbuf_free(gb2);
     PASS();
 }
 
@@ -1535,10 +1242,10 @@ TEST(gbuf_shared_ids_unique) {
     cbm_gbuf_t *gb1 = cbm_gbuf_new_shared_ids("test", "/tmp", &shared);
     cbm_gbuf_t *gb2 = cbm_gbuf_new_shared_ids("test", "/tmp", &shared);
 
-    int64_t id1 = cbm_gbuf_upsert_node(gb1, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
-    int64_t id2 = cbm_gbuf_upsert_node(gb2, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
-    int64_t id3 = cbm_gbuf_upsert_node(gb1, "Function", "c", "pkg.c", "f.go", 11, 15, "{}");
-    int64_t id4 = cbm_gbuf_upsert_node(gb2, "Function", "d", "pkg.d", "f.go", 16, 20, "{}");
+    int64_t id1 = cbm_gbuf_upsert_node(gb1, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
+    int64_t id2 = cbm_gbuf_upsert_node(gb2, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
+    int64_t id3 = cbm_gbuf_upsert_node(gb1, "Function", "c", "pkg.c", "f.cpp", 11, 15, "{}");
+    int64_t id4 = cbm_gbuf_upsert_node(gb2, "Function", "d", "pkg.d", "f.cpp", 16, 20, "{}");
 
     /* All IDs must be unique */
     ASSERT_NEQ(id1, id2);
@@ -1563,7 +1270,7 @@ TEST(gbuf_shared_ids_null_fallback) {
     /* NULL id_source → behaves like cbm_gbuf_new() */
     cbm_gbuf_t *gb = cbm_gbuf_new_shared_ids("test", "/tmp", NULL);
     ASSERT_NOT_NULL(gb);
-    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
     ASSERT_EQ(id, 1);
     cbm_gbuf_free(gb);
     PASS();
@@ -1576,7 +1283,7 @@ TEST(gbuf_next_id_set_next_id_roundtrip) {
     ASSERT_EQ(cbm_gbuf_next_id(gb), 1);
 
     /* Insert a node, next_id advances */
-    cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.cpp", 1, 5, "{}");
     ASSERT_EQ(cbm_gbuf_next_id(gb), 2);
 
     /* Set next_id to an arbitrary value */
@@ -1584,7 +1291,7 @@ TEST(gbuf_next_id_set_next_id_roundtrip) {
     ASSERT_EQ(cbm_gbuf_next_id(gb), 100);
 
     /* Next insert uses the new base */
-    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.cpp", 6, 10, "{}");
     ASSERT_EQ(id, 100);
     ASSERT_EQ(cbm_gbuf_next_id(gb), 101);
 
@@ -1602,25 +1309,23 @@ TEST(gbuf_next_id_null_safe) {
 
 /* ── Flush edge case: orphan edges skipped ────────────────────── */
 
-TEST(gbuf_flush_skips_orphan_edges) {
+TEST(gbuf_dump_skips_orphan_edges) {
     cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/repo");
-    int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "real", "proj::real", "f.go", 1, 5, "{}");
+    int64_t n1 = cbm_gbuf_upsert_node(gb, "Function", "real", "proj::real", "f.cpp", 1, 5, "{}");
 
     /* Valid edge */
     cbm_gbuf_insert_edge(gb, n1, n1, "CALLS", "{}");
     /* Orphan edge — target ID 9999 does not map to any node */
     cbm_gbuf_insert_edge(gb, n1, 9999, "CALLS", "{}");
 
-    cbm_store_t *store = cbm_store_open_memory();
+    cbm_store_t *store = dump_and_open(gb);
     ASSERT_NOT_NULL(store);
-    int rc = cbm_gbuf_flush_to_store(gb, store);
-    ASSERT_EQ(rc, 0);
 
     /* Only the valid edge should land in the store */
     ASSERT_EQ(cbm_store_count_nodes(store, "proj"), 1);
     ASSERT_EQ(cbm_store_count_edges(store, "proj"), 1);
 
-    cbm_store_close(store);
+    close_dumped(store);
     cbm_gbuf_free(gb);
     PASS();
 }
@@ -1671,7 +1376,7 @@ TEST(gbuf_dump_failure_logs_reason) {
 
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp/repo");
     ASSERT_NOT_NULL(gb);
-    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "main", "pkg.main", "main.go", 1, 10, "{}");
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "main", "pkg.main", "main.cpp", 1, 10, "{}");
     ASSERT_GT(id, 0);
 
     capture_logs_start();
@@ -1735,39 +1440,41 @@ typedef struct {
 } gbuf_batch_fixture_t;
 
 static void build_batch_delete_fixture(cbm_gbuf_t *gb, gbuf_batch_fixture_t *fx) {
-    fx->f0_file = cbm_gbuf_upsert_node(gb, "File", "f0.go", "p.f0.__file__", "f0.go", 0, 0, "{}");
-    fx->f0_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f0.init", "f0.go", 1, 5, "{}");
+    fx->f0_file = cbm_gbuf_upsert_node(gb, "File", "f0.cpp", "p.f0.__file__", "f0.cpp", 0, 0, "{}");
+    fx->f0_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f0.init", "f0.cpp", 1, 5, "{}");
     fx->f0_helper =
-        cbm_gbuf_upsert_node(gb, "Function", "Helper", "p.f0.Helper", "f0.go", 6, 12, "{}");
-    fx->f0_only = cbm_gbuf_upsert_node(gb, "Function", "OnlyDeleted", "p.f0.OnlyDeleted", "f0.go",
+        cbm_gbuf_upsert_node(gb, "Function", "Helper", "p.f0.Helper", "f0.cpp", 6, 12, "{}");
+    fx->f0_only = cbm_gbuf_upsert_node(gb, "Function", "OnlyDeleted", "p.f0.OnlyDeleted", "f0.cpp",
                                        13, 18, "{}");
 
-    fx->f1_file = cbm_gbuf_upsert_node(gb, "File", "f1.go", "p.f1.__file__", "f1.go", 0, 0, "{}");
-    fx->f1_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f1.init", "f1.go", 1, 5, "{}");
-    fx->f1_cls = cbm_gbuf_upsert_node(gb, "Class", "Widget", "p.f1.Widget", "f1.go", 6, 20, "{}");
-    /* Variant span collision whose surviving winner lives in f1.go (deleted). */
-    cbm_gbuf_upsert_node(gb, "Function", "dup_del", "p.dup_del", "f1.go", 21, 25, "{}");
-    cbm_gbuf_upsert_node(gb, "Function", "dup_del", "p.dup_del", "f2.go", 21, 25, "{}");
+    fx->f1_file = cbm_gbuf_upsert_node(gb, "File", "f1.cpp", "p.f1.__file__", "f1.cpp", 0, 0, "{}");
+    fx->f1_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f1.init", "f1.cpp", 1, 5, "{}");
+    fx->f1_cls = cbm_gbuf_upsert_node(gb, "Class", "Widget", "p.f1.Widget", "f1.cpp", 6, 20, "{}");
+    /* Variant span collision whose surviving winner lives in f1.cpp (deleted). */
+    cbm_gbuf_upsert_node(gb, "Function", "dup_del", "p.dup_del", "f1.cpp", 21, 25, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "dup_del", "p.dup_del", "f2.cpp", 21, 25, "{}");
 
-    fx->f2_file = cbm_gbuf_upsert_node(gb, "File", "f2.go", "p.f2.__file__", "f2.go", 0, 0, "{}");
-    fx->f2_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f2.init", "f2.go", 1, 5, "{}");
+    fx->f2_file = cbm_gbuf_upsert_node(gb, "File", "f2.cpp", "p.f2.__file__", "f2.cpp", 0, 0, "{}");
+    fx->f2_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f2.init", "f2.cpp", 1, 5, "{}");
     fx->f2_helper =
-        cbm_gbuf_upsert_node(gb, "Function", "Helper", "p.f2.Helper", "f2.go", 6, 12, "{}");
+        cbm_gbuf_upsert_node(gb, "Function", "Helper", "p.f2.Helper", "f2.cpp", 6, 12, "{}");
 
-    fx->f3_file = cbm_gbuf_upsert_node(gb, "File", "f3.go", "p.f3.__file__", "f3.go", 0, 0, "{}");
-    fx->f3_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f3.init", "f3.go", 1, 5, "{}");
-    fx->f3_method = cbm_gbuf_upsert_node(gb, "Method", "Run", "p.f3.Svc.Run", "f3.go", 6, 15, "{}");
-    /* Surviving variant span collision across f3.go and f4.go. */
-    cbm_gbuf_upsert_node(gb, "Function", "dup_keep", "p.dup_keep", "f3.go", 20, 24, "{}");
-    cbm_gbuf_upsert_node(gb, "Function", "dup_keep", "p.dup_keep", "f4.go", 20, 24, "{}");
+    fx->f3_file = cbm_gbuf_upsert_node(gb, "File", "f3.cpp", "p.f3.__file__", "f3.cpp", 0, 0, "{}");
+    fx->f3_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f3.init", "f3.cpp", 1, 5, "{}");
+    fx->f3_method =
+        cbm_gbuf_upsert_node(gb, "Method", "Run", "p.f3.Svc.Run", "f3.cpp", 6, 15, "{}");
+    /* Surviving variant span collision across f3.cpp and f4.cpp. */
+    cbm_gbuf_upsert_node(gb, "Function", "dup_keep", "p.dup_keep", "f3.cpp", 20, 24, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "dup_keep", "p.dup_keep", "f4.cpp", 20, 24, "{}");
 
-    fx->f4_file = cbm_gbuf_upsert_node(gb, "File", "f4.go", "p.f4.__file__", "f4.go", 0, 0, "{}");
-    fx->f4_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f4.init", "f4.go", 1, 5, "{}");
-    fx->f4_cls = cbm_gbuf_upsert_node(gb, "Class", "Service", "p.f4.Service", "f4.go", 6, 20, "{}");
+    fx->f4_file = cbm_gbuf_upsert_node(gb, "File", "f4.cpp", "p.f4.__file__", "f4.cpp", 0, 0, "{}");
+    fx->f4_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f4.init", "f4.cpp", 1, 5, "{}");
+    fx->f4_cls =
+        cbm_gbuf_upsert_node(gb, "Class", "Service", "p.f4.Service", "f4.cpp", 6, 20, "{}");
 
-    fx->f5_file = cbm_gbuf_upsert_node(gb, "File", "f5.go", "p.f5.__file__", "f5.go", 0, 0, "{}");
+    fx->f5_file = cbm_gbuf_upsert_node(gb, "File", "f5.cpp", "p.f5.__file__", "f5.cpp", 0, 0, "{}");
     fx->f5_helper =
-        cbm_gbuf_upsert_node(gb, "Function", "Helper", "p.f5.Helper", "f5.go", 1, 8, "{}");
+        cbm_gbuf_upsert_node(gb, "Function", "Helper", "p.f5.Helper", "f5.cpp", 1, 8, "{}");
 
     /* Intra-deleted and deleted-to-deleted edges */
     cbm_gbuf_insert_edge(gb, fx->f0_init, fx->f0_helper, "CALLS", "{}");
@@ -1803,7 +1510,7 @@ TEST(gbuf_delete_by_files_matches_single_delete_parity) {
     build_batch_delete_fixture(single_gb, &sf);
     build_batch_delete_fixture(batch_gb, &bf);
 
-    const char *to_delete[] = {"f0.go", "f1.go", "f2.go"};
+    const char *to_delete[] = {"f0.cpp", "f1.cpp", "f2.cpp"};
     int single_del = 0;
     for (int i = 0; i < 3; i++) {
         int rc = cbm_gbuf_delete_by_file(single_gb, to_delete[i]);
@@ -1908,9 +1615,9 @@ TEST(gbuf_delete_by_files_matches_single_delete_parity) {
     ASSERT_EQ(ecount, 2);
 
     /* Re-inserting a previously deleted QN works cleanly and does not resurrect
-     * the old tombstoned node on store flush. */
+     * the old tombstoned node in the dump. */
     int64_t fresh_id =
-        cbm_gbuf_upsert_node(batch_gb, "Function", "init", "p.f0.init", "f0.go", 10, 20, "{}");
+        cbm_gbuf_upsert_node(batch_gb, "Function", "init", "p.f0.init", "f0.cpp", 10, 20, "{}");
     ASSERT_GT(fresh_id, 0);
     ASSERT_NEQ(fresh_id, bf.f0_init);
     int64_t fresh_edge = cbm_gbuf_insert_edge(batch_gb, bf.f3_init, fresh_id, "CALLS", "{}");
@@ -1925,22 +1632,20 @@ TEST(gbuf_delete_by_files_matches_single_delete_parity) {
     ASSERT_GT(reinserted_e, 0);
     ASSERT_EQ(cbm_gbuf_edge_count(batch_gb), 7);
 
-    /* Flush both buffers to verify dump liveness matches. */
-    cbm_store_t *s_single = cbm_store_open_memory();
-    cbm_store_t *s_batch = cbm_store_open_memory();
+    /* Dump both buffers to verify dump liveness matches. */
+    cbm_store_t *s_single = dump_and_open(single_gb);
     ASSERT_NOT_NULL(s_single);
-    ASSERT_NOT_NULL(s_batch);
-    ASSERT_EQ(cbm_gbuf_flush_to_store(single_gb, s_single), 0);
-    ASSERT_EQ(cbm_gbuf_flush_to_store(batch_gb, s_batch), 0);
     ASSERT_EQ(cbm_store_count_nodes(s_single, "proj"), 9);
     ASSERT_EQ(cbm_store_count_edges(s_single, "proj"), 5);
+    close_dumped(s_single);
     /* batch_gb has +1 fresh node, +1 valid edge (the orphan edge to deleted
-     * f2_init is dropped by flush). */
+     * f2_init is dropped by the dump). */
+    cbm_store_t *s_batch = dump_and_open(batch_gb);
+    ASSERT_NOT_NULL(s_batch);
     ASSERT_EQ(cbm_store_count_nodes(s_batch, "proj"), 10);
     ASSERT_EQ(cbm_store_count_edges(s_batch, "proj"), 6);
+    close_dumped(s_batch);
 
-    cbm_store_close(s_single);
-    cbm_store_close(s_batch);
     cbm_gbuf_free(single_gb);
     cbm_gbuf_free(batch_gb);
     PASS();
@@ -1950,18 +1655,18 @@ TEST(gbuf_delete_by_files_edge_cases) {
     cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/repo");
     ASSERT_NOT_NULL(gb);
 
-    int64_t a1 = cbm_gbuf_upsert_node(gb, "Function", "fa", "p.fa", "a.go", 1, 5, "{}");
-    int64_t b1 = cbm_gbuf_upsert_node(gb, "Function", "fb", "p.fb", "b.go", 1, 5, "{}");
-    int64_t c1 = cbm_gbuf_upsert_node(gb, "Function", "fc", "p.fc", "c.go", 1, 5, "{}");
+    int64_t a1 = cbm_gbuf_upsert_node(gb, "Function", "fa", "p.fa", "a.cpp", 1, 5, "{}");
+    int64_t b1 = cbm_gbuf_upsert_node(gb, "Function", "fb", "p.fb", "b.cpp", 1, 5, "{}");
+    int64_t c1 = cbm_gbuf_upsert_node(gb, "Function", "fc", "p.fc", "c.cpp", 1, 5, "{}");
     cbm_gbuf_insert_edge(gb, a1, b1, "CALLS", "{}");
     cbm_gbuf_insert_edge(gb, b1, c1, "CALLS", "{}");
 
     /* Invalid inputs return -1 (CBM_NOT_FOUND). */
-    const char *one[] = {"a.go"};
+    const char *one[] = {"a.cpp"};
     ASSERT_EQ(cbm_gbuf_delete_by_files(NULL, one, 1), -1);
     ASSERT_EQ(cbm_gbuf_delete_by_files(gb, one, -1), -1);
     ASSERT_EQ(cbm_gbuf_delete_by_files(gb, NULL, 2), -1);
-    ASSERT_EQ(cbm_gbuf_delete_by_file(NULL, "a.go"), -1);
+    ASSERT_EQ(cbm_gbuf_delete_by_file(NULL, "a.cpp"), -1);
     ASSERT_EQ(cbm_gbuf_delete_by_file(gb, NULL), -1);
 
     /* Zero count and all-NULL arrays are no-ops and scan zero nodes/edges. */
@@ -1979,13 +1684,13 @@ TEST(gbuf_delete_by_files_edge_cases) {
 
     /* Non-existent paths only: scans nodes once, deletes 0, skips edge cascade. */
     es0 = atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed);
-    const char *missing[] = {"nope1.go", "nope2.go"};
+    const char *missing[] = {"nope1.cpp", "nope2.cpp"};
     ASSERT_EQ(cbm_gbuf_delete_by_files(gb, missing, 2), 0);
     ASSERT_EQ(atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed) - es0, 0);
     ASSERT_EQ(cbm_gbuf_node_count(gb), 3);
 
     /* Mix of NULL, duplicates, non-existent, and matching path. */
-    const char *mixed[] = {NULL, "a.go", "missing.go", "a.go", NULL};
+    const char *mixed[] = {NULL, "a.cpp", "missing.cpp", "a.cpp", NULL};
     ASSERT_EQ(cbm_gbuf_delete_by_files(gb, mixed, 5), 1);
     ASSERT_EQ(cbm_gbuf_node_count(gb), 2);
     ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
@@ -1998,7 +1703,7 @@ TEST(gbuf_delete_by_files_edge_cases) {
     ASSERT_EQ(atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed) - es0, 0);
 
     /* Deleting all remaining files empties buffer and secondary indexes. */
-    const char *rest[] = {"b.go", "c.go"};
+    const char *rest[] = {"b.cpp", "c.cpp"};
     ASSERT_EQ(cbm_gbuf_delete_by_files(gb, rest, 2), 2);
     ASSERT_EQ(cbm_gbuf_node_count(gb), 0);
     ASSERT_EQ(cbm_gbuf_edge_count(gb), 0);
@@ -2014,12 +1719,12 @@ TEST(gbuf_delete_by_files_edge_cases) {
     atomic_init(&ids, 100);
     cbm_gbuf_t *w = cbm_gbuf_new_worker("proj", "/tmp/repo", &ids);
     ASSERT_NOT_NULL(w);
-    int64_t wa = cbm_gbuf_upsert_node(w, "Function", "wa", "p.wa", "wa.go", 1, 5, "{}");
-    int64_t wb = cbm_gbuf_upsert_node(w, "Function", "wb", "p.wb", "wb.go", 1, 5, "{}");
-    int64_t wc = cbm_gbuf_upsert_node(w, "Function", "wc", "p.wc", "wc.go", 1, 5, "{}");
+    int64_t wa = cbm_gbuf_upsert_node(w, "Function", "wa", "p.wa", "wa.cpp", 1, 5, "{}");
+    int64_t wb = cbm_gbuf_upsert_node(w, "Function", "wb", "p.wb", "wb.cpp", 1, 5, "{}");
+    int64_t wc = cbm_gbuf_upsert_node(w, "Function", "wc", "p.wc", "wc.cpp", 1, 5, "{}");
     cbm_gbuf_insert_edge(w, wa, wb, "CALLS", "{}");
     cbm_gbuf_insert_edge(w, wb, wc, "CALLS", "{}");
-    const char *wdel[] = {"wa.go", "wb.go"};
+    const char *wdel[] = {"wa.cpp", "wb.cpp"};
     ASSERT_EQ(cbm_gbuf_delete_by_files(w, wdel, 2), 2);
     ASSERT_EQ(cbm_gbuf_node_count(w), 1);
     ASSERT_EQ(cbm_gbuf_edge_count(w), 0);
@@ -2046,7 +1751,7 @@ TEST(gbuf_delete_by_files_single_pass_scan_work) {
     char qn[64];
     int idx = 0;
     for (int f = 0; f < N_FILES; f++) {
-        snprintf(fp, sizeof(fp), "src/f%02d.go", f);
+        snprintf(fp, sizeof(fp), "src/f%02d.cpp", f);
         for (int j = 0; j < NODES_PER_FILE; j++) {
             snprintf(name, sizeof(name), "fn_%d", j);
             snprintf(qn, sizeof(qn), "proj.f%02d.fn_%d", f, j);
@@ -2071,7 +1776,7 @@ TEST(gbuf_delete_by_files_single_pass_scan_work) {
     char del_storage[K_DEL][32];
     const char *del_paths[K_DEL];
     for (int i = 0; i < K_DEL; i++) {
-        snprintf(del_storage[i], sizeof(del_storage[i]), "src/f%02d.go", i * 2);
+        snprintf(del_storage[i], sizeof(del_storage[i]), "src/f%02d.cpp", i * 2);
         del_paths[i] = del_storage[i];
     }
 
@@ -2114,12 +1819,12 @@ TEST(gbuf_delete_by_files_single_pass_scan_work) {
 TEST(gbuf_delete_by_files_summary_log) {
     cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/repo");
     ASSERT_NOT_NULL(gb);
-    cbm_gbuf_upsert_node(gb, "Function", "a", "p.a", "a.go", 1, 5, "{}");
-    cbm_gbuf_upsert_node(gb, "Function", "b", "p.b", "b.go", 1, 5, "{}");
-    cbm_gbuf_upsert_node(gb, "Function", "c", "p.c", "c.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "a", "p.a", "a.cpp", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "b", "p.b", "b.cpp", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "c", "p.c", "c.cpp", 1, 5, "{}");
 
     /* Batch call emits one summary gbuf.delete_by_files line (unique file count). */
-    const char *batch[] = {"a.go", "b.go", "a.go"};
+    const char *batch[] = {"a.cpp", "b.cpp", "a.cpp"};
     capture_logs_start();
     int del = cbm_gbuf_delete_by_files(gb, batch, 3);
     const char *logs = capture_logs_end();
@@ -2132,18 +1837,18 @@ TEST(gbuf_delete_by_files_summary_log) {
 
     /* Single-file API keeps its gbuf.delete_by_file log line unchanged. */
     capture_logs_start();
-    del = cbm_gbuf_delete_by_file(gb, "c.go");
+    del = cbm_gbuf_delete_by_file(gb, "c.cpp");
     logs = capture_logs_end();
     ASSERT_EQ(del, 1);
     ASSERT_NOT_NULL(strstr(logs, "msg=gbuf.delete_by_file "));
-    ASSERT_NOT_NULL(strstr(logs, "file=c.go "));
+    ASSERT_NOT_NULL(strstr(logs, "file=c.cpp "));
     ASSERT_NOT_NULL(strstr(logs, "deleted=1"));
 
     cbm_gbuf_free(gb);
     PASS();
 }
 
-/* Stale node left in gb->nodes by delete_by_label sharing a QN with a later
+/* Stale node left in gb->nodes by an earlier delete sharing a QN with a later
  * live node: purging only the stale node's file must leave the live node and
  * its edges intact, and purging a batch covering both files (visiting the
  * stale object first) must remove the live node and cascade its edges cleanly. */
@@ -2151,23 +1856,24 @@ TEST(gbuf_delete_by_files_stale_same_qn_preserves_and_cascades_live) {
     cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/repo");
     ASSERT_NOT_NULL(gb);
 
-    /* Stale object remains in gb->nodes[0] with non-NULL QN after delete_by_label. */
+    /* Stale object remains in gb->nodes[0] after the first delete. */
     int64_t stale_id =
-        cbm_gbuf_upsert_node(gb, "Class", "OldSym", "p.Shared", "stale.go", 1, 5, "{}");
+        cbm_gbuf_upsert_node(gb, "Class", "OldSym", "p.Shared", "stale.cpp", 1, 5, "{}");
     ASSERT_GT(stale_id, 0);
-    ASSERT_EQ(cbm_gbuf_delete_by_label(gb, "Class"), 0);
+    ASSERT_EQ(cbm_gbuf_delete_by_file(gb, "stale.cpp"), 1);
     ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "p.Shared"));
 
     /* Live node inserted after stale object with the exact same QN. */
     int64_t live_id =
-        cbm_gbuf_upsert_node(gb, "Function", "LiveSym", "p.Shared", "live.go", 10, 20, "{}");
+        cbm_gbuf_upsert_node(gb, "Function", "LiveSym", "p.Shared", "live.cpp", 10, 20, "{}");
     ASSERT_GT(live_id, 0);
     ASSERT_NEQ(live_id, stale_id);
 
     /* Surviving peer and competing same-name decoy in another file. */
-    int64_t peer_id = cbm_gbuf_upsert_node(gb, "Function", "Peer", "p.Peer", "keep.go", 1, 5, "{}");
+    int64_t peer_id =
+        cbm_gbuf_upsert_node(gb, "Function", "Peer", "p.Peer", "keep.cpp", 1, 5, "{}");
     int64_t decoy_id =
-        cbm_gbuf_upsert_node(gb, "Function", "LiveSym", "p.Decoy", "keep.go", 6, 10, "{}");
+        cbm_gbuf_upsert_node(gb, "Function", "LiveSym", "p.Decoy", "keep.cpp", 6, 10, "{}");
     ASSERT_GT(peer_id, 0);
     ASSERT_GT(decoy_id, 0);
 
@@ -2179,14 +1885,14 @@ TEST(gbuf_delete_by_files_stale_same_qn_preserves_and_cascades_live) {
 
     /* Deleting only the stale node's file (both batch and single-file paths)
      * must not strip the live node's QN mapping or touch its edges. */
-    const char *stale_only[] = {"stale.go", "missing.go"};
+    const char *stale_only[] = {"stale.cpp", "missing.cpp"};
     ASSERT_EQ(cbm_gbuf_delete_by_files(gb, stale_only, 2), 0);
-    ASSERT_EQ(cbm_gbuf_delete_by_file(gb, "stale.go"), 0);
+    ASSERT_EQ(cbm_gbuf_delete_by_file(gb, "stale.cpp"), 0);
 
     const cbm_gbuf_node_t *live = cbm_gbuf_find_by_qn(gb, "p.Shared");
     ASSERT_NOT_NULL(live);
     ASSERT_EQ(live->id, live_id);
-    ASSERT_STR_EQ(live->file_path, "live.go");
+    ASSERT_STR_EQ(live->file_path, "live.cpp");
     ASSERT_EQ(cbm_gbuf_find_by_id(gb, live_id), live);
     ASSERT_EQ(cbm_gbuf_node_count(gb), 3);
     ASSERT_EQ(cbm_gbuf_edge_count(gb), 3);
@@ -2201,7 +1907,7 @@ TEST(gbuf_delete_by_files_stale_same_qn_preserves_and_cascades_live) {
     /* Batch-purging both files visits the stale object before the live node:
      * it must skip the stale object, delete the live node, clear its QN/ID and
      * secondary entries, and cascade both of its edges while keeping peer->decoy. */
-    const char *both_files[] = {"stale.go", "live.go"};
+    const char *both_files[] = {"stale.cpp", "live.cpp"};
     ASSERT_EQ(cbm_gbuf_delete_by_files(gb, both_files, 2), 1);
     ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "p.Shared"));
     ASSERT_NULL(cbm_gbuf_find_by_id(gb, live_id));
@@ -2232,14 +1938,14 @@ TEST(gbuf_delete_by_files_stale_same_qn_preserves_and_cascades_live) {
 
     /* Same-file case via single-file delete: stale object and live node share
      * both QN and file_path, with stale visited first. */
-    int64_t s2 = cbm_gbuf_upsert_node(gb, "Class", "OldSame", "p.Same", "same.go", 1, 3, "{}");
+    int64_t s2 = cbm_gbuf_upsert_node(gb, "Class", "OldSame", "p.Same", "same.cpp", 1, 3, "{}");
     ASSERT_GT(s2, 0);
-    ASSERT_EQ(cbm_gbuf_delete_by_label(gb, "Class"), 0);
-    int64_t l2 = cbm_gbuf_upsert_node(gb, "Function", "LiveSame", "p.Same", "same.go", 4, 8, "{}");
+    ASSERT_EQ(cbm_gbuf_delete_by_file(gb, "same.cpp"), 1);
+    int64_t l2 = cbm_gbuf_upsert_node(gb, "Function", "LiveSame", "p.Same", "same.cpp", 4, 8, "{}");
     ASSERT_GT(l2, 0);
     ASSERT_NEQ(l2, s2);
     cbm_gbuf_insert_edge(gb, l2, peer_id, "CALLS", "{}");
-    ASSERT_EQ(cbm_gbuf_delete_by_file(gb, "same.go"), 1);
+    ASSERT_EQ(cbm_gbuf_delete_by_file(gb, "same.cpp"), 1);
     ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "p.Same"));
     ASSERT_NULL(cbm_gbuf_find_by_id(gb, l2));
     ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
@@ -2255,14 +1961,10 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_free_null);
     RUN_TEST(gbuf_upsert_node);
     RUN_TEST(gbuf_upsert_updates);
-    RUN_TEST(gbuf_swift_declaration_and_extension_keep_both_markers);
     RUN_TEST(gbuf_find_by_id);
     RUN_TEST(gbuf_find_by_label);
     RUN_TEST(gbuf_find_by_name);
-    RUN_TEST(gbuf_typed_only_node_not_found_by_name);
-    RUN_TEST(gbuf_swift_merge_keeps_the_name_index_on_the_mark);
-    RUN_TEST(gbuf_property_setter_keeps_the_name_index_on_the_mark);
-    RUN_TEST(gbuf_delete_by_label);
+    RUN_TEST(gbuf_property_setter_keeps_the_name_index);
     RUN_TEST(gbuf_insert_edge);
 #if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
     RUN_TEST(gbuf_edge_append_oom_is_not_success);
@@ -2273,10 +1975,9 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_find_edges_by_source_type);
     RUN_TEST(gbuf_find_edges_by_target_type);
     RUN_TEST(gbuf_find_edges_by_type);
-    RUN_TEST(gbuf_delete_edges_by_type);
     RUN_TEST(gbuf_edge_count_by_type);
     RUN_TEST(gbuf_dump_empty);
-    RUN_TEST(gbuf_flush_to_store);
+    RUN_TEST(gbuf_dump_counts);
     RUN_TEST(gbuf_many_nodes);
 
     /* Node edge cases */
@@ -2294,7 +1995,6 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_find_by_id_missing);
     RUN_TEST(gbuf_find_by_label_no_matches);
     RUN_TEST(gbuf_find_by_name_multiple);
-    RUN_TEST(gbuf_delete_by_label_cascades_edges);
     RUN_TEST(gbuf_node_count_empty);
     RUN_TEST(gbuf_upsert_100_nodes_stress);
 
@@ -2303,7 +2003,6 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_edge_dedup_merges_properties);
     RUN_TEST(gbuf_edge_count_empty);
     RUN_TEST(gbuf_edge_count_by_type_missing);
-    RUN_TEST(gbuf_delete_edges_preserves_other_types);
     RUN_TEST(gbuf_find_edges_by_target_type_multiple);
 
     /* Merge tests */
@@ -2314,10 +2013,8 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_merge_null_args);
 
     /* Flush/merge-into-store tests */
-    RUN_TEST(gbuf_flush_to_store_null);
-    RUN_TEST(gbuf_flush_verify_store_data);
-    RUN_TEST(gbuf_merge_into_store_preserves);
-    RUN_TEST(gbuf_flush_skips_orphan_edges);
+    RUN_TEST(gbuf_dump_verify_store_data);
+    RUN_TEST(gbuf_dump_skips_orphan_edges);
 
     /* Edge property merge determinism */
     RUN_TEST(gbuf_edge_props_merge_is_order_independent);

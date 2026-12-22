@@ -1,15 +1,11 @@
 /*
- * repro_harness.h — Shared helpers for cross-file / store-level / crash bug
- * reproductions (TIER A multi-file, TIER B crashes).
- *
- * Ported faithfully from the proven static harness in tests/test_lang_contract.c
- * so cross-file repro files don't each re-derive it. Header-only (static inline)
- * — each TU gets its own copy; no link conflicts. Include AFTER test_framework.h.
+ * repro_harness.h — Shared helpers for cross-file and store-level bug
+ * reproductions. Include AFTER test_framework.h.
  *
  * Single-file extraction bugs do NOT need this — use cbm_extract_file directly
  * (see repro_extraction.c). Use this when the bug only appears once a fixture is
- * indexed through the full production pipeline (CALLS/IMPORTS/HTTP_CALLS edges,
- * cross-file/cross-package resolution, Route minting, dedup/upsert, etc.).
+ * indexed through the full production pipeline (CALLS/IMPORTS edges, cross-file
+ * resolution, dedup/upsert, etc.).
  */
 #ifndef REPRO_HARNESS_H
 #define REPRO_HARNESS_H
@@ -24,10 +20,6 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <unistd.h>
-#if !defined(_WIN32)
-#include <sys/wait.h> /* fork/waitpid crash isolation — POSIX only */
-#endif
 
 typedef struct {
     char tmpdir[256];
@@ -62,7 +54,7 @@ static inline cbm_store_t *rh_open_indexed(RProj *lp) {
         rh_to_fwd_slashes(lp->cachedir);
     }
     snprintf(lp->dbpath, sizeof(lp->dbpath), "%s/%s.db", lp->cachedir, lp->project);
-    unlink(lp->dbpath);
+    cbm_unlink(lp->dbpath);
 
     const char *prior_cache_dir = getenv("CBM_CACHE_DIR");
     char *saved_cache_dir = prior_cache_dir ? cbm_strdup(prior_cache_dir) : NULL;
@@ -109,7 +101,7 @@ static inline cbm_store_t *rh_index_files(RProj *lp, const RFile *files, int nfi
             cbm_mkdir_p(path, 0755);
             *slash = '/';
         }
-        FILE *f = fopen(path, "wb"); /* binary: keep "\n" exact */
+        FILE *f = cbm_fopen(path, "wb"); /* binary: keep "\n" exact */
         if (!f) {
             rh_cleanup(lp, NULL);
             return NULL;
@@ -141,12 +133,12 @@ static inline void rh_cleanup(RProj *lp, cbm_store_t *store) {
     th_rmtree(lp->tmpdir);
     th_rmtree(lp->cachedir);
     if (lp->dbpath[0]) {
-        unlink(lp->dbpath);
+        cbm_unlink(lp->dbpath);
         char wal[600], shm[600];
         snprintf(wal, sizeof(wal), "%s-wal", lp->dbpath);
-        unlink(wal);
+        cbm_unlink(wal);
         snprintf(shm, sizeof(shm), "%s-shm", lp->dbpath);
-        unlink(shm);
+        cbm_unlink(shm);
     }
 }
 
@@ -163,33 +155,6 @@ static inline int rh_count_label(cbm_store_t *store, const char *project, const 
         return -1;
     cbm_store_free_nodes(nodes, count);
     return count;
-}
-
-/* TIER B: returns true if cbm_extract_file CRASHES (signal) on `content`.
- * Runs in a forked child so the crash doesn't take down the repro runner. */
-static inline bool rh_extract_crashes(const char *content, CBMLanguage lang, const char *relpath) {
-#if defined(_WIN32)
-    CBMFileResult *r =
-        cbm_extract_file(content, (int)strlen(content), lang, "repro", relpath, 0, NULL, NULL);
-    if (r)
-        cbm_free_result(r);
-    return false;
-#else
-    fflush(NULL);
-    pid_t pid = fork();
-    if (pid < 0)
-        return false;
-    if (pid == 0) {
-        CBMFileResult *r =
-            cbm_extract_file(content, (int)strlen(content), lang, "repro", relpath, 0, NULL, NULL);
-        if (r)
-            cbm_free_result(r);
-        _exit(0);
-    }
-    int status = 0;
-    (void)waitpid(pid, &status, 0);
-    return WIFSIGNALED(status);
-#endif
 }
 
 #endif /* REPRO_HARNESS_H */

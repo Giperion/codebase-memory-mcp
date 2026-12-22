@@ -1,8 +1,5 @@
 /*
- * test_cs_lsp.c — Tests for C# Light Semantic Pass.
- *
- * Coverage focus matches the docs/PLAN_PHP_LSP_INTEGRATION.md template
- * adapted for C# semantics:
+ * test_cs_lsp.c — Tests of the C# engine (internal/cbm/lsp/cs_lsp.c):
  *   - Compilation unit / file-scoped namespace / nested namespaces
  *   - using directives (regular, static, alias, global)
  *   - class / struct / record / interface / enum
@@ -1283,9 +1280,9 @@ TEST(cslsp_ordinary_same_leaf_calls_join_by_exact_site) {
     ASSERT_TRUE(alpha_semantic != beta_semantic);
 
     const CBMResolvedCall *alpha_join =
-        cbm_pipeline_find_lsp_resolution(&r->resolved_calls, alpha_call, false);
+        cbm_pipeline_find_lsp_resolution(&r->resolved_calls, alpha_call);
     const CBMResolvedCall *beta_join =
-        cbm_pipeline_find_lsp_resolution(&r->resolved_calls, beta_call, false);
+        cbm_pipeline_find_lsp_resolution(&r->resolved_calls, beta_call);
     ASSERT_TRUE(alpha_join == alpha_semantic);
     ASSERT_TRUE(beta_join == beta_semantic);
 

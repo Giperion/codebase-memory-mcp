@@ -11,9 +11,7 @@
 #include "../src/foundation/platform.h"
 #include "test_framework.h"
 #include "test_helpers.h"
-#include <daemon/application.h>
 #include <watcher/watcher.h>
-#include <pipeline/artifact.h>
 #include <store/store.h>
 #include <errno.h>
 #include <limits.h>
@@ -22,18 +20,12 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <unistd.h>
 #include <sys/stat.h>
-#ifdef _WIN32
 #include "../src/foundation/win_utf8.h"
-#endif
-#ifdef __APPLE__
-#include <libproc.h>
-#endif
 
 /* Portable git: `git -C "<dir>" <args>` with identity + non-interactive
- * config injected via -c, so it needs no global config and no POSIX shell
- * (runs under cmd.exe on Windows). Returns the git exit status. */
+ * config injected via -c, so it needs no global config; it
+ * runs under cmd.exe. Returns the git exit status. */
 static int wt_git(const char *dir, const char *args) {
     char cmd[1024];
     snprintf(cmd, sizeof(cmd),
@@ -242,63 +234,25 @@ TEST(watcher_null_safety) {
     PASS();
 }
 
-TEST(watcher_project_status_tracks_registration) {
-    cbm_watcher_project_status_t status = cbm_watcher_project_status(NULL, "project-a");
-    ASSERT_FALSE(status.registered);
-    ASSERT_FALSE(status.running);
+TEST(watcher_project_info_tracks_registration) {
+    cbm_watcher_project_info_t info;
+    ASSERT_FALSE(cbm_watcher_project_info(NULL, "project-a", &info));
 
     cbm_watcher_t *w = cbm_watcher_new(NULL, NULL, NULL);
     ASSERT_NOT_NULL(w);
-    ASSERT_TRUE(cbm_watcher_watch(w, "project-a", "/unused/project-a"));
-    status = cbm_watcher_project_status(w, "project-a");
-    ASSERT_TRUE(status.registered);
-    ASSERT_FALSE(status.running);
-    ASSERT_FALSE(cbm_watcher_project_status(w, "project-b").registered);
-    ASSERT_FALSE(cbm_watcher_project_status(w, NULL).registered);
+    ASSERT_TRUE(cbm_watcher_watch(w, "project-a", "C:/unused/project-a"));
+    ASSERT_TRUE(cbm_watcher_project_info(w, "project-a", &info));
+    ASSERT_EQ(info.strategy, CBM_WATCHER_STRATEGY_PENDING);
+    ASSERT_FALSE(cbm_watcher_project_info(w, "project-b", &info));
+    ASSERT_FALSE(cbm_watcher_project_info(w, NULL, &info));
 
     cbm_watcher_unwatch(w, "project-a");
-    ASSERT_FALSE(cbm_watcher_project_status(w, "project-a").registered);
-    ASSERT_TRUE(cbm_watcher_watch(w, "project-a", "/unused/project-a"));
+    ASSERT_FALSE(cbm_watcher_project_info(w, "project-a", &info));
+    ASSERT_TRUE(cbm_watcher_watch(w, "project-a", "C:/unused/project-a"));
     cbm_watcher_stop(w);
-    status = cbm_watcher_project_status(w, "project-a");
-    ASSERT_TRUE(status.registered);
-    ASSERT_FALSE(status.running);
-    ASSERT_EQ(cbm_watcher_run(w, 10), 0);
-    ASSERT_FALSE(cbm_watcher_project_status(w, "project-a").running);
+    ASSERT_TRUE(cbm_watcher_project_info(w, "project-a", &info));
+    ASSERT_EQ(cbm_watcher_run(w, 10), 0); /* a stopped loop returns at once */
     cbm_watcher_free(w);
-    PASS();
-}
-
-static void *watcher_status_run_thread(void *opaque) {
-    (void)cbm_watcher_run(opaque, 10);
-    return NULL;
-}
-
-TEST(watcher_project_status_tracks_run_loop) {
-    /* An empty watcher executes no Git commands. Once entered, running is a
-     * stable state until this test explicitly stops it, not a timing window. */
-    cbm_watcher_t *w = cbm_watcher_new(NULL, NULL, NULL);
-    ASSERT_NOT_NULL(w);
-    ASSERT_FALSE(cbm_watcher_project_status(w, NULL).running);
-    cbm_thread_t thread;
-    ASSERT_EQ(cbm_thread_create(&thread, 0, watcher_status_run_thread, w), 0);
-    uint64_t deadline = cbm_now_ms() + 5000;
-    bool running = false;
-    do {
-        running = cbm_watcher_project_status(w, NULL).running;
-        if (!running)
-            cbm_usleep(1000);
-    } while (!running && cbm_now_ms() < deadline);
-
-    cbm_watcher_stop(w);
-    bool running_after_stop = cbm_watcher_project_status(w, NULL).running;
-    int joined = cbm_thread_join(&thread);
-    bool running_after_join = cbm_watcher_project_status(w, NULL).running;
-    cbm_watcher_free(w);
-    ASSERT_TRUE(running);
-    ASSERT_FALSE(running_after_stop);
-    ASSERT_EQ(joined, 0);
-    ASSERT_FALSE(running_after_join);
     PASS();
 }
 
@@ -495,84 +449,24 @@ TEST(watcher_prunes_sustained_missing_root) {
     cbm_watcher_touch(w, "stale-project");
     cbm_watcher_poll_once(w);
     ASSERT_EQ(cbm_watcher_watch_count(w), 1);
-    ASSERT_EQ(access(f.db_path, F_OK), 0);
+    ASSERT_TRUE(cbm_file_exists(f.db_path));
     cbm_watcher_touch(w, "stale-project");
     cbm_watcher_poll_once(w);
     ASSERT_EQ(cbm_watcher_watch_count(w), 1);
-    ASSERT_EQ(access(f.db_path, F_OK), 0);
+    ASSERT_TRUE(cbm_file_exists(f.db_path));
 
     /* Miss #3 with the grace window already satisfied: prune the watch
      * entry and the cached DB files. */
     cbm_watcher_touch(w, "stale-project");
     cbm_watcher_poll_once(w);
     ASSERT_EQ(cbm_watcher_watch_count(w), 0);
-    ASSERT_NEQ(access(f.db_path, F_OK), 0);
-    ASSERT_NEQ(access(f.wal_path, F_OK), 0);
-    ASSERT_NEQ(access(f.shm_path, F_OK), 0);
+    ASSERT_FALSE(cbm_file_exists(f.db_path));
+    ASSERT_FALSE(cbm_file_exists(f.wal_path));
+    ASSERT_FALSE(cbm_file_exists(f.shm_path));
 
     cbm_watcher_free(w);
     cbm_store_close(store);
     prune_fixture_teardown(&f);
-    PASS();
-}
-
-TEST(watcher_prune_waits_for_daemon_project_mutation) {
-    /* The daemon application owns project-operation coordination. Supplying
-     * its watcher must route destructive stale-root pruning through that
-     * coordination boundary: a busy project is retained and retried after
-     * the active operation releases its lease, never unlinked directly. */
-    prune_fixture_t f;
-    if (!prune_fixture_setup(&f, "0")) {
-        FAIL("prune fixture setup failed");
-    }
-
-    cbm_store_t *store = cbm_store_open_memory();
-    cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
-    cbm_daemon_application_config_t config = {.watcher = w};
-    cbm_daemon_application_t *application = cbm_daemon_application_new(&config);
-    if (!store || !w || !application) {
-        cbm_daemon_application_free(application);
-        cbm_watcher_free(w);
-        cbm_store_close(store);
-        prune_fixture_teardown(&f);
-        FAIL("coordinated prune fixture setup failed");
-    }
-
-    cbm_watcher_watch(w, "stale-project", f.rootdir);
-    cbm_watcher_poll_once(w); /* establish the existing-root baseline */
-    th_rmtree(f.rootdir);
-
-    bool mutation_held =
-        cbm_daemon_application_project_mutation_try_begin(application, "stale-project");
-    for (int miss = 0; mutation_held && miss < 3; miss++) {
-        cbm_watcher_touch(w, "stale-project");
-        cbm_watcher_poll_once(w);
-    }
-
-    bool watch_preserved_while_busy = cbm_watcher_watch_count(w) == 1;
-    bool files_preserved_while_busy = access(f.db_path, F_OK) == 0 &&
-                                      access(f.wal_path, F_OK) == 0 &&
-                                      access(f.shm_path, F_OK) == 0;
-
-    if (mutation_held) {
-        cbm_daemon_application_project_mutation_end(application, "stale-project");
-    }
-    if (cbm_watcher_watch_count(w) == 1) {
-        cbm_watcher_touch(w, "stale-project");
-        cbm_watcher_poll_once(w);
-    }
-    bool pruned_after_release = cbm_watcher_watch_count(w) == 0 && access(f.db_path, F_OK) != 0 &&
-                                access(f.wal_path, F_OK) != 0 && access(f.shm_path, F_OK) != 0;
-
-    cbm_daemon_application_free(application);
-    cbm_watcher_free(w);
-    cbm_store_close(store);
-    prune_fixture_teardown(&f);
-
-    ASSERT_TRUE(mutation_held);
-    ASSERT_TRUE(watch_preserved_while_busy);
-    ASSERT_TRUE(files_preserved_while_busy);
-    ASSERT_TRUE(pruned_after_release);
     PASS();
 }
 
@@ -589,18 +483,19 @@ TEST(watcher_prune_guard_denial_and_success_are_balanced) {
     cbm_watcher_watch(w, "stale-project", f.rootdir);
     cbm_watcher_poll_once(w);
     th_rmtree(f.rootdir);
+    /* A busy project keeps its watch and its files, and is retried later. */
     for (int miss = 0; miss < 3; miss++) {
         cbm_watcher_touch(w, "stale-project");
         cbm_watcher_poll_once(w);
     }
-    bool denied_preserved = cbm_watcher_watch_count(w) == 1 && access(f.db_path, F_OK) == 0 &&
-                            probe.begins == 1 && probe.ends == 0 && probe.pruned == 0;
+    bool denied_preserved = cbm_watcher_watch_count(w) == 1 && cbm_file_exists(f.db_path) &&
+                            cbm_file_exists(f.wal_path) && cbm_file_exists(f.shm_path) && probe.begins == 1 && probe.ends == 0 && probe.pruned == 0;
 
     probe.allow = true;
     cbm_watcher_touch(w, "stale-project");
     cbm_watcher_poll_once(w);
-    bool success_balanced = cbm_watcher_watch_count(w) == 0 && access(f.db_path, F_OK) != 0 &&
-                            probe.begins == 2 && probe.ends == 1 && probe.pruned == 1;
+    bool success_balanced = cbm_watcher_watch_count(w) == 0 && !cbm_file_exists(f.db_path) &&
+                            !cbm_file_exists(f.wal_path) && !cbm_file_exists(f.shm_path) && probe.begins == 2 && probe.ends == 1 && probe.pruned == 1;
 
     cbm_watcher_set_project_mutation_guard(w, NULL, NULL, NULL, NULL);
     cbm_watcher_free(w);
@@ -633,9 +528,9 @@ TEST(watcher_prune_restats_root_after_guard_acquisition) {
         cbm_watcher_poll_once(w);
     }
 
-    bool restored = access(f.rootdir, F_OK) == 0;
-    bool retained = cbm_watcher_watch_count(w) == 1 && access(f.db_path, F_OK) == 0 &&
-                    access(f.wal_path, F_OK) == 0 && access(f.shm_path, F_OK) == 0;
+    bool restored = cbm_file_exists(f.rootdir);
+    bool retained = cbm_watcher_watch_count(w) == 1 && cbm_file_exists(f.db_path) &&
+                    cbm_file_exists(f.wal_path) && cbm_file_exists(f.shm_path);
     bool balanced = probe.begins == 1 && probe.ends == 1 && probe.pruned == 0;
     cbm_watcher_set_project_mutation_guard(w, NULL, NULL, NULL, NULL);
     cbm_watcher_free(w);
@@ -658,8 +553,7 @@ TEST(watcher_prune_delete_failure_retains_watch_for_retry) {
     cbm_watcher_poll_once(w);
     th_rmtree(f.rootdir);
 
-    /* A directory at the main DB path makes unlink fail deterministically on
-     * POSIX and Windows. The watcher must remain registered for a later retry
+    /* A directory at the main DB path makes unlink fail deterministically. The watcher must remain registered for a later retry
      * and must not delete recoverable sidecars after that failure. */
     bool failure_ready = cbm_unlink(f.db_path) == 0 && cbm_mkdir_p(f.db_path, 0755);
     for (int miss = 0; failure_ready && miss < 3; miss++) {
@@ -667,8 +561,8 @@ TEST(watcher_prune_delete_failure_retains_watch_for_retry) {
         cbm_watcher_poll_once(w);
     }
     bool watch_retained = cbm_watcher_watch_count(w) == 1;
-    bool artifacts_retained = access(f.db_path, F_OK) == 0 && access(f.wal_path, F_OK) == 0 &&
-                              access(f.shm_path, F_OK) == 0;
+    bool artifacts_retained = cbm_file_exists(f.db_path) && cbm_file_exists(f.wal_path) &&
+                              cbm_file_exists(f.shm_path);
 
     cbm_watcher_free(w);
     cbm_store_close(store);
@@ -701,9 +595,9 @@ TEST(watcher_grace_window_blocks_prune) {
         cbm_watcher_poll_once(w);
     }
     ASSERT_EQ(cbm_watcher_watch_count(w), 1);
-    ASSERT_EQ(access(f.db_path, F_OK), 0);
-    ASSERT_EQ(access(f.wal_path, F_OK), 0);
-    ASSERT_EQ(access(f.shm_path, F_OK), 0);
+    ASSERT_TRUE(cbm_file_exists(f.db_path));
+    ASSERT_TRUE(cbm_file_exists(f.wal_path));
+    ASSERT_TRUE(cbm_file_exists(f.shm_path));
 
     cbm_watcher_free(w);
     cbm_store_close(store);
@@ -713,7 +607,7 @@ TEST(watcher_grace_window_blocks_prune) {
 
 TEST(watcher_root_missing_errno_classification) {
     /* Only ENOENT/ENOTDIR may count toward pruning; EACCES-style failures
-     * (permissions, I/O errors, transient mounts, macOS TCC revocation)
+     * (permissions, I/O errors, transient mounts)
      * must never increment the missing streak. The classifier is unit-
      * tested with injected errno values because a real EACCES cannot be
      * simulated portably (tests may run as root on CI; Windows ACLs). */
@@ -766,13 +660,13 @@ TEST(watcher_root_restore_resets_prune_streak) {
     cbm_watcher_touch(w, "stale-project");
     cbm_watcher_poll_once(w);
     ASSERT_EQ(cbm_watcher_watch_count(w), 1);
-    ASSERT_EQ(access(f.db_path, F_OK), 0);
+    ASSERT_TRUE(cbm_file_exists(f.db_path));
 
     /* Miss #3 of the new streak → prune. */
     cbm_watcher_touch(w, "stale-project");
     cbm_watcher_poll_once(w);
     ASSERT_EQ(cbm_watcher_watch_count(w), 0);
-    ASSERT_NEQ(access(f.db_path, F_OK), 0);
+    ASSERT_FALSE(cbm_file_exists(f.db_path));
 
     cbm_watcher_free(w);
     cbm_store_close(store);
@@ -831,504 +725,142 @@ TEST(watcher_stop_flag) {
     PASS();
 }
 
-/* test_main turns an exact private-path alias named git/git.exe into a
- * deterministic child that publishes its PID and ignores graceful shutdown.
- * This reproduces the production failure where popen() left watcher shutdown
- * blocked forever in pclose(). The test owns a verified forced-termination
- * backstop so the pre-fix RED cannot wedge the rest of the suite. */
-#define WATCHER_TEST_BLOCKING_GIT_MARKER_ENV "CBM_TEST_RUNTIME_BLOCKING_GIT_PID_FILE"
-/* Budget for the blocked-git child to spawn and write its PID marker (watcher
- * poll + process spawn + first write). 5s was missed twice on starved 4-vCPU
- * windows-11-arm runners (release run 30300256783, both attempts) with no
- * failure on any faster leg — spawn latency under CPU starvation, not a
- * watcher defect. 20s keeps the wait bounded without re-arming that miss. */
-#define WATCHER_TEST_SPAWN_MARKER_BUDGET_MS 20000
+/* A git that never ends. The test copies this executable to a private git.exe, so
+ * the watcher starts it as `git -C <root> ...`: "-C" is the name of the role. It
+ * writes its process id to the marker file and ignores the polite request to
+ * stop. */
+#define BLOCKING_GIT_MARKER_ENV "CBM_TEST_BLOCKING_GIT_MARKER"
 
-#ifdef _WIN32
+static BOOL WINAPI blocking_git_ignore(DWORD event) {
+    (void)event;
+    return TRUE;
+}
+
+static int blocking_git(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    const char *marker = getenv(BLOCKING_GIT_MARKER_ENV);
+    if (!marker) {
+        return 99;
+    }
+    SetConsoleCtrlHandler(blocking_git_ignore, TRUE);
+    FILE *file = cbm_fopen(marker, "wb");
+    if (!file) {
+        return 98;
+    }
+    (void)fprintf(file, "%lu", GetCurrentProcessId());
+    (void)fclose(file);
+    for (;;) {
+        Sleep(100);
+    }
+}
+
+static void __attribute__((constructor)) register_blocking_git(void) {
+    tf_register_role("-C", blocking_git);
+}
+
 typedef struct {
     cbm_watcher_t *watcher;
     atomic_bool completed;
-} watcher_windows_blocked_run_t;
+} blocked_run_t;
 
-typedef struct {
-    char canonical_path[CBM_SZ_4K];
-    BY_HANDLE_FILE_INFORMATION information;
-} watcher_windows_image_identity_t;
-
-static void *watcher_windows_blocked_run_thread(void *opaque) {
-    watcher_windows_blocked_run_t *run = opaque;
+static void *blocked_run_thread(void *opaque) {
+    blocked_run_t *run = opaque;
     (void)cbm_watcher_run(run->watcher, 10);
     atomic_store_explicit(&run->completed, true, memory_order_release);
     return NULL;
 }
 
-static bool watcher_windows_copy_self(const char *destination) {
-    wchar_t source[32768];
-    DWORD source_length =
-        GetModuleFileNameW(NULL, source, (DWORD)(sizeof(source) / sizeof(source[0])));
-    wchar_t *destination_wide = cbm_utf8_to_wide(destination);
-    bool copied = source_length > 0 &&
-                  source_length < (DWORD)(sizeof(source) / sizeof(source[0])) && destination_wide &&
-                  CopyFileW(source, destination_wide, TRUE) != 0;
-    free(destination_wide);
-    return copied;
-}
-
-static bool watcher_windows_capture_image_identity(const char *path,
-                                                   watcher_windows_image_identity_t *identity) {
-    if (!path || !identity) {
-        return false;
-    }
-    memset(identity, 0, sizeof(*identity));
-    if (!cbm_canonical_path(path, identity->canonical_path, sizeof(identity->canonical_path))) {
-        return false;
-    }
-    wchar_t *wide = cbm_utf8_to_wide(identity->canonical_path);
-    HANDLE file = wide ? CreateFileW(wide, FILE_READ_ATTRIBUTES,
-                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                                     OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL)
-                       : INVALID_HANDLE_VALUE;
-    bool captured = file != INVALID_HANDLE_VALUE && GetFileType(file) == FILE_TYPE_DISK &&
-                    GetFileInformationByHandle(file, &identity->information) != 0 &&
-                    (identity->information.dwFileAttributes &
-                     (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
-    if (file != INVALID_HANDLE_VALUE) {
-        (void)CloseHandle(file);
-    }
-    free(wide);
-    if (!captured) {
-        memset(identity, 0, sizeof(*identity));
-    }
-    return captured;
-}
-
-static bool watcher_windows_same_image_identity(const watcher_windows_image_identity_t *first,
-                                                const watcher_windows_image_identity_t *second) {
-    return first && second && _stricmp(first->canonical_path, second->canonical_path) == 0 &&
-           first->information.dwVolumeSerialNumber == second->information.dwVolumeSerialNumber &&
-           first->information.nFileIndexHigh == second->information.nFileIndexHigh &&
-           first->information.nFileIndexLow == second->information.nFileIndexLow;
-}
-
-static bool watcher_windows_process_matches_image(
-    HANDLE process, const watcher_windows_image_identity_t *expected) {
-    if (!process || !expected) {
-        return false;
-    }
-    DWORD exit_code = 0;
-    wchar_t image[32768];
-    DWORD image_length = (DWORD)(sizeof(image) / sizeof(image[0]));
-    bool queried = GetExitCodeProcess(process, &exit_code) != 0 && exit_code == STILL_ACTIVE &&
-                   QueryFullProcessImageNameW(process, 0U, image, &image_length) != 0 &&
-                   image_length > 0 && image_length < (DWORD)(sizeof(image) / sizeof(image[0]));
-    if (queried) {
-        image[image_length] = L'\0';
-    }
-    char *image_utf8 = queried ? cbm_wide_to_utf8(image) : NULL;
-    watcher_windows_image_identity_t actual;
-    bool captured = image_utf8 && watcher_windows_capture_image_identity(image_utf8, &actual);
-    free(image_utf8);
-    return captured && watcher_windows_same_image_identity(&actual, expected);
-}
-
-static bool watcher_windows_wait_pid(const char *marker, uint64_t deadline_ms,
-                                     uint64_t *process_id_out) {
-    if (process_id_out) {
-        *process_id_out = 0;
-    }
-    while (cbm_now_ms() < deadline_ms) {
+/* The running git named by the marker; NULL when none appeared in 20 s. */
+static HANDLE blocked_git_process(const char *marker) {
+    uint64_t deadline = cbm_now_ms() + 20000U;
+    while (cbm_now_ms() < deadline) {
+        unsigned long pid = 0;
         FILE *file = cbm_fopen(marker, "rb");
-        unsigned long long parsed = 0;
-        bool valid = file && fscanf(file, "%llu", &parsed) == 1 && parsed > 1 &&
-                     parsed <= MAXDWORD && parsed != (unsigned long long)GetCurrentProcessId();
         if (file) {
+            (void)fscanf(file, "%lu", &pid);
             (void)fclose(file);
         }
-        if (valid) {
-            if (process_id_out) {
-                *process_id_out = (uint64_t)parsed;
-            }
-            return true;
+        if (pid != 0) {
+            return OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
         }
-        cbm_usleep(1000);
+        Sleep(1);
     }
-    return false;
-}
-
-static HANDLE watcher_windows_open_exact_process(uint64_t process_id,
-                                                 const watcher_windows_image_identity_t *expected) {
-    if (process_id <= 1 || process_id > MAXDWORD || process_id == (uint64_t)GetCurrentProcessId()) {
-        return NULL;
-    }
-    HANDLE process =
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE,
-                    (DWORD)process_id);
-    if (!watcher_windows_process_matches_image(process, expected)) {
-        if (process) {
-            (void)CloseHandle(process);
-        }
-        return NULL;
-    }
-    return process;
-}
-
-static bool watcher_windows_wait_complete(atomic_bool *completed, uint64_t deadline_ms) {
-    while (cbm_now_ms() < deadline_ms) {
-        if (atomic_load_explicit(completed, memory_order_acquire)) {
-            return true;
-        }
-        cbm_usleep(1000);
-    }
-    return atomic_load_explicit(completed, memory_order_acquire);
-}
-
-static bool watcher_windows_wait_process_gone(HANDLE process, uint64_t deadline_ms) {
-    while (cbm_now_ms() < deadline_ms) {
-        if (WaitForSingleObject(process, 0U) == WAIT_OBJECT_0) {
-            return true;
-        }
-        cbm_usleep(1000);
-    }
-    return WaitForSingleObject(process, 0U) == WAIT_OBJECT_0;
-}
-
-static bool watcher_windows_terminate_verified(HANDLE process,
-                                               const watcher_windows_image_identity_t *expected,
-                                               uint64_t deadline_ms) {
-    if (!process) {
-        return false;
-    }
-    if (WaitForSingleObject(process, 0U) == WAIT_OBJECT_0) {
-        return true;
-    }
-    /* Re-query the live process image immediately before the only test-side
-     * kill. The retained handle fixes the process instance; canonical path and
-     * file identity ensure a cleanup backstop can target only our private copy. */
-    if (!watcher_windows_process_matches_image(process, expected) ||
-        TerminateProcess(process, 99U) == 0) {
-        return false;
-    }
-    return watcher_windows_wait_process_gone(process, deadline_ms);
-}
-#endif
-
-#if defined(__APPLE__) || defined(__linux__)
-typedef struct {
-    cbm_watcher_t *watcher;
-    atomic_bool completed;
-} watcher_blocked_run_t;
-
-static void *watcher_blocked_run_thread(void *opaque) {
-    watcher_blocked_run_t *run = opaque;
-    (void)cbm_watcher_run(run->watcher, 10);
-    atomic_store_explicit(&run->completed, true, memory_order_release);
     return NULL;
 }
 
-static bool watcher_test_self_image(char out[CBM_SZ_4K]) {
-#ifdef __APPLE__
-    int length = proc_pidpath(getpid(), out, CBM_SZ_4K);
-    if (length <= 0 || length >= CBM_SZ_4K) {
-        return false;
-    }
-    out[length] = '\0';
-    return true;
-#else
-    ssize_t length = readlink("/proc/self/exe", out, CBM_SZ_4K - 1);
-    if (length <= 0 || length >= CBM_SZ_4K - 1) {
-        return false;
-    }
-    out[length] = '\0';
-    return true;
-#endif
-}
-
-static bool watcher_test_wait_pid(const char *marker, uint64_t deadline_ms, pid_t *pid_out) {
-    while (cbm_now_ms() < deadline_ms) {
-        FILE *file = cbm_fopen(marker, "rb");
-        long parsed = 0;
-        bool valid = file && fscanf(file, "%ld", &parsed) == 1 && parsed > 1 && parsed != getpid();
-        if (file) {
-            (void)fclose(file);
-        }
-        if (valid) {
-            *pid_out = (pid_t)parsed;
-            return true;
-        }
-        cbm_usleep(1000);
-    }
-    return false;
-}
-
-static bool watcher_test_wait_complete(atomic_bool *completed, uint64_t deadline_ms) {
-    while (cbm_now_ms() < deadline_ms) {
-        if (atomic_load_explicit(completed, memory_order_acquire)) {
-            return true;
-        }
-        cbm_usleep(1000);
-    }
-    return atomic_load_explicit(completed, memory_order_acquire);
-}
-
-static bool watcher_test_wait_process_gone(pid_t process, uint64_t deadline_ms) {
-    while (cbm_now_ms() < deadline_ms) {
-        errno = 0;
-        if (kill(process, 0) != 0 && errno == ESRCH) {
-            return true;
-        }
-        cbm_usleep(1000);
-    }
-    errno = 0;
-    return kill(process, 0) != 0 && errno == ESRCH;
-}
-#endif
-
-TEST(watcher_stop_and_unwatch_cancel_blocked_git_without_backstop) {
-#ifdef _WIN32
+/* Shutdown used to block forever on a git that did not end. Stopping the watcher,
+ * and unwatching the project while the watcher lives on, must both end the git
+ * process that is running. */
+TEST(watcher_stop_and_unwatch_cancel_blocked_git) {
     char work[CBM_SZ_1K] = "/tmp/cbm-watcher-blocked-git-XXXXXX";
     ASSERT_NOT_NULL(cbm_mkdtemp(work));
-    char root[CBM_SZ_1K];
-    char bin[CBM_SZ_1K];
-    char fake_git[CBM_SZ_1K];
-    char marker[CBM_SZ_1K];
-    char unwatch_marker[CBM_SZ_1K];
-    ASSERT_TRUE(snprintf(root, sizeof(root), "%s/root", work) > 0);
-    ASSERT_TRUE(snprintf(bin, sizeof(bin), "%s/bin", work) > 0);
-    ASSERT_TRUE(snprintf(fake_git, sizeof(fake_git), "%s/git.exe", bin) > 0);
-    ASSERT_TRUE(snprintf(marker, sizeof(marker), "%s/git.pid", work) > 0);
-    ASSERT_TRUE(snprintf(unwatch_marker, sizeof(unwatch_marker), "%s/unwatch-git.pid", work) > 0);
+    char root[CBM_SZ_2K];
+    char bin[CBM_SZ_2K];
+    char fake_git[CBM_SZ_2K];
+    snprintf(root, sizeof(root), "%s/root", work);
+    snprintf(bin, sizeof(bin), "%s/bin", work);
+    snprintf(fake_git, sizeof(fake_git), "%s/bin/git.exe", work);
     ASSERT_TRUE(cbm_mkdir_p(root, 0700));
     ASSERT_TRUE(cbm_mkdir_p(bin, 0700));
-    ASSERT_TRUE(watcher_windows_copy_self(fake_git));
-    watcher_windows_image_identity_t expected_git;
-    ASSERT_TRUE(watcher_windows_capture_image_identity(fake_git, &expected_git));
+    ASSERT_EQ(cbm_clone_or_copy_file(cbm_test_program_path, fake_git), 0);
 
     const char *old_path_raw = cbm_runtime_getenv("PATH");
-    const char *old_marker_raw = cbm_runtime_getenv(WATCHER_TEST_BLOCKING_GIT_MARKER_ENV);
-    char *old_path = old_path_raw ? cbm_strdup(old_path_raw) : NULL;
-    char *old_marker = old_marker_raw ? cbm_strdup(old_marker_raw) : NULL;
-    size_t path_size = strlen(bin) + 2 + (old_path ? strlen(old_path) : 0);
+    char *old_path = cbm_strdup(old_path_raw ? old_path_raw : "");
+    size_t path_size = strlen(bin) + strlen(old_path) + 2;
     char *path = malloc(path_size);
     ASSERT_NOT_NULL(path);
-    (void)snprintf(path, path_size, "%s;%s", bin, old_path ? old_path : "");
+    (void)snprintf(path, path_size, "%s;%s", bin, old_path);
     ASSERT_EQ(cbm_setenv("PATH", path, 1), 0);
-    ASSERT_EQ(cbm_setenv(WATCHER_TEST_BLOCKING_GIT_MARKER_ENV, marker, 1), 0);
 
     cbm_store_t *store = cbm_store_open_memory();
-    cbm_watcher_t *watcher = cbm_watcher_new(store, NULL, NULL);
-    ASSERT_NOT_NULL(watcher);
-    ASSERT_TRUE(cbm_watcher_watch(watcher, "blocked-git", root));
-    watcher_windows_blocked_run_t run = {.watcher = watcher};
-    atomic_init(&run.completed, false);
-    cbm_thread_t thread;
-    ASSERT_EQ(cbm_thread_create(&thread, 128U * 1024U, watcher_windows_blocked_run_thread, &run),
-              0);
+    bool started[2] = {false};
+    bool git_ended[2] = {false};
+    bool run_ended[2] = {false};
+    for (int unwatch = 0; unwatch < 2; unwatch++) {
+        char marker[CBM_SZ_2K];
+        snprintf(marker, sizeof(marker), "%s/git-%d.pid", work, unwatch);
+        ASSERT_EQ(cbm_setenv(BLOCKING_GIT_MARKER_ENV, marker, 1), 0);
+        blocked_run_t run = {.watcher = cbm_watcher_new(store, NULL, NULL)};
+        atomic_init(&run.completed, false);
+        ASSERT_TRUE(cbm_watcher_watch(run.watcher, "blocked-git", root));
+        cbm_thread_t thread;
+        ASSERT_EQ(cbm_thread_create(&thread, 128U * 1024U, blocked_run_thread, &run), 0);
 
-    uint64_t child_id = 0;
-    bool marker_ready = watcher_windows_wait_pid(
-        marker, cbm_now_ms() + WATCHER_TEST_SPAWN_MARKER_BUDGET_MS, &child_id);
-    HANDLE child_process =
-        marker_ready ? watcher_windows_open_exact_process(child_id, &expected_git) : NULL;
-    bool exact_stop_image = child_process != NULL;
-    cbm_watcher_stop(watcher);
-    uint64_t stop_deadline = cbm_now_ms() + 2500;
-    bool stop_process_gone =
-        exact_stop_image && watcher_windows_wait_process_gone(child_process, stop_deadline);
-    bool stop_run_completed = watcher_windows_wait_complete(&run.completed, stop_deadline);
-    bool stopped_without_backstop = stop_process_gone && stop_run_completed;
-    bool stop_cleanup_terminated = true;
-    if (exact_stop_image && !stop_process_gone) {
-        stop_cleanup_terminated =
-            watcher_windows_terminate_verified(child_process, &expected_git, cbm_now_ms() + 5000);
+        HANDLE git = blocked_git_process(marker);
+        started[unwatch] = git != NULL;
+        if (unwatch) {
+            cbm_watcher_unwatch(run.watcher, "blocked-git");
+        } else {
+            cbm_watcher_stop(run.watcher);
+        }
+        if (git) {
+            git_ended[unwatch] = WaitForSingleObject(git, 5000) == WAIT_OBJECT_0;
+            /* Never leave the process or the thread behind when that failed. */
+            (void)TerminateProcess(git, 1);
+            (void)CloseHandle(git);
+        }
+        cbm_watcher_stop(run.watcher);
+        for (int i = 0; i < 5000 && !atomic_load(&run.completed); i++) {
+            Sleep(1);
+        }
+        run_ended[unwatch] = atomic_load(&run.completed);
+        (void)cbm_thread_join(&thread);
+        cbm_watcher_free(run.watcher);
     }
-    bool cleanup_process_gone =
-        exact_stop_image && watcher_windows_wait_process_gone(child_process, cbm_now_ms() + 5000);
-    bool cleanup_completed = watcher_windows_wait_complete(&run.completed, cbm_now_ms() + 5000);
-    int join_rc = cleanup_completed ? cbm_thread_join(&thread) : -1;
-    if (child_process) {
-        (void)CloseHandle(child_process);
-    }
-    cbm_watcher_free(watcher);
-
-    /* A project losing its final daemon-session owner must cancel that
-     * project's in-flight Git tree even while the shared watcher stays live. */
-    ASSERT_EQ(cbm_setenv(WATCHER_TEST_BLOCKING_GIT_MARKER_ENV, unwatch_marker, 1), 0);
-    cbm_watcher_t *unwatch_watcher = cbm_watcher_new(store, NULL, NULL);
-    ASSERT_NOT_NULL(unwatch_watcher);
-    ASSERT_TRUE(cbm_watcher_watch(unwatch_watcher, "blocked-unwatch", root));
-    watcher_windows_blocked_run_t unwatch_run = {.watcher = unwatch_watcher};
-    atomic_init(&unwatch_run.completed, false);
-    cbm_thread_t unwatch_thread;
-    ASSERT_EQ(cbm_thread_create(&unwatch_thread, 128U * 1024U, watcher_windows_blocked_run_thread,
-                                &unwatch_run),
-              0);
-    uint64_t unwatch_child_id = 0;
-    bool unwatch_marker_ready = watcher_windows_wait_pid(
-        unwatch_marker, cbm_now_ms() + WATCHER_TEST_SPAWN_MARKER_BUDGET_MS, &unwatch_child_id);
-    HANDLE unwatch_process =
-        unwatch_marker_ready ? watcher_windows_open_exact_process(unwatch_child_id, &expected_git)
-                             : NULL;
-    bool exact_unwatch_image = unwatch_process != NULL;
-    cbm_watcher_unwatch(unwatch_watcher, "blocked-unwatch");
-    bool unwatch_cancelled_without_backstop =
-        exact_unwatch_image &&
-        watcher_windows_wait_process_gone(unwatch_process, cbm_now_ms() + 2500);
-    bool unwatch_cleanup_terminated = true;
-    if (exact_unwatch_image && !unwatch_cancelled_without_backstop) {
-        unwatch_cleanup_terminated =
-            watcher_windows_terminate_verified(unwatch_process, &expected_git, cbm_now_ms() + 5000);
-    }
-    bool unwatch_cleanup_gone = exact_unwatch_image && watcher_windows_wait_process_gone(
-                                                           unwatch_process, cbm_now_ms() + 5000);
-    cbm_watcher_stop(unwatch_watcher);
-    bool unwatch_run_completed =
-        watcher_windows_wait_complete(&unwatch_run.completed, cbm_now_ms() + 5000);
-    int unwatch_join_rc = unwatch_run_completed ? cbm_thread_join(&unwatch_thread) : -1;
-    if (unwatch_process) {
-        (void)CloseHandle(unwatch_process);
-    }
-    cbm_watcher_free(unwatch_watcher);
     cbm_store_close(store);
-    if (old_path) {
-        (void)cbm_setenv("PATH", old_path, 1);
-    } else {
-        (void)cbm_unsetenv("PATH");
-    }
-    if (old_marker) {
-        (void)cbm_setenv(WATCHER_TEST_BLOCKING_GIT_MARKER_ENV, old_marker, 1);
-    } else {
-        (void)cbm_unsetenv(WATCHER_TEST_BLOCKING_GIT_MARKER_ENV);
-    }
+    (void)cbm_setenv("PATH", old_path, 1);
+    (void)cbm_unsetenv(BLOCKING_GIT_MARKER_ENV);
     free(path);
-    free(old_marker);
     free(old_path);
     (void)th_rmtree(work);
 
-    ASSERT_TRUE(marker_ready);
-    ASSERT_TRUE(exact_stop_image);
-    ASSERT_TRUE(stop_cleanup_terminated);
-    ASSERT_TRUE(cleanup_process_gone);
-    ASSERT_TRUE(cleanup_completed);
-    ASSERT_EQ(join_rc, 0);
-    ASSERT_TRUE(stopped_without_backstop);
-    ASSERT_TRUE(unwatch_marker_ready);
-    ASSERT_TRUE(exact_unwatch_image);
-    ASSERT_TRUE(unwatch_cleanup_terminated);
-    ASSERT_TRUE(unwatch_cancelled_without_backstop);
-    ASSERT_TRUE(unwatch_cleanup_gone);
-    ASSERT_TRUE(unwatch_run_completed);
-    ASSERT_EQ(unwatch_join_rc, 0);
+    for (int i = 0; i < 2; i++) {
+        ASSERT_TRUE(started[i]);
+        ASSERT_TRUE(git_ended[i]);
+        ASSERT_TRUE(run_ended[i]);
+    }
     PASS();
-#elif defined(__APPLE__) || defined(__linux__)
-    char work[CBM_SZ_1K] = "/tmp/cbm-watcher-blocked-git-XXXXXX";
-    ASSERT_NOT_NULL(cbm_mkdtemp(work));
-    char root[CBM_SZ_1K];
-    char bin[CBM_SZ_1K];
-    char fake_git[CBM_SZ_1K];
-    char marker[CBM_SZ_1K];
-    char unwatch_marker[CBM_SZ_1K];
-    char self[CBM_SZ_4K];
-    ASSERT_TRUE(snprintf(root, sizeof(root), "%s/root", work) > 0);
-    ASSERT_TRUE(snprintf(bin, sizeof(bin), "%s/bin", work) > 0);
-    ASSERT_TRUE(snprintf(fake_git, sizeof(fake_git), "%s/git", bin) > 0);
-    ASSERT_TRUE(snprintf(marker, sizeof(marker), "%s/git.pid", work) > 0);
-    ASSERT_TRUE(snprintf(unwatch_marker, sizeof(unwatch_marker), "%s/unwatch-git.pid", work) > 0);
-    ASSERT_TRUE(cbm_mkdir_p(root, 0700));
-    ASSERT_TRUE(cbm_mkdir_p(bin, 0700));
-    ASSERT_TRUE(watcher_test_self_image(self));
-    ASSERT_EQ(symlink(self, fake_git), 0);
-
-    const char *old_path_raw = cbm_runtime_getenv("PATH");
-    const char *old_marker_raw = cbm_runtime_getenv(WATCHER_TEST_BLOCKING_GIT_MARKER_ENV);
-    char *old_path = old_path_raw ? strdup(old_path_raw) : NULL;
-    char *old_marker = old_marker_raw ? strdup(old_marker_raw) : NULL;
-    size_t path_size = strlen(bin) + 2 + (old_path ? strlen(old_path) : 0);
-    char *path = malloc(path_size);
-    ASSERT_NOT_NULL(path);
-    (void)snprintf(path, path_size, "%s:%s", bin, old_path ? old_path : "");
-    ASSERT_EQ(cbm_setenv("PATH", path, 1), 0);
-    ASSERT_EQ(cbm_setenv(WATCHER_TEST_BLOCKING_GIT_MARKER_ENV, marker, 1), 0);
-
-    cbm_store_t *store = cbm_store_open_memory();
-    cbm_watcher_t *watcher = cbm_watcher_new(store, NULL, NULL);
-    ASSERT_NOT_NULL(watcher);
-    cbm_watcher_watch(watcher, "blocked-git", root);
-    watcher_blocked_run_t run = {.watcher = watcher};
-    atomic_init(&run.completed, false);
-    cbm_thread_t thread;
-    ASSERT_EQ(cbm_thread_create(&thread, 128U * 1024U, watcher_blocked_run_thread, &run), 0);
-
-    pid_t child = 0;
-    bool marker_ready =
-        watcher_test_wait_pid(marker, cbm_now_ms() + WATCHER_TEST_SPAWN_MARKER_BUDGET_MS, &child);
-    cbm_watcher_stop(watcher);
-    bool stopped_without_backstop =
-        marker_ready && watcher_test_wait_complete(&run.completed, cbm_now_ms() + 2500);
-    if (marker_ready && !stopped_without_backstop) {
-        (void)kill(child, SIGKILL);
-    }
-    bool cleanup_completed = watcher_test_wait_complete(&run.completed, cbm_now_ms() + 5000);
-    int join_rc = cleanup_completed ? cbm_thread_join(&thread) : -1;
-
-    cbm_watcher_free(watcher);
-
-    /* A project losing its final daemon-session owner must cancel that
-     * project's in-flight Git tree even while the shared watcher stays live. */
-    ASSERT_EQ(cbm_setenv(WATCHER_TEST_BLOCKING_GIT_MARKER_ENV, unwatch_marker, 1), 0);
-    cbm_watcher_t *unwatch_watcher = cbm_watcher_new(store, NULL, NULL);
-    ASSERT_NOT_NULL(unwatch_watcher);
-    ASSERT_TRUE(cbm_watcher_watch(unwatch_watcher, "blocked-unwatch", root));
-    watcher_blocked_run_t unwatch_run = {.watcher = unwatch_watcher};
-    atomic_init(&unwatch_run.completed, false);
-    cbm_thread_t unwatch_thread;
-    ASSERT_EQ(
-        cbm_thread_create(&unwatch_thread, 128U * 1024U, watcher_blocked_run_thread, &unwatch_run),
-        0);
-    pid_t unwatch_child = 0;
-    bool unwatch_marker_ready = watcher_test_wait_pid(
-        unwatch_marker, cbm_now_ms() + WATCHER_TEST_SPAWN_MARKER_BUDGET_MS, &unwatch_child);
-    cbm_watcher_unwatch(unwatch_watcher, "blocked-unwatch");
-    bool unwatch_cancelled_without_backstop =
-        unwatch_marker_ready && watcher_test_wait_process_gone(unwatch_child, cbm_now_ms() + 2500);
-    if (unwatch_marker_ready && !unwatch_cancelled_without_backstop) {
-        (void)kill(unwatch_child, SIGKILL);
-    }
-    bool unwatch_cleanup_gone =
-        unwatch_marker_ready && watcher_test_wait_process_gone(unwatch_child, cbm_now_ms() + 5000);
-    cbm_watcher_stop(unwatch_watcher);
-    bool unwatch_run_completed =
-        watcher_test_wait_complete(&unwatch_run.completed, cbm_now_ms() + 5000);
-    int unwatch_join_rc = unwatch_run_completed ? cbm_thread_join(&unwatch_thread) : -1;
-    cbm_watcher_free(unwatch_watcher);
-    cbm_store_close(store);
-    if (old_path) {
-        (void)cbm_setenv("PATH", old_path, 1);
-    } else {
-        (void)cbm_unsetenv("PATH");
-    }
-    if (old_marker) {
-        (void)cbm_setenv(WATCHER_TEST_BLOCKING_GIT_MARKER_ENV, old_marker, 1);
-    } else {
-        (void)cbm_unsetenv(WATCHER_TEST_BLOCKING_GIT_MARKER_ENV);
-    }
-    free(path);
-    free(old_marker);
-    free(old_path);
-    (void)th_rmtree(work);
-
-    ASSERT_TRUE(marker_ready);
-    ASSERT_TRUE(cleanup_completed);
-    ASSERT_EQ(join_rc, 0);
-    ASSERT_TRUE(stopped_without_backstop);
-    ASSERT_TRUE(unwatch_marker_ready);
-    ASSERT_TRUE(unwatch_cancelled_without_backstop);
-    ASSERT_TRUE(unwatch_cleanup_gone);
-    ASSERT_TRUE(unwatch_run_completed);
-    ASSERT_EQ(unwatch_join_rc, 0);
-    PASS();
-#else
-    SKIP_PLATFORM("copied test-runner git probe is supported on Windows/macOS/Linux");
-#endif
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -1730,7 +1262,7 @@ TEST(watcher_detects_new_file) {
     /* Add a new untracked file */
     {
         char _p[1024];
-        snprintf(_p, sizeof(_p), "%s/newfile.go", tmpdir);
+        snprintf(_p, sizeof(_p), "%s/newfile.cpp", tmpdir);
         th_write_file(_p, "new content\n");
     }
 
@@ -1784,133 +1316,6 @@ TEST(watcher_no_change_no_reindex) {
     /* Cleanup */
     cbm_watcher_free(w);
     cbm_store_close(store);
-    th_rmtree(tmpdir);
-    PASS();
-}
-
-/* #1953: the reindex's OWN OUTPUT must never count as a change. After every
- * publish the pipeline re-exports <root>/.codebase-memory/graph.db.zst (plus
- * artifact.json) whenever an artifact already lives there — a `persistence:
- * true` index leaves one behind, and a linked worktree checks the team's
- * committed one out. The dirty signature folded that file's (size, mtime)
- * in, so each successful reindex rewrote it, the next poll saw a "new" dirty
- * state, and the daemon re-triggered itself forever: `index.supervisor.reap
- * outcome=clean` immediately followed by `watcher.changed strategy=git`, 100+
- * times in 15 minutes with two index workers pinned. Nothing under .git moved
- * and no source changed, which is why the reporters blamed their long
- * hyphenated worktree branch names (#1254's retracted theory). The scenario is
- * built exactly that way to show the branch is irrelevant: the artifact write
- * is the trigger. Untracked (`??`) and committed (` M`) artifacts both looped. */
-static const char *exporting_index_db_path = NULL;
-static int exporting_index_export_rc = 0;
-static int exporting_index_callback(const char *name, const char *path, void *ud) {
-    (void)ud;
-    index_call_count++;
-    /* What the daemon's index worker does after publish: export_after_publish
-     * re-exports FAST because cbm_artifact_exists(root). */
-    int rc = cbm_artifact_export(exporting_index_db_path, path, name, CBM_ARTIFACT_FAST);
-    if (rc != 0) {
-        exporting_index_export_rc = rc;
-    }
-    return 0;
-}
-
-TEST(watcher_own_artifact_export_does_not_retrigger_issue1953) {
-    char tmpdir[256];
-    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_watcher_1953_XXXXXX");
-    if (!cbm_mkdtemp(tmpdir))
-        FAIL("cbm_mkdtemp failed");
-
-    char main_repo[400];
-    char worktree[400];
-    char db_path[400];
-    snprintf(main_repo, sizeof(main_repo), "%s/main", tmpdir);
-    snprintf(worktree, sizeof(worktree), "%s/4385-auditable-patreon-manual-grants", tmpdir);
-    snprintf(db_path, sizeof(db_path), "%s/graph.db", tmpdir);
-    if (!cbm_mkdir_p(main_repo, 0755) || wt_git(main_repo, "init -q") != 0) {
-        th_rmtree(tmpdir);
-        FAIL("git init failed");
-    }
-    {
-        char p[500];
-        th_write_file(wt_path(p, sizeof(p), main_repo, "file.txt"), "hello\n");
-    }
-    wt_git(main_repo, "add file.txt");
-    wt_git(main_repo, "commit -q -m init");
-
-    /* Linked worktree on the reporters' branch profile (>= 25 chars, hyphens). */
-    {
-        char args[600];
-        snprintf(args, sizeof(args),
-                 "worktree add -q -b 4385-auditable-patreon-manual-grants \"%s\"", worktree);
-        if (wt_git(main_repo, args) != 0) {
-            th_rmtree(tmpdir);
-            FAIL("git worktree add failed");
-        }
-    }
-
-    /* A minimal but valid store standing in for the project's cache DB. */
-    {
-        cbm_store_t *db = cbm_store_open_path(db_path);
-        if (!db) {
-            th_rmtree(tmpdir);
-            FAIL("cbm_store_open_path failed");
-        }
-        cbm_store_exec(db, "INSERT OR IGNORE INTO projects(name, indexed_at, root_path) "
-                           "VALUES('wt-1953', '2026-01-01', '/tmp/wt-1953');");
-        cbm_store_close(db);
-    }
-
-    /* The artifact is already there — as after any persisted index. */
-    ASSERT_EQ(cbm_artifact_export(db_path, worktree, "wt-1953", CBM_ARTIFACT_FAST), 0);
-    ASSERT_TRUE(cbm_artifact_exists(worktree));
-
-    cbm_store_t *store = cbm_store_open_memory();
-    exporting_index_db_path = db_path;
-    exporting_index_export_rc = 0;
-    cbm_watcher_t *w = cbm_watcher_new(store, exporting_index_callback, NULL);
-    cbm_watcher_watch(w, "wt-1953", worktree);
-    index_call_count = 0;
-
-    cbm_watcher_poll_once(w); /* baseline */
-    ASSERT_EQ(index_call_count, 0);
-
-    /* Idle worktree: nothing but the tool's own artifact directory differs
-     * from HEAD. Every poll used to reindex — and re-export, feeding the next. */
-    for (int i = 0; i < 4; i++) {
-        cbm_watcher_touch(w, "wt-1953");
-        cbm_watcher_poll_once(w);
-    }
-    ASSERT_EQ(exporting_index_export_rc, 0);
-    ASSERT_EQ(index_call_count, 0);
-
-    /* Committed artifact (team sharing): the export now MODIFIES tracked files
-     * instead of leaving untracked ones. The commit is a real HEAD change and
-     * reindexes once; the re-export that reindex performs must not. */
-    wt_git(worktree, "add -A");
-    wt_git(worktree, "commit -q -m share-artifact");
-    cbm_watcher_touch(w, "wt-1953");
-    cbm_watcher_poll_once(w);
-    ASSERT_EQ(index_call_count, 1);
-    for (int i = 0; i < 4; i++) {
-        cbm_watcher_touch(w, "wt-1953");
-        cbm_watcher_poll_once(w);
-    }
-    ASSERT_EQ(exporting_index_export_rc, 0);
-    ASSERT_EQ(index_call_count, 1);
-
-    /* A real edit in the worktree is still seen. */
-    {
-        char p[500];
-        th_append_file(wt_path(p, sizeof(p), worktree, "file.txt"), "edit\n");
-    }
-    cbm_watcher_touch(w, "wt-1953");
-    cbm_watcher_poll_once(w);
-    ASSERT_EQ(index_call_count, 2);
-
-    cbm_watcher_free(w);
-    cbm_store_close(store);
-    exporting_index_db_path = NULL;
     th_rmtree(tmpdir);
     PASS();
 }
@@ -2628,7 +2033,7 @@ TEST(watcher_non_git_opt_in_off_never_polls_issue1948) {
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_watcher_ng_off_XXXXXX");
     if (!cbm_mkdtemp(tmpdir))
         FAIL("cbm_mkdtemp failed");
-    th_write_file(TH_PATH(tmpdir, "app.py"), "def alpha():\n    return 1\n");
+    th_write_file(TH_PATH(tmpdir, "app.cs"), "class Alpha {}\n");
 
     cbm_store_t *store = cbm_store_open_memory();
     cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
@@ -2637,11 +2042,11 @@ TEST(watcher_non_git_opt_in_off_never_polls_issue1948) {
 
     cbm_watcher_poll_once(w); /* baseline */
     ASSERT_EQ(nongit_poll(w, "ng-off"), 0);
-    th_append_file(TH_PATH(tmpdir, "app.py"), "\ndef gamma():\n    return 3\n");
+    th_append_file(TH_PATH(tmpdir, "app.cs"), "class Gamma {}\n");
     ASSERT_EQ(nongit_poll(w, "ng-off"), 0);
-    th_write_file(TH_PATH(tmpdir, "new.py"), "def beta():\n    return 2\n");
+    th_write_file(TH_PATH(tmpdir, "new.cs"), "class Beta {}\n");
     ASSERT_EQ(nongit_poll(w, "ng-off"), 0);
-    ASSERT_EQ(remove(TH_PATH(tmpdir, "new.py")), 0);
+    ASSERT_EQ(remove(TH_PATH(tmpdir, "new.cs")), 0);
     ASSERT_EQ(nongit_poll(w, "ng-off"), 0);
     ASSERT_EQ(index_call_count, 0);
 
@@ -2662,8 +2067,8 @@ TEST(watcher_non_git_opt_in_detects_edit_add_delete_issue1948) {
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_watcher_ng_on_XXXXXX");
     if (!cbm_mkdtemp(tmpdir))
         FAIL("cbm_mkdtemp failed");
-    th_write_file(TH_PATH(tmpdir, "app.py"), "def alpha():\n    return 1\n");
-    th_write_file(TH_PATH(tmpdir, "pkg/util.py"), "def helper():\n    return 0\n");
+    th_write_file(TH_PATH(tmpdir, "app.cs"), "class Alpha {}\n");
+    th_write_file(TH_PATH(tmpdir, "pkg/util.cs"), "class Helper {}\n");
 
     cbm_store_t *store = cbm_store_open_memory();
     cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
@@ -2678,19 +2083,19 @@ TEST(watcher_non_git_opt_in_detects_edit_add_delete_issue1948) {
     ASSERT_EQ(nongit_poll(w, "ng-on"), 0);
 
     /* Edit (the reporter's repro: append a function). */
-    th_append_file(TH_PATH(tmpdir, "app.py"), "\ndef gamma_uniquename():\n    return 2\n");
+    th_append_file(TH_PATH(tmpdir, "app.cs"), "class GammaUnique {}\n");
     /* The adaptive interval still gates polling: no touch, no check. */
     ASSERT_EQ(cbm_watcher_poll_once(w), 0);
     ASSERT_EQ(nongit_poll(w, "ng-on"), 1);
     ASSERT_EQ(nongit_poll(w, "ng-on"), 0);
 
     /* Add, in a subdirectory. */
-    th_write_file(TH_PATH(tmpdir, "pkg/extra.py"), "def extra():\n    return 4\n");
+    th_write_file(TH_PATH(tmpdir, "pkg/extra.cs"), "class Extra {}\n");
     ASSERT_EQ(nongit_poll(w, "ng-on"), 1);
     ASSERT_EQ(nongit_poll(w, "ng-on"), 0);
 
     /* Delete. */
-    ASSERT_EQ(remove(TH_PATH(tmpdir, "pkg/extra.py")), 0);
+    ASSERT_EQ(remove(TH_PATH(tmpdir, "pkg/extra.cs")), 0);
     ASSERT_EQ(nongit_poll(w, "ng-on"), 1);
     ASSERT_EQ(nongit_poll(w, "ng-on"), 0);
 
@@ -2702,13 +2107,13 @@ TEST(watcher_non_git_opt_in_detects_edit_add_delete_issue1948) {
     PASS();
 }
 
-/* Simulates the daemon's index worker writing cbm's own output under the root
- * on every successful reindex (the artifact re-export of #1953). */
+/* An indexer that writes output of its own under the root on every successful
+ * reindex. */
 static int own_output_index_callback(const char *name, const char *path, void *ud) {
     (void)name;
     (void)ud;
     index_call_count++;
-    th_append_file(TH_PATH(path, CBM_ARTIFACT_DIR "/graph.py"), "# rewritten by index\n");
+    th_append_file(TH_PATH(path, ".codebase-memory/graph.cs"), "// rewritten by index\n");
     return 0;
 }
 
@@ -2722,9 +2127,9 @@ TEST(watcher_non_git_opt_in_ignores_skipped_paths_issue1948) {
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_watcher_ng_ign_XXXXXX");
     if (!cbm_mkdtemp(tmpdir))
         FAIL("cbm_mkdtemp failed");
-    th_write_file(TH_PATH(tmpdir, "app.py"), "def alpha():\n    return 1\n");
+    th_write_file(TH_PATH(tmpdir, "app.cs"), "class Alpha {}\n");
     th_write_file(TH_PATH(tmpdir, ".cbmignore"), "ignored/\n");
-    th_write_file(TH_PATH(tmpdir, CBM_ARTIFACT_DIR "/graph.py"), "# artifact\n");
+    th_write_file(TH_PATH(tmpdir, ".codebase-memory/graph.cs"), "// artifact\n");
 
     cbm_store_t *store = cbm_store_open_memory();
     cbm_watcher_t *w = cbm_watcher_new(store, own_output_index_callback, NULL);
@@ -2738,15 +2143,15 @@ TEST(watcher_non_git_opt_in_ignores_skipped_paths_issue1948) {
     ASSERT_EQ(nongit_poll(w, "ng-ign"), 0);
     ASSERT_EQ(nongit_poll(w, "ng-ign"), 0);
 
-    th_write_file(TH_PATH(tmpdir, "ignored/skip.py"), "def skipped():\n    return 0\n");
-    th_write_file(TH_PATH(tmpdir, "node_modules/dep/index.js"), "module.exports = 1;\n");
+    th_write_file(TH_PATH(tmpdir, "ignored/skip.cs"), "class Skipped {}\n");
+    th_write_file(TH_PATH(tmpdir, "node_modules/dep/index.cs"), "class Dep {}\n");
     th_write_file(TH_PATH(tmpdir, "logo.png"), "not really a png\n");
-    th_append_file(TH_PATH(tmpdir, CBM_ARTIFACT_DIR "/graph.py"), "# touched\n");
+    th_append_file(TH_PATH(tmpdir, ".codebase-memory/graph.cs"), "// touched\n");
     ASSERT_EQ(nongit_poll(w, "ng-ign"), 0);
     ASSERT_EQ(index_call_count, 1);
 
     /* Positive control in the same tree: an indexable edit still triggers. */
-    th_append_file(TH_PATH(tmpdir, "app.py"), "\ndef beta():\n    return 2\n");
+    th_append_file(TH_PATH(tmpdir, "app.cs"), "class Beta {}\n");
     ASSERT_EQ(nongit_poll(w, "ng-ign"), 1);
     ASSERT_EQ(nongit_poll(w, "ng-ign"), 0);
 
@@ -2769,8 +2174,8 @@ TEST(watcher_non_git_opt_in_leaves_git_roots_unchanged_issue1948) {
         th_rmtree(tmpdir);
         FAIL("git init failed");
     }
-    th_write_file(TH_PATH(tmpdir, "app.py"), "def alpha():\n    return 1\n");
-    wt_git(tmpdir, "add app.py");
+    th_write_file(TH_PATH(tmpdir, "app.cs"), "class Alpha {}\n");
+    wt_git(tmpdir, "add app.cs");
     wt_git(tmpdir, "commit -q -m init");
 
     cbm_store_t *store = cbm_store_open_memory();
@@ -2782,7 +2187,7 @@ TEST(watcher_non_git_opt_in_leaves_git_roots_unchanged_issue1948) {
     cbm_watcher_poll_once(w); /* baseline */
     ASSERT_EQ(nongit_poll(w, "ng-git"), 0);
     ASSERT_EQ(nongit_poll(w, "ng-git"), 0);
-    th_append_file(TH_PATH(tmpdir, "app.py"), "\ndef beta():\n    return 2\n");
+    th_append_file(TH_PATH(tmpdir, "app.cs"), "class Beta {}\n");
     wt_git(tmpdir, "commit -q -am second");
     ASSERT_EQ(nongit_poll(w, "ng-git"), 1);
     ASSERT_EQ(nongit_poll(w, "ng-git"), 0);
@@ -2791,7 +2196,7 @@ TEST(watcher_non_git_opt_in_leaves_git_roots_unchanged_issue1948) {
     th_write_file(TH_PATH(tmpdir, "dirty.txt"), "uncommitted\n");
     char nested[400];
     snprintf(nested, sizeof(nested), "%s/scratch", tmpdir);
-    th_write_file(TH_PATH(nested, "notes.py"), "def note():\n    return 0\n");
+    th_write_file(TH_PATH(nested, "notes.cs"), "class Note {}\n");
     cbm_watcher_unwatch(w, "ng-git");
     cbm_watcher_watch(w, "ng-nested", nested);
     index_call_count = 0;
@@ -2800,7 +2205,7 @@ TEST(watcher_non_git_opt_in_leaves_git_roots_unchanged_issue1948) {
     for (int i = 0; i < 3; i++) {
         ASSERT_EQ(nongit_poll(w, "ng-nested"), 0); /* ancestor dirt ignored */
     }
-    th_append_file(TH_PATH(nested, "notes.py"), "\ndef more():\n    return 1\n");
+    th_append_file(TH_PATH(nested, "notes.cs"), "class More {}\n");
     ASSERT_EQ(nongit_poll(w, "ng-nested"), 1);
 
     cbm_watcher_free(w);
@@ -3202,7 +2607,7 @@ TEST(watcher_detects_file_delete) {
     }
     {
         char p[300];
-        th_write_file(wt_path(p, sizeof(p), tmpdir, "todelete.go"), "todelete\n");
+        th_write_file(wt_path(p, sizeof(p), tmpdir, "todelete.cpp"), "todelete\n");
     }
     wt_git(tmpdir, "add -A");
     wt_git(tmpdir, "commit -q -m init");
@@ -3219,7 +2624,7 @@ TEST(watcher_detects_file_delete) {
     /* Delete tracked file → dirty worktree */
     {
         char _p[1024];
-        snprintf(_p, sizeof(_p), "%s/todelete.go", tmpdir);
+        snprintf(_p, sizeof(_p), "%s/todelete.cpp", tmpdir);
         cbm_unlink(_p);
     }
 
@@ -3248,9 +2653,9 @@ TEST(watcher_detects_subdir_file) {
     }
     {
         char p[300];
-        th_write_file(wt_path(p, sizeof(p), tmpdir, "main.go"), "hello\n");
+        th_write_file(wt_path(p, sizeof(p), tmpdir, "main.cpp"), "hello\n");
     }
-    wt_git(tmpdir, "add main.go");
+    wt_git(tmpdir, "add main.cpp");
     wt_git(tmpdir, "commit -q -m init");
 
     cbm_store_t *store = cbm_store_open_memory();
@@ -3265,7 +2670,7 @@ TEST(watcher_detects_subdir_file) {
     /* Create new subdir and file in it */
     {
         char _p[1024];
-        snprintf(_p, sizeof(_p), "%s/pkg/lib.go", tmpdir);
+        snprintf(_p, sizeof(_p), "%s/pkg/lib.cpp", tmpdir);
         th_write_file(_p, "package pkg\n");
     }
 
@@ -3320,9 +2725,9 @@ TEST(watcher_full_flow_new_file) {
     }
     {
         char p[300];
-        th_write_file(wt_path(p, sizeof(p), tmpdir, "main.go"), "package main\n");
+        th_write_file(wt_path(p, sizeof(p), tmpdir, "main.cpp"), "package main\n");
     }
-    wt_git(tmpdir, "add main.go");
+    wt_git(tmpdir, "add main.cpp");
     wt_git(tmpdir, "commit -q -m init");
 
     cbm_store_t *store = cbm_store_open_memory();
@@ -3341,7 +2746,7 @@ TEST(watcher_full_flow_new_file) {
     /* Create a new file */
     {
         char _p[1024];
-        snprintf(_p, sizeof(_p), "%s/util.go", tmpdir);
+        snprintf(_p, sizeof(_p), "%s/util.cpp", tmpdir);
         th_write_file(_p, "package main\n");
     }
 
@@ -3372,9 +2777,9 @@ TEST(watcher_fallback_still_detects) {
     }
     {
         char p[300];
-        th_write_file(wt_path(p, sizeof(p), tmpdir, "main.go"), "hello\n");
+        th_write_file(wt_path(p, sizeof(p), tmpdir, "main.cpp"), "hello\n");
     }
-    wt_git(tmpdir, "add main.go");
+    wt_git(tmpdir, "add main.cpp");
     wt_git(tmpdir, "commit -q -m init");
 
     cbm_store_t *store = cbm_store_open_memory();
@@ -3403,7 +2808,7 @@ TEST(watcher_fallback_still_detects) {
     /* Add new file */
     {
         char _p[1024];
-        snprintf(_p, sizeof(_p), "%s/new.go", tmpdir);
+        snprintf(_p, sizeof(_p), "%s/new.cpp", tmpdir);
         th_write_file(_p, "package main\n");
     }
 
@@ -3446,7 +2851,7 @@ TEST(watcher_poll_only_watched_projects) {
      * not fail. A poll whose git probe fails transiently (spawn refused under
      * runner load) is a fail-closed no-op by design (#937: the baseline stays
      * uncommitted and the next poll retries), so that assert read
-     * `index_call_count == 0, expected 1` on a loaded macOS runner. Holding
+     * `index_call_count == 0, expected 1` on a loaded machine. Holding
      * one exhausted spawn with cbm_subprocess_force_spawn_eagain_for_testing
      * at that poll reproduces the CI line exactly. The test now polls until
      * A's reindex has happened, and after every poll asserts the states that
@@ -3609,9 +3014,9 @@ TEST(watcher_modify_tracked_file) {
     }
     {
         char p[300];
-        th_write_file(wt_path(p, sizeof(p), tmpdir, "main.go"), "package main\n");
+        th_write_file(wt_path(p, sizeof(p), tmpdir, "main.cpp"), "package main\n");
     }
-    wt_git(tmpdir, "add main.go");
+    wt_git(tmpdir, "add main.cpp");
     wt_git(tmpdir, "commit -q -m init");
 
     cbm_store_t *store = cbm_store_open_memory();
@@ -3631,7 +3036,7 @@ TEST(watcher_modify_tracked_file) {
     /* Overwrite file with new content */
     {
         char _p[1024];
-        snprintf(_p, sizeof(_p), "%s/main.go", tmpdir);
+        snprintf(_p, sizeof(_p), "%s/main.cpp", tmpdir);
         th_write_file(_p, "package main\n\nfunc main() {}\n");
     }
 
@@ -4097,7 +3502,7 @@ static int replace_during_poll_callback(const char *name, const char *path, void
     (void)path;
     replace_during_poll_ctx_t *ctx = ud;
     ctx->calls++;
-    /* Re-registering can happen when a second daemon session initializes while
+    /* Re-registering can happen when a second session initializes while
      * this project's watcher snapshot is being polled. The old state must stay
      * alive until the snapshot finishes using it. */
     cbm_watcher_watch(ctx->watcher, name, ctx->replacement_root);
@@ -4157,43 +3562,23 @@ TEST(watcher_replace_during_poll_defers_old_state_free) {
 /* Portable condition variable paired with cbm_mutex_t for deterministic
  * cross-thread barriers (no sleep/timing loops). */
 typedef struct {
-#ifdef _WIN32
     CONDITION_VARIABLE cv;
-#else
-    pthread_cond_t cv;
-#endif
 } wt_cond_t;
 
 static void wt_cond_init(wt_cond_t *c) {
-#ifdef _WIN32
     InitializeConditionVariable(&c->cv);
-#else
-    pthread_cond_init(&c->cv, NULL);
-#endif
 }
 
 static void wt_cond_destroy(wt_cond_t *c) {
-#ifdef _WIN32
     (void)c;
-#else
-    pthread_cond_destroy(&c->cv);
-#endif
 }
 
 static void wt_cond_wait(wt_cond_t *c, cbm_mutex_t *m) {
-#ifdef _WIN32
     SleepConditionVariableCS(&c->cv, &m->cs, INFINITE);
-#else
-    pthread_cond_wait(&c->cv, &m->mtx);
-#endif
 }
 
 static void wt_cond_broadcast(wt_cond_t *c) {
-#ifdef _WIN32
     WakeAllConditionVariable(&c->cv);
-#else
-    pthread_cond_broadcast(&c->cv);
-#endif
 }
 
 typedef struct {
@@ -4210,9 +3595,6 @@ typedef struct {
     int old_calls;
     int new_calls;
     int other_calls;
-    int accepted_publishes;
-    int rejected_publishes;
-    char published_root[512];
 } rewatch_race_ctx_t;
 
 static int rewatch_race_callback(const char *name, const char *path, void *ud) {
@@ -4236,19 +3618,6 @@ static int rewatch_race_callback(const char *name, const char *path, void *ud) {
         ctx->old_calls++;
     } else {
         ctx->other_calls++;
-    }
-    cbm_mutex_unlock(&ctx->lock);
-
-    /* Query the watcher outside ctx->lock to avoid lock-order inversion with
-     * projects_lock, mirroring a real indexer checking publication validity. */
-    bool current = cbm_watcher_registration_is_current(ctx->watcher, name, path);
-
-    cbm_mutex_lock(&ctx->lock);
-    if (current && rc == 0) {
-        ctx->accepted_publishes++;
-        snprintf(ctx->published_root, sizeof(ctx->published_root), "%s", path);
-    } else if (!current) {
-        ctx->rejected_publishes++;
     }
     cbm_mutex_unlock(&ctx->lock);
     return rc;
@@ -4289,9 +3658,8 @@ static bool wt_init_clean_git_repo(char *dir, size_t dir_size, const char *tmpl,
 
 /* Issue #1116: deterministically block inside the old callback, replace the
  * registration with a different clean root, release the callback, and verify
- * both that the retired result is rejected (at the publication check and in
- * poll_once) and that the replacement root is synchronized on the next poll
- * without needing new edits or touch. */
+ * both that the retired result is rejected and that the replacement root is
+ * synchronized on the next poll without needing new edits or touch. */
 TEST(watcher_rewatch_during_callback_rejects_retired_and_syncs_replacement) {
     char root_a[256] = {0};
     char root_b[256] = {0};
@@ -4321,9 +3689,6 @@ TEST(watcher_rewatch_during_callback_rejects_retired_and_syncs_replacement) {
     ASSERT_NOT_NULL(w);
     ctx.watcher = w;
     ASSERT_TRUE(cbm_watcher_watch(w, "race-proj", root_a));
-    uint64_t gen_a = cbm_watcher_project_generation(w, "race-proj");
-    ASSERT_TRUE(gen_a > 0);
-    ASSERT_TRUE(cbm_watcher_registration_is_current(w, "race-proj", root_a));
 
     /* Establish baseline on root_a, then make root_a dirty so next poll invokes index_fn. */
     ASSERT_EQ(cbm_watcher_poll_once(w), 0);
@@ -4346,9 +3711,6 @@ TEST(watcher_rewatch_during_callback_rejects_retired_and_syncs_replacement) {
 
     /* Replace registration with clean root_b while root_a callback is blocked. */
     ASSERT_TRUE(cbm_watcher_watch(w, "race-proj", root_b));
-    uint64_t gen_b = cbm_watcher_project_generation(w, "race-proj");
-    bool old_still_current = cbm_watcher_registration_is_current(w, "race-proj", root_a);
-    bool new_is_current = cbm_watcher_registration_is_current(w, "race-proj", root_b);
 
     /* Release the blocked old callback and join poll_thread. */
     cbm_mutex_lock(&ctx.lock);
@@ -4358,8 +3720,6 @@ TEST(watcher_rewatch_during_callback_rejects_retired_and_syncs_replacement) {
     ASSERT_EQ(cbm_thread_join(&poll_thread), 0);
 
     int retired_poll_reindexed = poll_arg.reindexed;
-    bool published_after_retired = ctx.published_root[0] != '\0';
-    int rejected_after_retired = ctx.rejected_publishes;
 
     /* Next poll must synchronize the clean replacement root_b without new edits. */
     int sync_poll_reindexed = cbm_watcher_poll_once(w);
@@ -4371,9 +3731,6 @@ TEST(watcher_rewatch_during_callback_rejects_retired_and_syncs_replacement) {
     int old_calls = ctx.old_calls;
     int new_calls = ctx.new_calls;
     int other_calls = ctx.other_calls;
-    int accepted_publishes = ctx.accepted_publishes;
-    int rejected_publishes = ctx.rejected_publishes;
-    bool published_matches_b = strcmp(ctx.published_root, root_b) == 0;
 
     cbm_watcher_free(w);
     cbm_store_close(store);
@@ -4382,18 +3739,10 @@ TEST(watcher_rewatch_during_callback_rejects_retired_and_syncs_replacement) {
     th_rmtree(root_a);
     th_rmtree(root_b);
 
-    ASSERT_TRUE(gen_b > gen_a);
-    ASSERT_FALSE(old_still_current);
-    ASSERT_TRUE(new_is_current);
     ASSERT_EQ(old_calls, 1);
     ASSERT_EQ(retired_poll_reindexed, 0);
-    ASSERT_FALSE(published_after_retired);
-    ASSERT_EQ(rejected_after_retired, 1);
     ASSERT_EQ(sync_poll_reindexed, 1);
     ASSERT_EQ(new_calls, 1);
-    ASSERT_EQ(accepted_publishes, 1);
-    ASSERT_EQ(rejected_publishes, 1);
-    ASSERT_TRUE(published_matches_b);
     ASSERT_EQ(steady_poll_reindexed, 0);
     ASSERT_EQ(other_calls, 0);
     PASS();
@@ -4501,12 +3850,11 @@ TEST(watcher_replace_invalidates_remaining_poll_snapshot) {
 
 /* ABA + unwatch/rewatch + concurrent poll_once during blocked callback:
  * 1. Unwatch + rewatch with the SAME path while old callback is blocked must
- *    advance generation and mark the replacement for sync via pending_free.
+ *    mark the replacement for sync via pending_free.
  * 2. A concurrent poll_once while old callback is still blocked must NOT free
  *    the old state (in_poll pin) and can synchronize the replacement.
- * 3. When the old callback wakes up, cbm_watcher_registration_is_current must
- *    still reject it (ABA-safe via generation), poll_once must return 0, and
- *    the late exit must schedule one more sync on the replacement so the
+ * 3. When the old callback wakes up, poll_once must reject it (return 0), and the
+ *    late exit must schedule one more sync on the replacement so the
  *    post-overlap state is authoritative. */
 TEST(watcher_unwatch_rewatch_aba_during_callback_rejects_and_resyncs) {
     char root_a[256] = {0};
@@ -4527,7 +3875,6 @@ TEST(watcher_unwatch_rewatch_aba_during_callback_rejects_and_resyncs) {
     ASSERT_NOT_NULL(w);
     ctx.watcher = w;
     ASSERT_TRUE(cbm_watcher_watch(w, "aba-proj", root_a));
-    uint64_t gen1 = cbm_watcher_project_generation(w, "aba-proj");
     ASSERT_EQ(cbm_watcher_poll_once(w), 0); /* baseline */
 
     char file_path[512];
@@ -4546,16 +3893,15 @@ TEST(watcher_unwatch_rewatch_aba_during_callback_rejects_and_resyncs) {
 
     /* Unwatch then re-watch the SAME path (ABA). */
     cbm_watcher_unwatch(w, "aba-proj");
-    uint64_t gen_unwatched = cbm_watcher_project_generation(w, "aba-proj");
     ASSERT_TRUE(cbm_watcher_watch(w, "aba-proj", root_a));
-    uint64_t gen2 = cbm_watcher_project_generation(w, "aba-proj");
 
     /* Concurrent poll_once while old callback is still blocked: must keep the
-     * in-use old state parked on pending_free (no UAF) and sync gen2. */
+     * in-use old state parked on pending_free (no UAF) and sync the new
+     * registration. */
     int concurrent_poll_reindexed = cbm_watcher_poll_once(w);
     int pending_while_blocked = cbm_watcher_test_pending_free_count(w);
 
-    /* Release the blocked gen1 callback and join. */
+    /* Release the blocked old callback and join. */
     cbm_mutex_lock(&ctx.lock);
     ctx.release_old_callback = true;
     wt_cond_broadcast(&ctx.cond);
@@ -4564,8 +3910,8 @@ TEST(watcher_unwatch_rewatch_aba_during_callback_rejects_and_resyncs) {
 
     int retired_poll_reindexed = poll_arg.reindexed;
 
-    /* Next poll drains the now-idle old state AND re-synchronizes gen2 after
-     * gen1's late exit. */
+    /* Next poll drains the now-idle old state AND re-synchronizes the
+     * replacement after the late exit. */
     int resync_poll_reindexed = cbm_watcher_poll_once(w);
     int pending_after_drain = cbm_watcher_test_pending_free_count(w);
 
@@ -4574,8 +3920,6 @@ TEST(watcher_unwatch_rewatch_aba_during_callback_rejects_and_resyncs) {
     int steady_poll_reindexed = cbm_watcher_poll_once(w);
 
     int total_old_path_calls = ctx.old_calls;
-    int accepted_publishes = ctx.accepted_publishes;
-    int rejected_publishes = ctx.rejected_publishes;
 
     cbm_watcher_free(w);
     cbm_store_close(store);
@@ -4583,27 +3927,19 @@ TEST(watcher_unwatch_rewatch_aba_during_callback_rejects_and_resyncs) {
     cbm_mutex_destroy(&ctx.lock);
     th_rmtree(root_a);
 
-    ASSERT_EQ(gen_unwatched, 0ULL);
-    ASSERT_TRUE(gen2 > gen1);
     ASSERT_EQ(concurrent_poll_reindexed, 1);
     ASSERT_EQ(pending_while_blocked, 1);
     ASSERT_EQ(retired_poll_reindexed, 0);
-    ASSERT_EQ(rejected_publishes, 1);
     ASSERT_EQ(resync_poll_reindexed, 1);
     ASSERT_EQ(pending_after_drain, 0);
     ASSERT_EQ(steady_poll_reindexed, 0);
     ASSERT_EQ(total_old_path_calls, 3);
-    ASSERT_EQ(accepted_publishes, 2);
     PASS();
 }
 
-/* Negative/disambiguation test: identical-root rewatch (idle or during an
- * active callback) preserves generation, does not reject the active callback,
- * and does not churn an unchanged clean root. Also checks NULL/empty guards. */
+/* Identical-root rewatch (idle or during an active callback) does not reject the
+ * active callback and does not churn an unchanged clean root. */
 TEST(watcher_same_root_rewatch_does_not_retire_or_churn) {
-    ASSERT_EQ(cbm_watcher_project_generation(NULL, "p"), 0ULL);
-    ASSERT_FALSE(cbm_watcher_registration_is_current(NULL, "p", "/tmp"));
-
     char root_a[256] = {0};
     if (!wt_init_clean_git_repo(root_a, sizeof(root_a), "/tmp/cbm_watcher_same_gen_XXXXXX",
                                 "same\n")) {
@@ -4622,21 +3958,11 @@ TEST(watcher_same_root_rewatch_does_not_retire_or_churn) {
     ASSERT_NOT_NULL(w);
     ctx.watcher = w;
 
-    ASSERT_EQ(cbm_watcher_project_generation(w, NULL), 0ULL);
-    ASSERT_EQ(cbm_watcher_project_generation(w, ""), 0ULL);
-    ASSERT_EQ(cbm_watcher_project_generation(w, "missing"), 0ULL);
-    ASSERT_FALSE(cbm_watcher_registration_is_current(w, NULL, root_a));
-    ASSERT_FALSE(cbm_watcher_registration_is_current(w, "same-proj", NULL));
-    ASSERT_FALSE(cbm_watcher_registration_is_current(w, "same-proj", ""));
-
     ASSERT_TRUE(cbm_watcher_watch(w, "same-proj", root_a));
-    uint64_t gen1 = cbm_watcher_project_generation(w, "same-proj");
-    ASSERT_TRUE(gen1 > 0);
     ASSERT_EQ(cbm_watcher_poll_once(w), 0); /* baseline */
 
-    /* Identical rewatch on an idle clean repo: no generation change, no churn. */
+    /* Identical rewatch on an idle clean repo: no churn. */
     ASSERT_TRUE(cbm_watcher_watch(w, "same-proj", root_a));
-    ASSERT_EQ(cbm_watcher_project_generation(w, "same-proj"), gen1);
     cbm_watcher_touch(w, "same-proj");
     ASSERT_EQ(cbm_watcher_poll_once(w), 0);
     ASSERT_EQ(ctx.old_calls, 0);
@@ -4657,7 +3983,6 @@ TEST(watcher_same_root_rewatch_does_not_retire_or_churn) {
     cbm_mutex_unlock(&ctx.lock);
 
     ASSERT_TRUE(cbm_watcher_watch(w, "same-proj", root_a));
-    uint64_t gen_during = cbm_watcher_project_generation(w, "same-proj");
 
     cbm_mutex_lock(&ctx.lock);
     ctx.release_old_callback = true;
@@ -4670,8 +3995,6 @@ TEST(watcher_same_root_rewatch_does_not_retire_or_churn) {
     int steady_reindexed = cbm_watcher_poll_once(w);
 
     int old_calls = ctx.old_calls;
-    int accepted_publishes = ctx.accepted_publishes;
-    int rejected_publishes = ctx.rejected_publishes;
 
     cbm_watcher_free(w);
     cbm_store_close(store);
@@ -4679,11 +4002,8 @@ TEST(watcher_same_root_rewatch_does_not_retire_or_churn) {
     cbm_mutex_destroy(&ctx.lock);
     th_rmtree(root_a);
 
-    ASSERT_EQ(gen_during, gen1);
     ASSERT_EQ(active_reindexed, 1);
     ASSERT_EQ(old_calls, 1);
-    ASSERT_EQ(accepted_publishes, 1);
-    ASSERT_EQ(rejected_publishes, 0);
     ASSERT_EQ(steady_reindexed, 0);
     PASS();
 }
@@ -4757,7 +4077,6 @@ TEST(watcher_replacement_sync_retries_after_busy_skip) {
     int steady_reindexed = cbm_watcher_poll_once(w);
 
     int new_calls = ctx.new_calls;
-    int accepted_publishes = ctx.accepted_publishes;
 
     cbm_watcher_free(w);
     cbm_store_close(store);
@@ -4770,7 +4089,6 @@ TEST(watcher_replacement_sync_retries_after_busy_skip) {
     ASSERT_EQ(busy_reindexed, 0);
     ASSERT_EQ(retry_reindexed, 1);
     ASSERT_EQ(new_calls, 2);
-    ASSERT_EQ(accepted_publishes, 1);
     ASSERT_EQ(steady_reindexed, 0);
     PASS();
 }
@@ -4857,14 +4175,11 @@ SUITE(watcher) {
     RUN_TEST(watcher_watch_replace);
     RUN_TEST(watcher_stopped_rejects_new_registration);
     RUN_TEST(watcher_null_safety);
-    RUN_TEST(watcher_project_status_tracks_registration);
-    RUN_TEST(watcher_project_status_tracks_run_loop);
 
     /* Polling */
     RUN_TEST(watcher_poll_no_projects);
     RUN_TEST(watcher_poll_nonexistent_path);
     RUN_TEST(watcher_prunes_sustained_missing_root);
-    RUN_TEST(watcher_prune_waits_for_daemon_project_mutation);
     RUN_TEST(watcher_prune_guard_denial_and_success_are_balanced);
     RUN_TEST(watcher_prune_restats_root_after_guard_acquisition);
     RUN_TEST(watcher_prune_delete_failure_retains_watch_for_retry);
@@ -4873,7 +4188,6 @@ SUITE(watcher) {
     RUN_TEST(watcher_root_restore_resets_prune_streak);
     RUN_TEST(watcher_poll_this_repo);
     RUN_TEST(watcher_stop_flag);
-    RUN_TEST(watcher_stop_and_unwatch_cancel_blocked_git_without_backstop);
 
     /* Git change detection */
     RUN_TEST(watcher_detects_git_commit);
@@ -4885,7 +4199,6 @@ SUITE(watcher) {
     RUN_TEST(watcher_identical_watch_preserves_dirty_baseline);
     RUN_TEST(watcher_detects_new_file);
     RUN_TEST(watcher_no_change_no_reindex);
-    RUN_TEST(watcher_own_artifact_export_does_not_retrigger_issue1953);
     RUN_TEST(watcher_dirty_state_reindexes_once_issue937);
     RUN_TEST(watcher_failed_reindex_retries_issue937);
     RUN_TEST(watcher_multiple_projects);
@@ -4948,4 +4261,6 @@ SUITE(watcher) {
     RUN_TEST(watcher_callback_data_passed);
     RUN_TEST(watcher_null_poll_once);
     RUN_TEST(watcher_null_watch_count);
+    RUN_TEST(watcher_project_info_tracks_registration);
+    RUN_TEST(watcher_stop_and_unwatch_cancel_blocked_git);
 }

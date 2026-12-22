@@ -1550,25 +1550,12 @@ static void pxc_mark_module_defs(const CBMModuleDefIndex *idx, bool *selected,
  * (`project.module`). Select the nearest materialized module prefix; the
  * language registry still has to prove the full target QN before an edge is
  * emitted, so this broadens the candidate set without weakening precision. */
-#ifdef CBM_ENABLE_TEST_SEAMS
-static _Thread_local int pxc_import_probe_allocations_left = -1;
-void cbm_pxc_test_import_probe_fail_after(int successful_allocations) {
-    pxc_import_probe_allocations_left = successful_allocations;
-}
-#endif
-
 static bool pxc_mark_import_defs(const CBMModuleDefIndex *idx, bool *selected,
                                  const char *import_qn, int *total) {
     if (!idx || !idx->ht || !import_qn || !import_qn[0]) {
         return true;
     }
     size_t import_len = strlen(import_qn);
-#ifdef CBM_ENABLE_TEST_SEAMS
-    if (pxc_import_probe_allocations_left == 0)
-        return false;
-    if (pxc_import_probe_allocations_left > 0)
-        pxc_import_probe_allocations_left--;
-#endif
     char *candidate = (char *)malloc(import_len + 1);
     if (!candidate)
         return false;

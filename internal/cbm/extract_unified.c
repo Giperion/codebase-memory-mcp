@@ -152,26 +152,10 @@ static bool push_lexical_scope(WalkState *state, uint8_t walk_kind, uint32_t dep
     return true;
 }
 
-#ifdef CBM_ENABLE_TEST_SEAMS
-/* Re-entries of an existing lexical scope left before one fails; -1: none
- * fails. */
-static CBM_TLS int scope_reentry_left = -1;
-void cbm_extract_test_scope_reentry_fail_after(int successful_pushes) {
-    scope_reentry_left = successful_pushes;
-}
-#endif
-
 static bool push_existing_lexical_scope(WalkState *state, uint8_t walk_kind, uint32_t depth,
                                         const char *qn, uint32_t lexical_scope_id, TSNode node) {
     CBMLexicalScope *scope = mutable_lexical_scope_by_id(state, lexical_scope_id);
-    bool seam_fails = false;
-#ifdef CBM_ENABLE_TEST_SEAMS
-    seam_fails = scope_reentry_left == 0;
-    if (scope_reentry_left > 0) {
-        scope_reentry_left--;
-    }
-#endif
-    if (!scope || seam_fails || !push_scope(state, walk_kind, depth, qn)) {
+    if (!scope || !push_scope(state, walk_kind, depth, qn)) {
         state->lexical_binding_tracking_failed = true;
         return false;
     }

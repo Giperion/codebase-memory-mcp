@@ -129,6 +129,10 @@ typedef struct {
      * bounded. */
     int macro_expand_depth;
 
+    /* Active calls of the functions that call themselves once per level of the
+     * syntax tree. */
+    int recursion_depth;
+
     /* Pathological-input guard: counts the number of call-resolution
      * + type-evaluation steps spent on the current file. When the
      * counter exceeds the cap we stop attributing further calls so a

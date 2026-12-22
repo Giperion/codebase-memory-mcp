@@ -27,12 +27,9 @@ static bool file_outline_cancel_probe(void *context) {
 /* ── Label allowlist / SQL drift guard ──────────────────────────── */
 
 /* CONTRACT PIN. `cbm_label_is_type_like()` is documented in cbm.h as the single
- * source of truth for type-like labels, "instead of scattering
- * `|| strcmp(label,\"Struct\")==0` across the tree". A SQL string literal cannot
- * call it, so four queries in store.c and the BM25 ranking in mcp.c hardcoded
- * their own label lists — and silently stopped matching once Struct (Rust, Go,
- * Swift, D) began being emitted. get_architecture and vector search dropped
- * every struct in the project; search_code under-ranked them.
+ * source of truth for type-like labels. A SQL string literal cannot call it,
+ * so the queries in store.c and the BM25 ranking in mcp.c use SQL mirrors of
+ * the set.
  *
  * This pins the SQL mirrors to the C predicate in BOTH directions, so the next
  * type-like label fails here instead of quietly shrinking query results. */
@@ -46,7 +43,6 @@ TEST(sql_label_allowlists_match_cbm_label_is_type_like) {
         snprintf(quoted, sizeof(quoted), "'%s'", type_like[i]);
         ASSERT_NOT_NULL(strstr(CBM_SQL_TYPE_LIKE_LABELS, quoted));
         ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, quoted));
-        ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
     }
     /* And nothing the predicate rejects may be smuggled into the type-like
      * fragment — otherwise the SQL would widen past the C contract. */
@@ -58,38 +54,17 @@ TEST(sql_label_allowlists_match_cbm_label_is_type_like) {
         snprintf(quoted, sizeof(quoted), "'%s'", not_type_like[i]);
         ASSERT_NULL(strstr(CBM_SQL_TYPE_LIKE_LABELS, quoted));
         if (strcmp(not_type_like[i], "Function") != 0 && strcmp(not_type_like[i], "Method") != 0) {
-            ASSERT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
+            ASSERT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, quoted));
         }
     }
     /* The callable fragment carries exactly Function and Method on top. */
     ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Function'"));
     ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Method'"));
-    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Function'"));
-    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Method'"));
-    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Route'"));
-    ASSERT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Route'"));
     PASS();
 }
 
-/* Same drift guard for the relation labels (Table/View — SQL data lineage).
- * Relations are registry symbols but deliberately NOT type-like: the default
- * cbm_registry_resolve vetoes them, so a code identifier sharing a table's
- * name never binds into the lineage layer. */
-TEST(sql_relation_labels_match_cbm_label_is_relation) {
-    static const char *const relations[] = {"Table", "View", "Model"};
-    for (size_t i = 0; i < sizeof(relations) / sizeof(relations[0]); i++) {
-        ASSERT_TRUE(cbm_label_is_relation(relations[i]));
-        ASSERT_TRUE(cbm_label_is_registry_symbol(relations[i]));
-        ASSERT_FALSE(cbm_label_is_type_like(relations[i]));
-        char quoted[64];
-        snprintf(quoted, sizeof(quoted), "'%s'", relations[i]);
-        ASSERT_NOT_NULL(strstr(CBM_SQL_RELATION_LABELS, quoted));
-        /* Relations must NOT ride in the callable/type fragments — the arch
-         * queries opt in explicitly by appending CBM_SQL_RELATION_LABELS. */
-        ASSERT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, quoted));
-        ASSERT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
-    }
-    /* cbm_label_is_registry_symbol covers exactly the seeded families. */
+/* cbm_label_is_registry_symbol covers exactly the seeded families. */
+TEST(label_is_registry_symbol_covers_the_seeded_families) {
     ASSERT_TRUE(cbm_label_is_registry_symbol("Function"));
     ASSERT_TRUE(cbm_label_is_registry_symbol("Method"));
     ASSERT_TRUE(cbm_label_is_registry_symbol("Class"));
@@ -97,8 +72,6 @@ TEST(sql_relation_labels_match_cbm_label_is_relation) {
     ASSERT_TRUE(cbm_label_is_registry_symbol("Field"));
     ASSERT_FALSE(cbm_label_is_registry_symbol("Module"));
     ASSERT_FALSE(cbm_label_is_registry_symbol("File"));
-    ASSERT_FALSE(cbm_label_is_relation("Class"));
-    ASSERT_FALSE(cbm_label_is_relation(NULL));
     PASS();
 }
 
@@ -187,21 +160,6 @@ TEST(store_project_update) {
     PASS();
 }
 
-TEST(store_project_delete) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    int rc = cbm_store_delete_project(s, "test");
-    ASSERT_EQ(rc, CBM_STORE_OK);
-
-    cbm_project_t p = {0};
-    rc = cbm_store_get_project(s, "test", &p);
-    ASSERT_EQ(rc, CBM_STORE_NOT_FOUND);
-
-    cbm_store_close(s);
-    PASS();
-}
-
 /* ── QN suffix / callable-base lookups (#2061) ─────────────────── */
 
 static void qn_lookup_node(cbm_store_t *s, const char *name, const char *qn) {
@@ -209,7 +167,7 @@ static void qn_lookup_node(cbm_store_t *s, const char *name, const char *qn) {
                     .label = "Method",
                     .name = name,
                     .qualified_name = qn,
-                    .file_path = "a.java",
+                    .file_path = "a.cpp",
                     .start_line = 1,
                     .end_line = 2};
     cbm_store_upsert_node(s, &n);
@@ -336,7 +294,7 @@ TEST(store_node_crud) {
                     .label = "Function",
                     .name = "Foo",
                     .qualified_name = "test.main.Foo",
-                    .file_path = "main.go",
+                    .file_path = "main.cpp",
                     .start_line = 10,
                     .end_line = 20,
                     .properties_json = "{\"signature\":\"func Foo(x int) error\"}"};
@@ -349,7 +307,7 @@ TEST(store_node_crud) {
     ASSERT_EQ(rc, CBM_STORE_OK);
     ASSERT_STR_EQ(found.name, "Foo");
     ASSERT_STR_EQ(found.label, "Function");
-    ASSERT_STR_EQ(found.file_path, "main.go");
+    ASSERT_STR_EQ(found.file_path, "main.cpp");
     ASSERT_EQ(found.start_line, 10);
     ASSERT_EQ(found.end_line, 20);
     ASSERT_NOT_NULL(found.properties_json);
@@ -439,122 +397,6 @@ TEST(store_node_find_by_label) {
     PASS();
 }
 
-static bool scan_str_same(const char *a, const char *b) {
-    return (!a && !b) || (a && b && strcmp(a, b) == 0);
-}
-
-static bool scan_node_same(const cbm_node_t *a, const cbm_node_t *b) {
-    return a->id == b->id && scan_str_same(a->project, b->project) &&
-           scan_str_same(a->label, b->label) && scan_str_same(a->name, b->name) &&
-           scan_str_same(a->qualified_name, b->qualified_name) &&
-           scan_str_same(a->file_path, b->file_path) && a->start_line == b->start_line &&
-           a->end_line == b->end_line && scan_str_same(a->properties_json, b->properties_json);
-}
-
-/* The streamed scan gives the eager scan's rows, field for field and in the
- * same order, at any batch size, while other lookups (including the eager
- * scans' own cached statements) run between batches. Returns the row count,
- * or -1 on the first difference; *paged tells whether the scan paged. */
-static int scan_matches_eager(cbm_store_t *s, const char *project, const char *label, int batch,
-                              bool *paged) {
-    cbm_node_t *eager = NULL;
-    int n = 0;
-    int rc = label ? cbm_store_find_nodes_by_label(s, project, label, &eager, &n)
-                   : cbm_store_find_nodes(s, project, &eager, &n);
-    if (rc != CBM_STORE_OK) {
-        return -1;
-    }
-    cbm_store_node_scan_t *scan = cbm_store_node_scan_open(s, project, label);
-    *paged = cbm_store_node_scan_paged(scan);
-    cbm_node_t buf[64];
-    int seen = 0;
-    bool same = scan != NULL && batch <= 64;
-    int got = 0;
-    while (same && cbm_store_node_scan_next(scan, buf, batch, &got) == CBM_STORE_OK && got > 0) {
-        for (int i = 0; i < got; i++, seen++) {
-            same = same && seen < n && scan_node_same(&buf[i], &eager[seen]);
-            cbm_node_free_fields(&buf[i]);
-        }
-        cbm_node_t *other = NULL;
-        int other_n = 0;
-        (void)cbm_store_find_nodes(s, project, &other, &other_n);
-        cbm_store_free_nodes(other, other_n);
-        (void)cbm_store_find_nodes_by_label(s, project, "Class", &other, &other_n);
-        cbm_store_free_nodes(other, other_n);
-    }
-    /* An exhausted scan stays exhausted. */
-    same = same && cbm_store_node_scan_next(scan, buf, batch, &got) == CBM_STORE_OK && got == 0;
-    cbm_store_node_scan_close(scan);
-    cbm_store_free_nodes(eager, n);
-    return same && seen == n ? n : -1;
-}
-
-/* Pages of 1, 3 and 64 rows end inside files, at file boundaries and inside
- * the NULL file_path rows, which the eager all-nodes order puts first. The
- * upsert API stores "" for a missing path; other writers may store NULL. */
-TEST(store_node_scan_streams_eager_scan_order) {
-    enum { SCAN_NODES = 60 };
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-    cbm_store_upsert_project(s, "other", "/tmp/other");
-    static const char *const labels[] = {"Function", "Class", "Method"};
-    static const char *const files[] = {"b.c", "a.c", "", "c.c"};
-    int in_test = 0;
-    int test_functions = 0;
-    int other_methods = 0;
-    for (int i = 0; i < SCAN_NODES; i++) {
-        bool other = i % 4 == 3;
-        char name[32];
-        char qn[64];
-        char props[64];
-        snprintf(name, sizeof(name), "n%d", (i * 17) % 40);
-        snprintf(qn, sizeof(qn), "%s.n%d", other ? "other" : "test", i);
-        snprintf(props, sizeof(props), "{\"complexity\":%d}", i);
-        cbm_node_t n = {.project = other ? "other" : "test",
-                        .label = labels[i % 3],
-                        .name = name,
-                        .qualified_name = qn,
-                        .file_path = files[(i / 2) % 4],
-                        .start_line = i,
-                        .end_line = i + 5,
-                        .properties_json = i % 5 ? props : NULL};
-        ASSERT_GT(cbm_store_upsert_node(s, &n), 0);
-        in_test += other ? 0 : 1;
-        test_functions += !other && i % 3 == 0 ? 1 : 0;
-        other_methods += other && i % 3 == 2 ? 1 : 0;
-    }
-    ASSERT_EQ(cbm_store_exec(s, "UPDATE nodes SET file_path = NULL WHERE start_line % 7 = 0;"), 0);
-    cbm_node_t *eager = NULL;
-    int eager_n = 0;
-    ASSERT_EQ(cbm_store_find_nodes(s, "test", &eager, &eager_n), CBM_STORE_OK);
-    ASSERT_TRUE(eager_n > 0 && eager[0].file_path == NULL); /* NULL rows come first */
-    cbm_store_free_nodes(eager, eager_n);
-
-    static const int batches[] = {1, 3, 64};
-    bool paged = false;
-    for (size_t b = 0; b < sizeof(batches) / sizeof(batches[0]); b++) {
-        ASSERT_EQ(scan_matches_eager(s, "test", NULL, batches[b], &paged), in_test);
-        ASSERT_TRUE(paged);
-        ASSERT_EQ(scan_matches_eager(s, "test", "Function", batches[b], &paged), test_functions);
-        ASSERT_TRUE(paged);
-        ASSERT_EQ(scan_matches_eager(s, "other", NULL, batches[b], &paged),
-                  SCAN_NODES - in_test); /* project filter */
-        ASSERT_EQ(scan_matches_eager(s, "other", "Method", batches[b], &paged), other_methods);
-        ASSERT_EQ(scan_matches_eager(s, "test", "NoSuchLabel", batches[b], &paged), 0);
-        ASSERT_EQ(scan_matches_eager(s, "missing", NULL, batches[b], &paged), 0);
-    }
-
-    /* Without the node indexes the eager queries take other plans, which the
-     * pages would not reproduce: the scan hands out the eager rows instead. */
-    ASSERT_EQ(cbm_store_drop_indexes(s), 0);
-    ASSERT_EQ(scan_matches_eager(s, "test", NULL, 3, &paged), in_test);
-    ASSERT_FALSE(paged);
-    ASSERT_EQ(scan_matches_eager(s, "test", "Function", 3, &paged), test_functions);
-    ASSERT_FALSE(paged);
-    cbm_store_close(s);
-    PASS();
-}
-
 TEST(store_node_find_by_file) {
     cbm_store_t *s = cbm_store_open_memory();
     cbm_store_upsert_project(s, "test", "/tmp/test");
@@ -563,24 +405,24 @@ TEST(store_node_find_by_file) {
                      .label = "Function",
                      .name = "A",
                      .qualified_name = "test.A",
-                     .file_path = "main.go"};
+                     .file_path = "main.cpp"};
     cbm_node_t n2 = {.project = "test",
                      .label = "Function",
                      .name = "B",
                      .qualified_name = "test.B",
-                     .file_path = "util.go"};
+                     .file_path = "util.cpp"};
     cbm_node_t n3 = {.project = "test",
                      .label = "Function",
                      .name = "C",
                      .qualified_name = "test.C",
-                     .file_path = "main.go"};
+                     .file_path = "main.cpp"};
     cbm_store_upsert_node(s, &n1);
     cbm_store_upsert_node(s, &n2);
     cbm_store_upsert_node(s, &n3);
 
     cbm_node_t *nodes = NULL;
     int count = 0;
-    int rc = cbm_store_find_nodes_by_file(s, "test", "main.go", &nodes, &count);
+    int rc = cbm_store_find_nodes_by_file(s, "test", "main.cpp", &nodes, &count);
     ASSERT_EQ(rc, CBM_STORE_OK);
     ASSERT_EQ(count, 2);
     cbm_store_free_nodes(nodes, count);
@@ -765,111 +607,6 @@ TEST(store_node_count_empty) {
     PASS();
 }
 
-TEST(store_node_delete_by_file) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_node_t n1 = {.project = "test",
-                     .label = "Function",
-                     .name = "A",
-                     .qualified_name = "test.A",
-                     .file_path = "main.go"};
-    cbm_node_t n2 = {.project = "test",
-                     .label = "Function",
-                     .name = "B",
-                     .qualified_name = "test.B",
-                     .file_path = "util.go"};
-    cbm_store_upsert_node(s, &n1);
-    cbm_store_upsert_node(s, &n2);
-
-    cbm_store_delete_nodes_by_file(s, "test", "main.go");
-    int cnt = cbm_store_count_nodes(s, "test");
-    ASSERT_EQ(cnt, 1);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-TEST(store_node_delete_by_label) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_node_t n1 = {
-        .project = "test", .label = "Function", .name = "A", .qualified_name = "test.A"};
-    cbm_node_t n2 = {.project = "test", .label = "Class", .name = "B", .qualified_name = "test.B"};
-    cbm_store_upsert_node(s, &n1);
-    cbm_store_upsert_node(s, &n2);
-
-    cbm_store_delete_nodes_by_label(s, "test", "Function");
-    int cnt = cbm_store_count_nodes(s, "test");
-    ASSERT_EQ(cnt, 1);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-/* ── Batch operations ───────────────────────────────────────────── */
-
-TEST(store_node_batch_upsert) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    /* Create 150 nodes */
-    cbm_node_t nodes[150];
-    int64_t ids[150];
-    char names[150][32];
-    char qns[150][64];
-
-    for (int i = 0; i < 150; i++) {
-        snprintf(names[i], sizeof(names[i]), "func_%d", i);
-        snprintf(qns[i], sizeof(qns[i]), "test.pkg.func_%d", i);
-        nodes[i] = (cbm_node_t){
-            .project = "test",
-            .label = "Function",
-            .name = names[i],
-            .qualified_name = qns[i],
-            .file_path = "pkg.go",
-            .start_line = i * 10,
-            .end_line = i * 10 + 9,
-        };
-    }
-
-    int rc = cbm_store_upsert_node_batch(s, nodes, 150, ids);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-
-    /* Verify all IDs are non-zero */
-    for (int i = 0; i < 150; i++) {
-        ASSERT_GT(ids[i], 0);
-    }
-
-    /* Verify count */
-    int cnt = cbm_store_count_nodes(s, "test");
-    ASSERT_EQ(cnt, 150);
-
-    /* Re-upsert should not duplicate */
-    int64_t ids2[150];
-    rc = cbm_store_upsert_node_batch(s, nodes, 150, ids2);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    cnt = cbm_store_count_nodes(s, "test");
-    ASSERT_EQ(cnt, 150);
-
-    /* IDs should be the same */
-    for (int i = 0; i < 150; i++) {
-        ASSERT_EQ(ids[i], ids2[i]);
-    }
-
-    cbm_store_close(s);
-    PASS();
-}
-
-TEST(store_node_batch_empty) {
-    cbm_store_t *s = cbm_store_open_memory();
-    int rc = cbm_store_upsert_node_batch(s, NULL, 0, NULL);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    cbm_store_close(s);
-    PASS();
-}
-
 /* ── Cascade delete ─────────────────────────────────────────────── */
 
 TEST(store_cascade_delete) {
@@ -887,8 +624,8 @@ TEST(store_cascade_delete) {
     cbm_edge_t e = {.project = "test", .source_id = id1, .target_id = id2, .type = "CALLS"};
     cbm_store_insert_edge(s, &e);
 
-    /* Delete project — should cascade */
-    cbm_store_delete_project(s, "test");
+    /* Delete the project row — should cascade */
+    ASSERT_EQ(cbm_store_exec(s, "DELETE FROM projects WHERE name = 'test';"), CBM_STORE_OK);
 
     int ncnt = cbm_store_count_nodes(s, "test");
     int ecnt = cbm_store_count_edges(s, "test");
@@ -906,7 +643,7 @@ TEST(store_file_hash_crud) {
     cbm_store_upsert_project(s, "test", "/tmp/test");
 
     /* Upsert */
-    int rc = cbm_store_upsert_file_hash(s, "test", "main.go", "abc123", 1000000, 512);
+    int rc = cbm_store_upsert_file_hash(s, "test", "main.cpp", "abc123", 1000000, 512);
     ASSERT_EQ(rc, CBM_STORE_OK);
 
     /* Get */
@@ -915,14 +652,14 @@ TEST(store_file_hash_crud) {
     rc = cbm_store_get_file_hashes(s, "test", &hashes, &count);
     ASSERT_EQ(rc, CBM_STORE_OK);
     ASSERT_EQ(count, 1);
-    ASSERT_STR_EQ(hashes[0].rel_path, "main.go");
+    ASSERT_STR_EQ(hashes[0].rel_path, "main.cpp");
     ASSERT_STR_EQ(hashes[0].sha256, "abc123");
     ASSERT_EQ(hashes[0].mtime_ns, 1000000);
     ASSERT_EQ(hashes[0].size, 512);
     cbm_store_free_file_hashes(hashes, count);
 
     /* Update */
-    rc = cbm_store_upsert_file_hash(s, "test", "main.go", "def456", 2000000, 1024);
+    rc = cbm_store_upsert_file_hash(s, "test", "main.cpp", "def456", 2000000, 1024);
     ASSERT_EQ(rc, CBM_STORE_OK);
     rc = cbm_store_get_file_hashes(s, "test", &hashes, &count);
     ASSERT_EQ(count, 1);
@@ -930,8 +667,8 @@ TEST(store_file_hash_crud) {
     ASSERT_EQ(hashes[0].mtime_ns, 2000000);
     cbm_store_free_file_hashes(hashes, count);
 
-    /* Delete single */
-    rc = cbm_store_delete_file_hash(s, "test", "main.go");
+    /* Delete */
+    rc = cbm_store_delete_file_hashes(s, "test");
     ASSERT_EQ(rc, CBM_STORE_OK);
     rc = cbm_store_get_file_hashes(s, "test", &hashes, &count);
     ASSERT_EQ(count, 0);
@@ -959,14 +696,14 @@ TEST(store_lsp_surface_round_trip) {
     const unsigned char bloom[] = {0x01, 0x00, 0xfe, 0x7f, 0x00, 0xab};
     cbm_lsp_surface_row_t in[] = {
         {.project = "test",
-         .rel_path = "pkg/a.go",
+         .rel_path = "pkg/a.cpp",
          .surface_sha = "sha-a",
          .defs_json = "[{\"qn\":\"pkg.A\",\"sn\":\"A\",\"label\":\"Function\"}]",
          .ref_bloom = bloom,
          .ref_bloom_len = (int)sizeof(bloom),
          .config_ctx = "cfg-1"},
         {.project = "test",
-         .rel_path = "pkg/b.go",
+         .rel_path = "pkg/b.cpp",
          .surface_sha = "sha-b",
          .defs_json = "[]",
          .ref_bloom = NULL,
@@ -978,13 +715,13 @@ TEST(store_lsp_surface_round_trip) {
     ASSERT_EQ(cbm_store_get_lsp_surfaces(s, "test", &rows, &count), CBM_STORE_OK);
     ASSERT_EQ(count, 2);
     /* ORDER BY rel_path: a.go before b.go. */
-    ASSERT_STR_EQ(rows[0].rel_path, "pkg/a.go");
+    ASSERT_STR_EQ(rows[0].rel_path, "pkg/a.cpp");
     ASSERT_STR_EQ(rows[0].surface_sha, "sha-a");
     ASSERT_STR_EQ(rows[0].defs_json, "[{\"qn\":\"pkg.A\",\"sn\":\"A\",\"label\":\"Function\"}]");
     ASSERT_STR_EQ(rows[0].config_ctx, "cfg-1");
     ASSERT_EQ(rows[0].ref_bloom_len, (int)sizeof(bloom));
     ASSERT_TRUE(rows[0].ref_bloom != NULL && memcmp(rows[0].ref_bloom, bloom, sizeof(bloom)) == 0);
-    ASSERT_STR_EQ(rows[1].rel_path, "pkg/b.go");
+    ASSERT_STR_EQ(rows[1].rel_path, "pkg/b.cpp");
     ASSERT_STR_EQ(rows[1].defs_json, "[]");
     ASSERT_EQ(rows[1].ref_bloom_len, 0);
     ASSERT_TRUE(rows[1].ref_bloom == NULL);
@@ -992,7 +729,7 @@ TEST(store_lsp_surface_round_trip) {
 
     /* Upsert-on-conflict replaces the whole row, including dropping a bloom. */
     cbm_lsp_surface_row_t update = {.project = "test",
-                                    .rel_path = "pkg/a.go",
+                                    .rel_path = "pkg/a.cpp",
                                     .surface_sha = "sha-a2",
                                     .defs_json = "[]",
                                     .ref_bloom = NULL,
@@ -1023,7 +760,7 @@ TEST(store_dependent_files_lookup) {
     /* a.py and c.py each call into b.py; b.py also references itself, and
      * d.py sits apart. Dependents of {b.py} must be exactly {a.py, c.py}:
      * the self-reference is not a dependent, d.py is unrelated. */
-    const char *files[] = {"a.py", "b.py", "c.py", "d.py"};
+    const char *files[] = {"a.cpp", "b.cpp", "c.cpp", "d.cpp"};
     int64_t ids[4] = {0};
     for (int i = 0; i < 4; i++) {
         char qn[64];
@@ -1069,7 +806,7 @@ TEST(store_dependent_files_lookup) {
                            .properties_json = "{}"};
     ASSERT_TRUE(cbm_store_insert_edge(s, &contains) > 0);
 
-    const char *targets[] = {"b.py"};
+    const char *targets[] = {"b.cpp"};
     char **deps = NULL;
     int dep_count = 0;
     ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets, 1, &deps, &dep_count),
@@ -1078,14 +815,14 @@ TEST(store_dependent_files_lookup) {
     bool saw_a = false;
     bool saw_c = false;
     for (int i = 0; i < dep_count; i++) {
-        saw_a = saw_a || strcmp(deps[i], "a.py") == 0;
-        saw_c = saw_c || strcmp(deps[i], "c.py") == 0;
+        saw_a = saw_a || strcmp(deps[i], "a.cpp") == 0;
+        saw_c = saw_c || strcmp(deps[i], "c.cpp") == 0;
     }
     ASSERT_TRUE(saw_a && saw_c);
     cbm_store_free_dependent_files(deps, dep_count);
 
     /* No inbound edges: an isolated target has no dependents. */
-    const char *targets_d[] = {"d.py"};
+    const char *targets_d[] = {"d.cpp"};
     ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets_d, 1, &deps, &dep_count),
               CBM_STORE_OK);
     ASSERT_EQ(dep_count, 0);
@@ -1093,11 +830,11 @@ TEST(store_dependent_files_lookup) {
 
     /* A target list already containing the dependent excludes it: asking for
      * dependents of {a.py, b.py} returns only c.py. */
-    const char *targets_ab[] = {"a.py", "b.py"};
+    const char *targets_ab[] = {"a.cpp", "b.cpp"};
     ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets_ab, 2, &deps, &dep_count),
               CBM_STORE_OK);
     ASSERT_EQ(dep_count, 1);
-    ASSERT_STR_EQ(deps[0], "c.py");
+    ASSERT_STR_EQ(deps[0], "c.cpp");
     cbm_store_free_dependent_files(deps, dep_count);
 
     cbm_store_close(s);
@@ -1118,11 +855,11 @@ TEST(store_file_hash_upsert_rejects_null_required_fields) {
     cbm_store_upsert_project(s, "test", "/tmp/test");
 
     /* Sanity: a fully-valid upsert returns OK. */
-    int rc = cbm_store_upsert_file_hash(s, "test", "main.go", "abc123", 1000000, 512);
+    int rc = cbm_store_upsert_file_hash(s, "test", "main.cpp", "abc123", 1000000, 512);
     ASSERT_EQ(rc, CBM_STORE_OK);
 
     /* NULL sha256 violates NOT NULL on file_hashes.sha256 → must return ERR. */
-    rc = cbm_store_upsert_file_hash(s, "test", "other.go", NULL, 2000000, 1024);
+    rc = cbm_store_upsert_file_hash(s, "test", "other.cpp", NULL, 2000000, 1024);
     ASSERT_EQ(rc, CBM_STORE_ERR);
 
     /* NULL rel_path violates NOT NULL on file_hashes.rel_path → must return ERR. */
@@ -1130,7 +867,7 @@ TEST(store_file_hash_upsert_rejects_null_required_fields) {
     ASSERT_EQ(rc, CBM_STORE_ERR);
 
     /* NULL project violates NOT NULL on file_hashes.project → must return ERR. */
-    rc = cbm_store_upsert_file_hash(s, NULL, "third.go", "cafebabe", 4000000, 4096);
+    rc = cbm_store_upsert_file_hash(s, NULL, "third.cpp", "cafebabe", 4000000, 4096);
     ASSERT_EQ(rc, CBM_STORE_ERR);
 
     /* The valid row from earlier must still be present — partial-failure
@@ -1139,7 +876,7 @@ TEST(store_file_hash_upsert_rejects_null_required_fields) {
     int count = 0;
     cbm_store_get_file_hashes(s, "test", &hashes, &count);
     ASSERT_EQ(count, 1);
-    ASSERT_STR_EQ(hashes[0].rel_path, "main.go");
+    ASSERT_STR_EQ(hashes[0].rel_path, "main.cpp");
     cbm_store_free_file_hashes(hashes, count);
 
     cbm_store_close(s);
@@ -1187,78 +924,6 @@ TEST(store_node_null_properties) {
     ASSERT_NOT_NULL(found.properties_json);
     ASSERT_STR_EQ(found.properties_json, "{}");
     cbm_node_free_fields(&found);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-/* ── File overlap ───────────────────────────────────────────────── */
-
-TEST(store_find_by_file_overlap) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_node_t na = {.project = "test",
-                     .label = "Function",
-                     .name = "funcA",
-                     .qualified_name = "test.main.funcA",
-                     .file_path = "main.go",
-                     .start_line = 1,
-                     .end_line = 10};
-    cbm_node_t nb = {.project = "test",
-                     .label = "Function",
-                     .name = "funcB",
-                     .qualified_name = "test.main.funcB",
-                     .file_path = "main.go",
-                     .start_line = 12,
-                     .end_line = 25};
-    cbm_node_t nc = {.project = "test",
-                     .label = "Function",
-                     .name = "funcC",
-                     .qualified_name = "test.main.funcC",
-                     .file_path = "other.go",
-                     .start_line = 1,
-                     .end_line = 50};
-    /* Module node should be excluded from overlap results */
-    cbm_node_t nm = {.project = "test",
-                     .label = "Module",
-                     .name = "main",
-                     .qualified_name = "test.main",
-                     .file_path = "main.go",
-                     .start_line = 1,
-                     .end_line = 100};
-    cbm_store_upsert_node(s, &na);
-    cbm_store_upsert_node(s, &nb);
-    cbm_store_upsert_node(s, &nc);
-    cbm_store_upsert_node(s, &nm);
-
-    /* Overlap with funcA (lines 5-8) */
-    cbm_node_t *nodes = NULL;
-    int count = 0;
-    int rc = cbm_store_find_nodes_by_file_overlap(s, "test", "main.go", 5, 8, &nodes, &count);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(count, 1);
-    ASSERT_STR_EQ(nodes[0].name, "funcA");
-    cbm_store_free_nodes(nodes, count);
-
-    /* Overlap spanning funcA and funcB (lines 8-15) */
-    rc = cbm_store_find_nodes_by_file_overlap(s, "test", "main.go", 8, 15, &nodes, &count);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(count, 2);
-    cbm_store_free_nodes(nodes, count);
-
-    /* No overlap (lines 26-30) */
-    rc = cbm_store_find_nodes_by_file_overlap(s, "test", "main.go", 26, 30, &nodes, &count);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(count, 0);
-    cbm_store_free_nodes(nodes, count);
-
-    /* Different file */
-    rc = cbm_store_find_nodes_by_file_overlap(s, "test", "other.go", 1, 50, &nodes, &count);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(count, 1);
-    ASSERT_STR_EQ(nodes[0].name, "funcC");
-    cbm_store_free_nodes(nodes, count);
 
     cbm_store_close(s);
     PASS();
@@ -1411,9 +1076,9 @@ TEST(store_file_hash_batch) {
     cbm_store_upsert_project(s, "test", "/tmp/test");
 
     cbm_file_hash_t hashes[3] = {
-        {.project = "test", .rel_path = "a.go", .sha256 = "h1", .mtime_ns = 1000, .size = 100},
-        {.project = "test", .rel_path = "b.go", .sha256 = "h2", .mtime_ns = 2000, .size = 200},
-        {.project = "test", .rel_path = "c.go", .sha256 = "h3", .mtime_ns = 3000, .size = 300},
+        {.project = "test", .rel_path = "a.cpp", .sha256 = "h1", .mtime_ns = 1000, .size = 100},
+        {.project = "test", .rel_path = "b.cpp", .sha256 = "h2", .mtime_ns = 2000, .size = 200},
+        {.project = "test", .rel_path = "c.cpp", .sha256 = "h3", .mtime_ns = 3000, .size = 300},
     };
     int rc = cbm_store_upsert_file_hash_batch(s, hashes, 3);
     ASSERT_EQ(rc, CBM_STORE_OK);
@@ -1437,7 +1102,7 @@ TEST(store_file_hash_batch) {
     /* Verify updated value */
     int found = 0;
     for (int i = 0; i < count; i++) {
-        if (strcmp(stored[i].rel_path, "a.go") == 0) {
+        if (strcmp(stored[i].rel_path, "a.cpp") == 0) {
             ASSERT_STR_EQ(stored[i].sha256, "updated");
             ASSERT_EQ(stored[i].mtime_ns, 9000);
             found = 1;
@@ -1460,7 +1125,7 @@ TEST(store_file_hash_batch_equals_loop) {
         {.project = "p", .rel_path = "a.c", .sha256 = "", .mtime_ns = 111, .size = 10},
         {.project = "p", .rel_path = "b/c.c", .sha256 = "", .mtime_ns = 222, .size = 20},
         {.project = "p", .rel_path = "d.rs", .sha256 = "", .mtime_ns = 333, .size = 30},
-        {.project = "p", .rel_path = "e.py", .sha256 = "", .mtime_ns = 444, .size = 40},
+        {.project = "p", .rel_path = "e.cpp", .sha256 = "", .mtime_ns = 444, .size = 40},
     };
 
     /* Store A: the original per-file loop. */
@@ -1506,89 +1171,6 @@ TEST(store_file_hash_batch_equals_loop) {
     PASS();
 }
 
-/* ── Find edges by URL path ────────────────────────────────────── */
-
-TEST(store_find_edges_by_url_path) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_node_t ns = {
-        .project = "test", .label = "Function", .name = "caller", .qualified_name = "test.caller"};
-    cbm_node_t nt = {.project = "test",
-                     .label = "Function",
-                     .name = "handler",
-                     .qualified_name = "test.handler"};
-    int64_t srcID = cbm_store_upsert_node(s, &ns);
-    int64_t tgtID = cbm_store_upsert_node(s, &nt);
-
-    cbm_edge_t e = {.project = "test",
-                    .source_id = srcID,
-                    .target_id = tgtID,
-                    .type = "HTTP_CALLS",
-                    .properties_json = "{\"url_path\":\"/api/orders/create\",\"confidence\":0.8}"};
-    cbm_store_insert_edge(s, &e);
-
-    /* Search for edges containing "orders" */
-    cbm_edge_t *edges = NULL;
-    int count = 0;
-    int rc = cbm_store_find_edges_by_url_path(s, "test", "orders", &edges, &count);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(count, 1);
-    ASSERT(strstr(edges[0].properties_json, "/api/orders/create") != NULL);
-    cbm_store_free_edges(edges, count);
-
-    /* Search for non-matching */
-    rc = cbm_store_find_edges_by_url_path(s, "test", "users", &edges, &count);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(count, 0);
-    cbm_store_free_edges(edges, count);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-/* ── Restore from ──────────────────────────────────────────────── */
-
-TEST(store_restore_from) {
-    /* Create in-memory source store with data */
-    cbm_store_t *src = cbm_store_open_memory();
-    cbm_store_upsert_project(src, "test", "/tmp/test");
-    for (int i = 0; i < 10; i++) {
-        char name[32], qn[64];
-        snprintf(name, sizeof(name), "Func%d", i);
-        snprintf(qn, sizeof(qn), "test.main.Func%d", i);
-        cbm_node_t n = {.project = "test",
-                        .label = "Function",
-                        .name = name,
-                        .qualified_name = qn,
-                        .file_path = "main.go",
-                        .start_line = i * 10,
-                        .end_line = i * 10 + 5};
-        cbm_store_upsert_node(src, &n);
-    }
-
-    /* Create destination store */
-    cbm_store_t *dst = cbm_store_open_memory();
-
-    /* Restore: copy from src → dst */
-    int rc = cbm_store_restore_from(dst, src);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-
-    /* Verify data survived */
-    cbm_node_t found = {0};
-    rc = cbm_store_find_node_by_qn(dst, "test", "test.main.Func5", &found);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_STR_EQ(found.name, "Func5");
-    cbm_node_free_fields(&found);
-
-    int cnt = cbm_store_count_nodes(dst, "test");
-    ASSERT_EQ(cnt, 10);
-
-    cbm_store_close(src);
-    cbm_store_close(dst);
-    PASS();
-}
-
 /* ── Pragma settings ───────────────────────────────────────────── */
 
 TEST(store_pragma_settings) {
@@ -1601,38 +1183,6 @@ TEST(store_pragma_settings) {
         .project = "test", .label = "Function", .name = "X", .qualified_name = "test.X"};
     int64_t id = cbm_store_upsert_node(s, &n);
     ASSERT_TRUE(id > 0);
-    cbm_store_close(s);
-    PASS();
-}
-
-TEST(store_find_node_ids_by_qns) {
-    cbm_store_t *s = cbm_store_open_memory();
-    ASSERT_NOT_NULL(s);
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    /* Insert two nodes */
-    cbm_node_t na = {
-        .project = "test", .label = "Function", .name = "A", .qualified_name = "test.A"};
-    cbm_node_t nb = {
-        .project = "test", .label = "Function", .name = "B", .qualified_name = "test.B"};
-    int64_t id1 = cbm_store_upsert_node(s, &na);
-    int64_t id2 = cbm_store_upsert_node(s, &nb);
-    ASSERT_TRUE(id1 > 0);
-    ASSERT_TRUE(id2 > 0);
-
-    /* Batch lookup: 2 found + 1 missing */
-    const char *qns[] = {"test.A", "test.B", "test.missing"};
-    int64_t ids[3];
-    int found = cbm_store_find_node_ids_by_qns(s, "test", qns, 3, ids);
-    ASSERT_EQ(found, 2);
-    ASSERT_EQ(ids[0], id1);
-    ASSERT_EQ(ids[1], id2);
-    ASSERT_EQ(ids[2], 0); /* missing → 0 */
-
-    /* Empty batch */
-    int found2 = cbm_store_find_node_ids_by_qns(s, "test", NULL, 0, ids);
-    ASSERT_EQ(found2, 0);
-
     cbm_store_close(s);
     PASS();
 }
@@ -1850,86 +1400,6 @@ TEST(store_find_by_qn_not_found) {
     PASS();
 }
 
-/* ── Edge case: cross-project lookups ──────────────────────────── */
-
-TEST(store_find_by_qn_any_cross_project) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "proj-a", "/tmp/a");
-    cbm_store_upsert_project(s, "proj-b", "/tmp/b");
-
-    cbm_node_t na = {.project = "proj-a",
-                     .label = "Function",
-                     .name = "SharedFunc",
-                     .qualified_name = "proj-a.main.SharedFunc"};
-    cbm_node_t nb = {.project = "proj-b",
-                     .label = "Class",
-                     .name = "Widget",
-                     .qualified_name = "proj-b.pkg.Widget"};
-    cbm_store_upsert_node(s, &na);
-    cbm_store_upsert_node(s, &nb);
-
-    /* find_node_by_qn_any finds without project filter */
-    cbm_node_t found = {0};
-    int rc = cbm_store_find_node_by_qn_any(s, "proj-a.main.SharedFunc", &found);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_STR_EQ(found.name, "SharedFunc");
-    ASSERT_STR_EQ(found.project, "proj-a");
-    cbm_node_free_fields(&found);
-
-    rc = cbm_store_find_node_by_qn_any(s, "proj-b.pkg.Widget", &found);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_STR_EQ(found.name, "Widget");
-    ASSERT_STR_EQ(found.project, "proj-b");
-    cbm_node_free_fields(&found);
-
-    /* Non-existent QN */
-    rc = cbm_store_find_node_by_qn_any(s, "nonexistent.Nope", &found);
-    ASSERT_EQ(rc, CBM_STORE_NOT_FOUND);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-TEST(store_find_by_name_any_cross_project) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "proj-a", "/tmp/a");
-    cbm_store_upsert_project(s, "proj-b", "/tmp/b");
-
-    /* Same name in two projects */
-    cbm_node_t na = {.project = "proj-a",
-                     .label = "Function",
-                     .name = "Init",
-                     .qualified_name = "proj-a.main.Init"};
-    cbm_node_t nb = {.project = "proj-b",
-                     .label = "Function",
-                     .name = "Init",
-                     .qualified_name = "proj-b.main.Init"};
-    cbm_node_t nc = {.project = "proj-b",
-                     .label = "Function",
-                     .name = "Other",
-                     .qualified_name = "proj-b.main.Other"};
-    cbm_store_upsert_node(s, &na);
-    cbm_store_upsert_node(s, &nb);
-    cbm_store_upsert_node(s, &nc);
-
-    /* find_nodes_by_name_any should find both "Init" across projects */
-    cbm_node_t *nodes = NULL;
-    int count = 0;
-    int rc = cbm_store_find_nodes_by_name_any(s, "Init", &nodes, &count);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(count, 2);
-    cbm_store_free_nodes(nodes, count);
-
-    /* Name that doesn't exist */
-    rc = cbm_store_find_nodes_by_name_any(s, "Nonexistent", &nodes, &count);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(count, 0);
-    cbm_store_free_nodes(nodes, count);
-
-    cbm_store_close(s);
-    PASS();
-}
-
 /* ── Edge case: empty result sets ──────────────────────────────── */
 
 TEST(store_find_by_file_no_match) {
@@ -1940,179 +1410,16 @@ TEST(store_find_by_file_no_match) {
                     .label = "Function",
                     .name = "Foo",
                     .qualified_name = "test.Foo",
-                    .file_path = "main.go"};
+                    .file_path = "main.cpp"};
     cbm_store_upsert_node(s, &n);
 
     /* Search for a file that has no nodes */
     cbm_node_t *nodes = NULL;
     int count = 0;
-    int rc = cbm_store_find_nodes_by_file(s, "test", "nonexistent.go", &nodes, &count);
+    int rc = cbm_store_find_nodes_by_file(s, "test", "nonexistent.cpp", &nodes, &count);
     ASSERT_EQ(rc, CBM_STORE_OK);
     ASSERT_EQ(count, 0);
     cbm_store_free_nodes(nodes, count);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-/* ── Edge case: batch upsert boundary ─────────────────────────── */
-
-TEST(store_node_batch_upsert_zero) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    /* Batch upsert with count=0 should succeed, do nothing */
-    int rc = cbm_store_upsert_node_batch(s, NULL, 0, NULL);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-
-    int cnt = cbm_store_count_nodes(s, "test");
-    ASSERT_EQ(cnt, 0);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-TEST(store_node_batch_upsert_100) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_node_t nodes[100];
-    int64_t ids[100];
-    char names[100][32];
-    char qns[100][64];
-
-    for (int i = 0; i < 100; i++) {
-        snprintf(names[i], sizeof(names[i]), "stress_%d", i);
-        snprintf(qns[i], sizeof(qns[i]), "test.stress.stress_%d", i);
-        nodes[i] = (cbm_node_t){.project = "test",
-                                .label = "Function",
-                                .name = names[i],
-                                .qualified_name = qns[i],
-                                .file_path = "stress.go",
-                                .start_line = i,
-                                .end_line = i + 1};
-    }
-
-    int rc = cbm_store_upsert_node_batch(s, nodes, 100, ids);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-
-    /* All IDs should be positive */
-    for (int i = 0; i < 100; i++)
-        ASSERT_GT(ids[i], 0);
-
-    /* IDs should all be unique */
-    for (int i = 0; i < 100; i++)
-        for (int j = i + 1; j < 100; j++)
-            ASSERT_NEQ(ids[i], ids[j]);
-
-    int cnt = cbm_store_count_nodes(s, "test");
-    ASSERT_EQ(cnt, 100);
-
-    /* Verify a few random lookups */
-    cbm_node_t found = {0};
-    rc = cbm_store_find_node_by_qn(s, "test", "test.stress.stress_0", &found);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_STR_EQ(found.name, "stress_0");
-    cbm_node_free_fields(&found);
-
-    rc = cbm_store_find_node_by_qn(s, "test", "test.stress.stress_99", &found);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_STR_EQ(found.name, "stress_99");
-    cbm_node_free_fields(&found);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-/* ── Edge case: delete then verify remaining ──────────────────── */
-
-TEST(store_delete_by_label_verify_remaining) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_node_t n1 = {
-        .project = "test", .label = "Function", .name = "FuncA", .qualified_name = "test.FuncA"};
-    cbm_node_t n2 = {
-        .project = "test", .label = "Class", .name = "ClassB", .qualified_name = "test.ClassB"};
-    cbm_node_t n3 = {
-        .project = "test", .label = "Function", .name = "FuncC", .qualified_name = "test.FuncC"};
-    cbm_node_t n4 = {
-        .project = "test", .label = "Method", .name = "MethodD", .qualified_name = "test.MethodD"};
-    cbm_store_upsert_node(s, &n1);
-    cbm_store_upsert_node(s, &n2);
-    cbm_store_upsert_node(s, &n3);
-    cbm_store_upsert_node(s, &n4);
-
-    /* Delete all Functions */
-    int rc = cbm_store_delete_nodes_by_label(s, "test", "Function");
-    ASSERT_EQ(rc, CBM_STORE_OK);
-
-    int cnt = cbm_store_count_nodes(s, "test");
-    ASSERT_EQ(cnt, 2);
-
-    /* Class and Method should remain */
-    cbm_node_t found = {0};
-    rc = cbm_store_find_node_by_qn(s, "test", "test.ClassB", &found);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_STR_EQ(found.label, "Class");
-    cbm_node_free_fields(&found);
-
-    rc = cbm_store_find_node_by_qn(s, "test", "test.MethodD", &found);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_STR_EQ(found.label, "Method");
-    cbm_node_free_fields(&found);
-
-    /* Deleted ones should be gone */
-    rc = cbm_store_find_node_by_qn(s, "test", "test.FuncA", &found);
-    ASSERT_EQ(rc, CBM_STORE_NOT_FOUND);
-    rc = cbm_store_find_node_by_qn(s, "test", "test.FuncC", &found);
-    ASSERT_EQ(rc, CBM_STORE_NOT_FOUND);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-TEST(store_delete_by_file_verify_remaining) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    cbm_node_t n1 = {.project = "test",
-                     .label = "Function",
-                     .name = "A",
-                     .qualified_name = "test.A",
-                     .file_path = "delete_me.go"};
-    cbm_node_t n2 = {.project = "test",
-                     .label = "Function",
-                     .name = "B",
-                     .qualified_name = "test.B",
-                     .file_path = "keep_me.go"};
-    cbm_node_t n3 = {.project = "test",
-                     .label = "Function",
-                     .name = "C",
-                     .qualified_name = "test.C",
-                     .file_path = "delete_me.go"};
-    cbm_store_upsert_node(s, &n1);
-    cbm_store_upsert_node(s, &n2);
-    cbm_store_upsert_node(s, &n3);
-
-    int rc = cbm_store_delete_nodes_by_file(s, "test", "delete_me.go");
-    ASSERT_EQ(rc, CBM_STORE_OK);
-
-    int cnt = cbm_store_count_nodes(s, "test");
-    ASSERT_EQ(cnt, 1);
-
-    /* Only keep_me.go node should remain */
-    cbm_node_t found = {0};
-    rc = cbm_store_find_node_by_qn(s, "test", "test.B", &found);
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_STR_EQ(found.file_path, "keep_me.go");
-    cbm_node_free_fields(&found);
-
-    /* Deleted nodes should be gone */
-    rc = cbm_store_find_node_by_qn(s, "test", "test.A", &found);
-    ASSERT_EQ(rc, CBM_STORE_NOT_FOUND);
-    rc = cbm_store_find_node_by_qn(s, "test", "test.C", &found);
-    ASSERT_EQ(rc, CBM_STORE_NOT_FOUND);
 
     cbm_store_close(s);
     PASS();
@@ -2129,7 +1436,7 @@ TEST(store_node_upsert_updates_fields) {
                      .label = "Function",
                      .name = "MyFunc",
                      .qualified_name = "test.MyFunc",
-                     .file_path = "old.go",
+                     .file_path = "old.cpp",
                      .start_line = 1,
                      .end_line = 10,
                      .properties_json = "{\"version\":1}"};
@@ -2141,7 +1448,7 @@ TEST(store_node_upsert_updates_fields) {
                      .label = "Method",
                      .name = "MyFunc",
                      .qualified_name = "test.MyFunc",
-                     .file_path = "new.go",
+                     .file_path = "new.cpp",
                      .start_line = 50,
                      .end_line = 60,
                      .properties_json = "{\"version\":2}"};
@@ -2157,7 +1464,7 @@ TEST(store_node_upsert_updates_fields) {
     int rc = cbm_store_find_node_by_id(s, id1, &found);
     ASSERT_EQ(rc, CBM_STORE_OK);
     ASSERT_STR_EQ(found.label, "Method");
-    ASSERT_STR_EQ(found.file_path, "new.go");
+    ASSERT_STR_EQ(found.file_path, "new.cpp");
     ASSERT_EQ(found.start_line, 50);
     ASSERT_EQ(found.end_line, 60);
     ASSERT(strstr(found.properties_json, "version") != NULL);
@@ -2186,7 +1493,7 @@ TEST(store_node_long_qn) {
                     .label = "Function",
                     .name = "LongName",
                     .qualified_name = long_qn,
-                    .file_path = "big.go"};
+                    .file_path = "big.cpp"};
     int64_t id = cbm_store_upsert_node(s, &n);
     ASSERT_GT(id, 0);
 
@@ -2229,39 +1536,6 @@ TEST(store_node_properties_special_chars) {
     /* Round-trip should preserve the JSON exactly */
     ASSERT_STR_EQ(found.properties_json, props);
     cbm_node_free_fields(&found);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-/* ── Edge case: delete from non-existent project/file ─────────── */
-
-TEST(store_delete_nodes_nonexistent) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-
-    /* Insert one node */
-    cbm_node_t n = {.project = "test",
-                    .label = "Function",
-                    .name = "Survivor",
-                    .qualified_name = "test.Survivor",
-                    .file_path = "main.go"};
-    cbm_store_upsert_node(s, &n);
-
-    /* Delete by non-existent file — should succeed but delete nothing */
-    int rc = cbm_store_delete_nodes_by_file(s, "test", "ghost.go");
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_count_nodes(s, "test"), 1);
-
-    /* Delete by non-existent label */
-    rc = cbm_store_delete_nodes_by_label(s, "test", "Interface");
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_count_nodes(s, "test"), 1);
-
-    /* Delete by non-existent project */
-    rc = cbm_store_delete_nodes_by_project(s, "no-such-project");
-    ASSERT_EQ(rc, CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_count_nodes(s, "test"), 1);
 
     cbm_store_close(s);
     PASS();
@@ -2311,21 +1585,20 @@ TEST(store_count_failed_read_is_not_zero) {
 
 /* ── Index coverage (#963) ──────────────────────────────────────── */
 
-/* Round-trip + deleted-file prune + shadow miss-graph materialization +
- * empty-replace wipe. The prune keys off file_hashes (the live-file set), so
- * a row for a file with no hash row must not survive the replace. */
-TEST(store_coverage_roundtrip_prune_shadow) {
+/* Round-trip + deleted-file prune + empty-replace wipe. The prune keys off file_hashes (the
+ * live-file set), so a row for a file with no hash row must not survive the replace. */
+TEST(store_coverage_roundtrip_and_prune) {
     cbm_store_t *s = cbm_store_open_memory();
     cbm_store_upsert_project(s, "test", "/tmp/test");
-    cbm_store_upsert_file_hash(s, "test", "src/a.py", "", 1, 10);
+    cbm_store_upsert_file_hash(s, "test", "src/a.cpp", "", 1, 10);
 
     cbm_coverage_row_t rows[] = {
-        {.rel_path = "src/a.py", .kind = "parse_partial", .detail = "4-7"},
-        {.rel_path = "gone.py", .kind = "oversized", .detail = "too big"},
+        {.rel_path = "src/a.cpp", .kind = "parse_partial", .detail = "4-7"},
+        {.rel_path = "gone.cpp", .kind = "oversized", .detail = "too big"},
         /* By-design rows (#963): neither has a file_hashes row, yet both must
          * SURVIVE the deleted-file prune (deliberately-unindexed paths never
-         * have hashes) — and must stay OUT of the shadow miss graph. */
-        {.rel_path = "secret.py", .kind = "not_indexed_file", .detail = "gitignore"},
+         * have hashes). */
+        {.rel_path = "secret.cpp", .kind = "not_indexed_file", .detail = "gitignore"},
         {.rel_path = "generated", .kind = "not_indexed_dir", .detail = "excluded subtree"},
     };
     ASSERT_EQ(cbm_store_coverage_replace(s, "test", rows, 4), CBM_STORE_OK);
@@ -2348,37 +1621,13 @@ TEST(store_coverage_roundtrip_prune_shadow) {
     ASSERT_EQ(saw_by_design, 2);
     cbm_store_free_coverage(got, n);
 
-    /* Shadow miss-graph materialized under "test::missed": FAILURES only —
-     * Project → Folder(src) → File(a.py){kind,detail}; the by-design rows do
-     * not appear. */
-    cbm_node_t *nodes = NULL;
-    int nc = 0;
-    ASSERT_EQ(cbm_store_find_nodes_by_label(s, "test::missed", "File", &nodes, &nc), CBM_STORE_OK);
-    ASSERT_EQ(nc, 1);
-    ASSERT_STR_EQ(nodes[0].file_path, "src/a.py");
-    ASSERT_NOT_NULL(strstr(nodes[0].properties_json, "\"kind\":\"parse_partial\""));
-    ASSERT_NOT_NULL(strstr(nodes[0].properties_json, "\"detail\":\"4-7\""));
-    cbm_store_free_nodes(nodes, nc);
-    nodes = NULL;
-    nc = 0;
-    ASSERT_EQ(cbm_store_find_nodes_by_label(s, "test::missed", "Folder", &nodes, &nc),
-              CBM_STORE_OK);
-    ASSERT_EQ(nc, 1);
-    ASSERT_STR_EQ(nodes[0].name, "src");
-    cbm_store_free_nodes(nodes, nc);
-
-    /* Empty replace clears the table AND wipes the shadow graph. */
+    /* Empty replace clears the table. */
     ASSERT_EQ(cbm_store_coverage_replace(s, "test", NULL, 0), CBM_STORE_OK);
     got = NULL;
     n = 0;
     ASSERT_EQ(cbm_store_coverage_get(s, "test", &got, &n), CBM_STORE_OK);
     ASSERT_EQ(n, 0);
     free(got);
-    nodes = NULL;
-    nc = 0;
-    ASSERT_EQ(cbm_store_find_nodes_by_label(s, "test::missed", "File", &nodes, &nc), CBM_STORE_OK);
-    ASSERT_EQ(nc, 0);
-    cbm_store_free_nodes(nodes, nc);
 
     cbm_store_close(s);
     PASS();
@@ -2477,7 +1726,7 @@ TEST(store_coverage_targeted_path_and_scope_lookup) {
     PASS();
 }
 
-TEST(store_coverage_meta_zero_row_truncation_and_delete) {
+TEST(store_coverage_meta_zero_row_truncation) {
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
     ASSERT_EQ(cbm_store_upsert_project(s, "coverage-meta", "/tmp/coverage-meta"), CBM_STORE_OK);
@@ -2524,25 +1773,6 @@ TEST(store_coverage_meta_zero_row_truncation_and_delete) {
     ASSERT_EQ(cbm_store_coverage_meta_get(s, "coverage-meta", &got), CBM_STORE_NOT_FOUND);
     cbm_store_coverage_meta_clear(&got);
 
-    /* Recreate metadata and a missed-graph node, then project deletion must
-     * remove the table rows, metadata, and the derived ::missed project. */
-    ASSERT_EQ(cbm_store_upsert_file_hash(s, "coverage-meta", "bad.c", "", 1, 1), CBM_STORE_OK);
-    cbm_coverage_row_t failure = {.rel_path = "bad.c", .kind = "parse_partial", .detail = "1-2"};
-    ASSERT_EQ(cbm_store_coverage_replace_ex(s, "coverage-meta", &failure, 1, &write_meta),
-              CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_delete_project(s, "coverage-meta"), CBM_STORE_OK);
-
-    rows = NULL;
-    count = 0;
-    ASSERT_EQ(cbm_store_coverage_get(s, "coverage-meta", &rows, &count), CBM_STORE_OK);
-    ASSERT_EQ(count, 0);
-    cbm_store_free_coverage(rows, count);
-    ASSERT_EQ(cbm_store_coverage_meta_get(s, "coverage-meta", &got), CBM_STORE_NOT_FOUND);
-    cbm_store_coverage_meta_clear(&got);
-    cbm_project_t shadow = {0};
-    ASSERT_EQ(cbm_store_get_project(s, "coverage-meta::missed", &shadow), CBM_STORE_NOT_FOUND);
-    cbm_project_free_fields(&shadow);
-
     cbm_store_close(s);
     PASS();
 }
@@ -2587,162 +1817,6 @@ TEST(store_coverage_replace_rejects_invalid_row_arguments) {
     PASS();
 }
 
-TEST(store_coverage_replace_rolls_back_when_shadow_rebuild_fails) {
-    cbm_store_t *s = cbm_store_open_memory();
-    ASSERT_NOT_NULL(s);
-    ASSERT_EQ(cbm_store_upsert_project(s, "coverage-shadow", "/tmp/coverage-shadow"), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_upsert_file_hash(s, "coverage-shadow", "old.c", "", 1, 1), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_upsert_file_hash(s, "coverage-shadow", "new.c", "", 2, 2), CBM_STORE_OK);
-
-    cbm_coverage_row_t old_row = {
-        .rel_path = "old.c", .kind = "parse_partial", .detail = "old-detail"};
-    cbm_coverage_meta_t old_meta = {
-        .generation = "old-generation",
-        .index_mode = "full",
-        .recording_status = "complete",
-        .coverage_version = 1,
-        .hash_records_complete = true,
-    };
-    ASSERT_EQ(cbm_store_coverage_replace_ex(s, "coverage-shadow", &old_row, 1, &old_meta),
-              CBM_STORE_OK);
-    int old_shadow_nodes = cbm_store_count_nodes(s, "coverage-shadow::missed");
-    ASSERT_GT(old_shadow_nodes, 0);
-
-    /* Force only the derived-view rebuild to fail. The authoritative rows,
-     * metadata, and prior shadow graph must remain one atomic generation. */
-    ASSERT_EQ(cbm_store_exec(s, "CREATE TRIGGER fail_missed_insert BEFORE INSERT ON nodes "
-                                "WHEN NEW.project = 'coverage-shadow::missed' "
-                                "BEGIN SELECT RAISE(ABORT, 'forced missed shadow failure'); END;"),
-              CBM_STORE_OK);
-
-    cbm_coverage_row_t new_row = {
-        .rel_path = "new.c", .kind = "parse_partial", .detail = "new-detail"};
-    cbm_coverage_meta_t new_meta = old_meta;
-    new_meta.generation = "new-generation";
-    ASSERT_EQ(cbm_store_coverage_replace_ex(s, "coverage-shadow", &new_row, 1, &new_meta),
-              CBM_STORE_ERR);
-
-    cbm_coverage_row_t *rows = NULL;
-    int count = 0;
-    ASSERT_EQ(cbm_store_coverage_get(s, "coverage-shadow", &rows, &count), CBM_STORE_OK);
-    ASSERT_EQ(count, 1);
-    ASSERT_STR_EQ(rows[0].rel_path, "old.c");
-    ASSERT_STR_EQ(rows[0].detail, "old-detail");
-    cbm_store_free_coverage(rows, count);
-
-    cbm_coverage_meta_t got = {0};
-    ASSERT_EQ(cbm_store_coverage_meta_get(s, "coverage-shadow", &got), CBM_STORE_OK);
-    ASSERT_STR_EQ(got.generation, "old-generation");
-    cbm_store_coverage_meta_clear(&got);
-    ASSERT_EQ(cbm_store_count_nodes(s, "coverage-shadow::missed"), old_shadow_nodes);
-
-    cbm_store_close(s);
-    PASS();
-}
-
-/* Copy store_meta's shadow fingerprint for `project` into `out` ("" if absent). */
-static void coverage_shadow_fp(cbm_store_t *s, const char *project, char *out, size_t cap) {
-    out[0] = '\0';
-    char key[256];
-    snprintf(key, sizeof(key), "coverage_shadow_fp:%s", project);
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(cbm_store_get_db(s), "SELECT v FROM store_meta WHERE k = ?1;", -1, &stmt,
-                           NULL) != SQLITE_OK) {
-        return;
-    }
-    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_text(stmt, 0)) {
-        snprintf(out, cap, "%s", (const char *)sqlite3_column_text(stmt, 0));
-    }
-    sqlite3_finalize(stmt);
-}
-
-/* #2265: unresolved_calls rows describe files that WERE indexed, so they stay
- * out of the "<project>::missed" graph like by-design not_indexed_* rows:
- * (a) a project whose only rows are unresolved_calls gets no shadow graph,
- * (b) a file with parse_partial AND unresolved_calls keeps its parse_partial
- *     File node (the later unresolved_calls row used to replace it), and
- * (c) the shadow fingerprint ignores unresolved_calls rows, so the skip gate
- *     and store_meta match a project without them. */
-TEST(store_coverage_shadow_excludes_unresolved_calls) {
-    cbm_store_t *s = cbm_store_open_memory();
-    ASSERT_NOT_NULL(s);
-    const char *only = "cov-unres-only";
-    const char *mixed = "cov-unres-mixed";
-    const char *plain = "cov-unres-plain";
-    ASSERT_EQ(cbm_store_upsert_project(s, only, "/tmp/cov-unres-only"), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_upsert_project(s, mixed, "/tmp/cov-unres-mixed"), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_upsert_project(s, plain, "/tmp/cov-unres-plain"), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_upsert_file_hash(s, only, "src/a.go", "", 1, 1), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_upsert_file_hash(s, only, "src/b.go", "", 2, 2), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_upsert_file_hash(s, mixed, "src/both.go", "", 3, 3), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_upsert_file_hash(s, mixed, "lib/calls.go", "", 4, 4), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_upsert_file_hash(s, plain, "src/both.go", "", 3, 3), CBM_STORE_OK);
-
-    /* (a) Only unresolved_calls (plus a by-design row): no shadow project. */
-    cbm_coverage_row_t only_rows[] = {
-        {.rel_path = "src/a.go", .kind = "unresolved_calls", .detail = "[{\"candidate\":\"a.f\"}]"},
-        {.rel_path = "src/b.go", .kind = "unresolved_calls", .detail = "[{\"candidate\":\"b.g\"}]"},
-        {.rel_path = "vendor", .kind = "not_indexed_dir", .detail = "excluded subtree"},
-    };
-    ASSERT_EQ(cbm_store_coverage_replace(s, only, only_rows, 3), CBM_STORE_OK);
-    cbm_coverage_row_t *got = NULL;
-    int n = 0;
-    ASSERT_EQ(cbm_store_coverage_get(s, only, &got, &n), CBM_STORE_OK);
-    ASSERT_EQ(n, 3); /* the table keeps the evidence; only the view skips it */
-    cbm_store_free_coverage(got, n);
-    ASSERT_EQ(cbm_store_count_nodes(s, "cov-unres-only::missed"), 0);
-    cbm_project_t shadow = {0};
-    ASSERT_EQ(cbm_store_get_project(s, "cov-unres-only::missed", &shadow), CBM_STORE_NOT_FOUND);
-    cbm_project_free_fields(&shadow);
-
-    /* (b) parse_partial + unresolved_calls on one path, and a second file
-     * with unresolved_calls only: the shadow holds exactly the parse_partial
-     * File node under src/. */
-    cbm_coverage_row_t mixed_rows[] = {
-        {.rel_path = "src/both.go", .kind = "parse_partial", .detail = "3-4"},
-        {.rel_path = "src/both.go",
-         .kind = "unresolved_calls",
-         .detail = "[{\"candidate\":\"both.h\"}]"},
-        {.rel_path = "lib/calls.go",
-         .kind = "unresolved_calls",
-         .detail = "[{\"candidate\":\"calls.k\"}]"},
-    };
-    ASSERT_EQ(cbm_store_coverage_replace(s, mixed, mixed_rows, 3), CBM_STORE_OK);
-    cbm_node_t *nodes = NULL;
-    int nc = 0;
-    ASSERT_EQ(cbm_store_find_nodes_by_label(s, "cov-unres-mixed::missed", "File", &nodes, &nc),
-              CBM_STORE_OK);
-    ASSERT_EQ(nc, 1);
-    ASSERT_STR_EQ(nodes[0].file_path, "src/both.go");
-    ASSERT_NOT_NULL(strstr(nodes[0].properties_json, "\"kind\":\"parse_partial\""));
-    ASSERT_NOT_NULL(strstr(nodes[0].properties_json, "\"detail\":\"3-4\""));
-    ASSERT_NULL(strstr(nodes[0].properties_json, "unresolved_calls"));
-    cbm_store_free_nodes(nodes, nc);
-    nodes = NULL;
-    nc = 0;
-    ASSERT_EQ(cbm_store_find_nodes_by_label(s, "cov-unres-mixed::missed", "Folder", &nodes, &nc),
-              CBM_STORE_OK);
-    ASSERT_EQ(nc, 1);
-    ASSERT_STR_EQ(nodes[0].name, "src");
-    cbm_store_free_nodes(nodes, nc);
-
-    /* (c) Same failure rows without the unresolved_calls evidence: the stored
-     * fingerprints match. */
-    cbm_coverage_row_t plain_row = {
-        .rel_path = "src/both.go", .kind = "parse_partial", .detail = "3-4"};
-    ASSERT_EQ(cbm_store_coverage_replace(s, plain, &plain_row, 1), CBM_STORE_OK);
-    char fp_mixed[128];
-    char fp_plain[128];
-    coverage_shadow_fp(s, mixed, fp_mixed, sizeof(fp_mixed));
-    coverage_shadow_fp(s, plain, fp_plain, sizeof(fp_plain));
-    ASSERT_TRUE(fp_plain[0] != '\0');
-    ASSERT_STR_EQ(fp_mixed, fp_plain);
-
-    cbm_store_close(s);
-    PASS();
-}
-
 TEST(store_coverage_meta_indexed_checkout_sha_roundtrip_and_rollback) {
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
@@ -2771,8 +1845,7 @@ TEST(store_coverage_meta_indexed_checkout_sha_roundtrip_and_rollback) {
     cbm_coverage_meta_t sha_meta = no_sha_meta;
     sha_meta.generation = "gen-1";
     sha_meta.indexed_checkout_sha = "0123456789abcdef0123456789abcdef01234567";
-    ASSERT_EQ(cbm_store_coverage_replace_ex(s, "coverage-sha", &row, 1, &sha_meta),
-              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace_ex(s, "coverage-sha", &row, 1, &sha_meta), CBM_STORE_OK);
     got = (cbm_coverage_meta_t){0};
     ASSERT_EQ(cbm_store_coverage_meta_get(s, "coverage-sha", &got), CBM_STORE_OK);
     ASSERT_STR_EQ(got.indexed_checkout_sha, "0123456789abcdef0123456789abcdef01234567");
@@ -2782,8 +1855,7 @@ TEST(store_coverage_meta_indexed_checkout_sha_roundtrip_and_rollback) {
     cbm_coverage_meta_t new_meta = sha_meta;
     new_meta.generation = "gen-2";
     new_meta.indexed_checkout_sha = "abcdef0123456789abcdef0123456789abcdef01";
-    ASSERT_EQ(cbm_store_coverage_replace_ex(s, "coverage-sha", &row, 1, &new_meta),
-              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace_ex(s, "coverage-sha", &row, 1, &new_meta), CBM_STORE_OK);
     got = (cbm_coverage_meta_t){0};
     ASSERT_EQ(cbm_store_coverage_meta_get(s, "coverage-sha", &got), CBM_STORE_OK);
     ASSERT_STR_EQ(got.indexed_checkout_sha, "abcdef0123456789abcdef0123456789abcdef01");
@@ -2791,15 +1863,14 @@ TEST(store_coverage_meta_indexed_checkout_sha_roundtrip_and_rollback) {
     cbm_store_coverage_meta_clear(&got);
 
     /* Rollback: a failed replace must retain the prior identity + generation. */
-    ASSERT_EQ(cbm_store_exec(s, "CREATE TRIGGER fail_sha_missed_insert BEFORE INSERT ON nodes "
-                                "WHEN NEW.project = 'coverage-sha::missed' "
-                                "BEGIN SELECT RAISE(ABORT, 'forced sha shadow failure'); END;"),
+    ASSERT_EQ(cbm_store_exec(s, "CREATE TRIGGER fail_sha_write BEFORE UPDATE ON index_checkout "
+                                "BEGIN SELECT RAISE(ABORT, 'forced sha failure'); END;"),
               CBM_STORE_OK);
     cbm_coverage_meta_t failed_meta = new_meta;
     failed_meta.generation = "gen-must-not-commit";
     failed_meta.indexed_checkout_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
     cbm_coverage_row_t failed_row = row;
-    failed_row.detail = "changed-to-force-shadow-rebuild";
+    failed_row.detail = "changed";
     ASSERT_EQ(cbm_store_coverage_replace_ex(s, "coverage-sha", &failed_row, 1, &failed_meta),
               CBM_STORE_ERR);
     got = (cbm_coverage_meta_t){0};
@@ -2817,15 +1888,13 @@ SUITE(store_nodes) {
     RUN_TEST(store_qn_suffix_treats_scope_operator_as_dot);
     RUN_TEST(store_qn_suffix_is_unbounded);
     RUN_TEST(store_qn_base_finds_overloads_only);
-    RUN_TEST(store_coverage_roundtrip_prune_shadow);
+    RUN_TEST(store_coverage_roundtrip_and_prune);
     RUN_TEST(store_coverage_targeted_path_and_scope_lookup);
-    RUN_TEST(store_coverage_meta_zero_row_truncation_and_delete);
+    RUN_TEST(store_coverage_meta_zero_row_truncation);
     RUN_TEST(store_coverage_replace_rejects_invalid_row_arguments);
-    RUN_TEST(store_coverage_replace_rolls_back_when_shadow_rebuild_fails);
-    RUN_TEST(store_coverage_shadow_excludes_unresolved_calls);
     RUN_TEST(store_coverage_meta_indexed_checkout_sha_roundtrip_and_rollback);
     RUN_TEST(sql_label_allowlists_match_cbm_label_is_type_like);
-    RUN_TEST(sql_relation_labels_match_cbm_label_is_relation);
+    RUN_TEST(label_is_registry_symbol_covers_the_seeded_families);
     RUN_TEST(store_open_memory);
     RUN_TEST(store_close_null);
     RUN_TEST(store_open_memory_twice);
@@ -2840,20 +1909,14 @@ SUITE(store_nodes) {
     RUN_TEST(store_integrity_null_check);
     RUN_TEST(store_project_crud);
     RUN_TEST(store_project_update);
-    RUN_TEST(store_project_delete);
     RUN_TEST(store_node_crud);
     RUN_TEST(store_node_dedup);
     RUN_TEST(store_node_find_by_label);
-    RUN_TEST(store_node_scan_streams_eager_scan_order);
     RUN_TEST(store_node_find_by_file);
     RUN_TEST(store_file_outline_is_filtered_stable_bounded_and_cancellable_issue469);
     RUN_TEST(store_file_outline_fails_closed_on_text_budget_issue469);
     RUN_TEST(store_node_find_not_found);
     RUN_TEST(store_node_count_empty);
-    RUN_TEST(store_node_delete_by_file);
-    RUN_TEST(store_node_delete_by_label);
-    RUN_TEST(store_node_batch_upsert);
-    RUN_TEST(store_node_batch_empty);
     RUN_TEST(store_cascade_delete);
     RUN_TEST(store_file_hash_crud);
     RUN_TEST(store_lsp_surface_round_trip);
@@ -2861,7 +1924,6 @@ SUITE(store_nodes) {
     RUN_TEST(store_file_hash_upsert_rejects_null_required_fields);
     RUN_TEST(store_node_properties_json);
     RUN_TEST(store_node_null_properties);
-    RUN_TEST(store_find_by_file_overlap);
     RUN_TEST(store_find_by_qn_suffix_single);
     RUN_TEST(store_find_by_qn_suffix_no_match);
     RUN_TEST(store_find_by_qn_suffix_multiple);
@@ -2869,26 +1931,16 @@ SUITE(store_nodes) {
     RUN_TEST(store_node_degree);
     RUN_TEST(store_file_hash_batch);
     RUN_TEST(store_file_hash_batch_equals_loop);
-    RUN_TEST(store_find_edges_by_url_path);
-    RUN_TEST(store_restore_from);
     RUN_TEST(store_pragma_settings);
-    RUN_TEST(store_find_node_ids_by_qns);
     RUN_TEST(store_node_null_project);
     RUN_TEST(store_node_null_qn);
     RUN_TEST(store_node_empty_strings);
     RUN_TEST(store_find_by_id_not_found);
     RUN_TEST(store_find_by_qn_not_found);
-    RUN_TEST(store_find_by_qn_any_cross_project);
-    RUN_TEST(store_find_by_name_any_cross_project);
     RUN_TEST(store_find_by_file_no_match);
-    RUN_TEST(store_node_batch_upsert_zero);
-    RUN_TEST(store_node_batch_upsert_100);
-    RUN_TEST(store_delete_by_label_verify_remaining);
-    RUN_TEST(store_delete_by_file_verify_remaining);
     RUN_TEST(store_node_upsert_updates_fields);
     RUN_TEST(store_node_long_qn);
     RUN_TEST(store_node_properties_special_chars);
-    RUN_TEST(store_delete_nodes_nonexistent);
     RUN_TEST(store_count_nodes_unknown_project);
     RUN_TEST(store_count_failed_read_is_not_zero);
 }

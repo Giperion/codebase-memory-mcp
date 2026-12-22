@@ -124,6 +124,10 @@ typedef struct {
      * type first, and a `using A = A.B;` alias cycles back into it. */
     int qualifier_depth;
 
+    /* Active calls of the functions that call themselves once per level of the
+     * syntax tree. */
+    int recursion_depth;
+
     /* Debug mode (CBM_LSP_DEBUG env). */
     bool debug;
 } CSLSPContext;
@@ -163,12 +167,6 @@ void cbm_cs_refine_ast_return_types(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
 /* Single-file entry: build registry from file defs + stdlib, run resolution. */
 void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
                     TSNode root);
-
-/* Cross-file entry. Like C: caller supplies pre-resolved defs from siblings. */
-void cbm_run_cs_lsp_cross(CBMArena *arena, const char *source, int source_len,
-                           const char *module_qn, CBMLSPDef *defs, int def_count,
-                           const char **using_targets, int using_count,
-                           TSTree *cached_tree, CBMResolvedCallArray *out);
 
 /* Tier 2: build a project-wide C# registry ONCE from all defs (filters
  * by lang), shared READ-ONLY across resolve workers. Def-driven. */

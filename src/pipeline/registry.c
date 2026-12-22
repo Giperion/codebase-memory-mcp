@@ -571,7 +571,7 @@ static bool specifier_names_indexed_package(const CBMHashTable *indexed_packages
 /* True when the specifier is a package PATH the indexed tree itself DECLARES.
  * `declared_packages` is the pipeline's namespace map, keyed by the
  * dot-normalized `namespace` declaration of every indexed file
- * (cbm_pipeline_namespace_map_build), so this is the C# counterpart of the
+ * (cbm_pipeline_import_maps_build), so this is the C# counterpart of the
  * manifest-name test above: the language has no specifier shape that separates
  * in-tree from third-party.
  *

@@ -1,76 +1,16 @@
 /*
- * repro_issue557.c -- Reproduce-first case for OPEN bug #557.
+ * repro_issue557.c -- Regression case for bug #557: "cbm v0.8.1 silently deletes
+ * project DBs on 'corrupt' detection -- data loss with no recovery".
  *
- * Issue: #557 -- "cbm v0.8.1 silently deletes project DBs on 'corrupt'
- *                detection -- data loss with no recovery"
+ * resolve_store() (src/mcp/mcp.c) opens the project DB and runs
+ * cbm_store_check_integrity(), which returns false when the projects table holds
+ * a root_path that is no path (e.g. "826"). It then unlinked the DB with no
+ * rename and no backup, so any false-positive integrity signal lost the user's
+ * index. Now EITHER the original DB file still exists, OR a backup exists at a
+ * nearby path.
  *
- * DESTROYING CODE PATH:
- *   src/mcp/mcp.c  resolve_store()  lines 796-810
- *
- *   The sequence is:
- *     1. resolve_store() opens the project DB with cbm_store_open_path_query().
- *     2. It calls cbm_store_check_integrity() (src/store/store.c:664).
- *        That function returns false when the projects table contains a row
- *        whose root_path does not start with '/', 'A'-'Z', or 'a'-'z' (the
- *        numeric-string corruption pattern -- e.g. "826" -- observed in the
- *        binary and confirmed in the issue report).
- *     3. On false, resolve_store() calls cbm_unlink(path) at mcp.c:803,
- *        then cbm_unlink(wal_path) and cbm_unlink(shm_path) -- with NO rename,
- *        NO backup, NO recovery path.  The user's indexed project is gone.
- *
- * ROOT CAUSE:
- *   "Delete on first suspicion" design in resolve_store().  The unlink is
- *   unconditional and irreversible.  Any false-positive integrity signal
- *   (WAL/SHM leftover after SIGKILL, schema-version drift between standard
- *   and UI binary variants, or a root_path value that happens not to match
- *   the narrow whitelist) causes permanent data loss.
- *
- * EXPECTED (correct) behaviour:
- *   After cbm_store_check_integrity() returns false and resolve_store()
- *   executes its cleanup path, EITHER:
- *     (a) the original DB file must still exist at db_path (zero deletion), OR
- *     (b) a backup file must exist at a nearby path (e.g. "<db_path>.corrupt"
- *         or "<db_path>.bak") so the user can recover the data.
- *   The original DB must NOT be silently destroyed with no recovery path.
- *
- * ACTUAL (buggy) behaviour on v0.8.1:
- *   cbm_unlink(path) at mcp.c:803 destroys the DB file.  After resolve_store()
- *   returns, access(db_path, F_OK) returns -1 (ENOENT) and no backup file
- *   exists -- total data loss.
- *
- * WHY RED on current code:
- *   The final ASSERT_TRUE checks that EITHER db_still_exists OR backup_exists.
- *   On buggy code cbm_unlink() runs with no rename, so both conditions are
- *   false and ASSERT_TRUE fires -- RED.
- *
- * TRIGGER:
- *   We construct the scenario directly at the store API level (no full index
- *   needed -- the integrity check runs before any graph data is consulted):
- *
- *   1. Set CBM_CACHE_DIR to a temp directory so the DB lands in a controlled
- *      location and does not pollute the real cache.
- *   2. Create the DB via cbm_store_open_path() (creates schema + tables).
- *   3. Insert one projects row with root_path = "826" -- the exact numeric
- *      string from the binary evidence in the issue report.  This passes the
- *      "> 5 rows" check (only 1 row) but trips the bad_root_path check in
- *      cbm_store_check_integrity() because '8' is not '/', 'A'-'Z', or 'a'-'z'.
- *   4. Close the store, verify the DB file exists (precondition).
- *   5. Call cbm_mcp_handle_tool(srv, "search_graph", ...) with the project
- *      name.  search_graph resolves the project store via resolve_store(),
- *      which opens the DB, runs the integrity check, detects bad_root_path,
- *      and executes the destroying cbm_unlink() at mcp.c:803.
- *   6. Assert survival: DB file still exists OR a backup exists.
- *
- * NOTE on determinism:
- *   The "826" root_path value is a deterministically planted value -- not
- *   dependent on kill timing or WAL state.  cbm_store_check_integrity() is
- *   a pure SQL query; its result for root_path="826" is guaranteed to be
- *   false on any build.  The trigger is 100% reproducible.
- *
- * FIX LOCATION (not implemented here):
- *   src/mcp/mcp.c  resolve_store()  around line 803:
- *   Replace cbm_unlink(path) with a rename to a timestamped .corrupt path,
- *   then log a prominent error so the user knows where the preserved file is.
+ * TRIGGER, at the store API level: a DB with one projects row whose root_path is
+ * "826", then cbm_mcp_handle_tool(srv, "search_graph", ...) on that project.
  */
 
 #include <foundation/compat.h>
@@ -83,7 +23,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <sys/stat.h>
 
 /* Project name used throughout: must pass cbm_validate_project_name().
@@ -220,14 +159,8 @@ TEST(repro_issue557_corrupt_db_not_silently_deleted) {
     }
 
     /* Set the env var so all subsequent cbm_resolve_cache_dir() calls
-     * return tmp_cache.  setenv is POSIX; Windows uses _putenv_s. */
-#if defined(_WIN32)
-    char ev[600];
-    snprintf(ev, sizeof(ev), "CBM_CACHE_DIR=%s", tmp_cache);
-    _putenv(ev);
-#else
-    setenv("CBM_CACHE_DIR", tmp_cache, 1 /* overwrite */);
-#endif
+     * return tmp_cache. */
+    ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", tmp_cache, 1), 0);
 
     /* ── Step 2: build the DB path we will inspect ────────────────────
      *
@@ -341,20 +274,16 @@ TEST(repro_issue557_corrupt_db_not_silently_deleted) {
 
     /* Clean up temp dir (best effort -- before the assertion so the dir
      * is removed even when the assertion fails and longjmp unwinds). */
-    unlink(db_path);
+    cbm_unlink(db_path);
     char wal[730], shm[730];
     snprintf(wal, sizeof(wal), "%s-wal", db_path);
     snprintf(shm, sizeof(shm), "%s-shm", db_path);
-    unlink(wal);
-    unlink(shm);
+    cbm_unlink(wal);
+    cbm_unlink(shm);
     cleanup_backup_artifacts(tmp_cache);
-    rmdir(tmp_cache);
+    cbm_rmdir(tmp_cache);
 
-#if defined(_WIN32)
-    _putenv("CBM_CACHE_DIR=");
-#else
-    unsetenv("CBM_CACHE_DIR");
-#endif
+    (void)cbm_unsetenv("CBM_CACHE_DIR");
 
     /*
      * THE KEY ASSERTION -- must be RED on unpatched code:

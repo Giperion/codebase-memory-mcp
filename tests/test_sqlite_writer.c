@@ -14,7 +14,6 @@
 #include "sqlite_writer.h" /* CBMDumpNode, CBMDumpEdge, cbm_write_db */
 #include "sqlite3.h"       /* vendored/sqlite3/ via -Ivendored/sqlite3 */
 #include <errno.h>
-#include <unistd.h>
 
 /* ── Helper: create temp file path ─────────────────────────────── */
 
@@ -24,17 +23,6 @@ static int make_temp_db(char *path, size_t pathsz) {
     if (fd < 0)
         return -1;
     close(fd);
-    return 0;
-}
-
-static int assert_node_name(sqlite3 *db, const char *expected) {
-    sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(db, "SELECT name FROM nodes WHERE id=1", -1, &stmt, NULL);
-    ASSERT_EQ(rc, SQLITE_OK);
-    rc = sqlite3_step(stmt);
-    ASSERT_EQ(rc, SQLITE_ROW);
-    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), expected);
-    sqlite3_finalize(stmt);
     return 0;
 }
 
@@ -65,12 +53,10 @@ static int count_temp_outputs_for(const char *path) {
     char dir[256];
     char base[256];
     const char *slash = strrchr(path, '/');
-#ifdef _WIN32
     const char *backslash = strrchr(path, '\\');
     if (!slash || (backslash && backslash > slash)) {
         slash = backslash;
     }
-#endif
     if (slash) {
         size_t dir_len = (size_t)(slash - path);
         if (dir_len == 0 || dir_len >= sizeof(dir)) {
@@ -102,45 +88,6 @@ static int count_temp_outputs_for(const char *path) {
     return count;
 }
 
-/* Locate the writer's temp output for `path`. Same naming rule as
- * count_temp_outputs_for, but returns the full path of the first match. */
-static int find_temp_output_for(const char *path, char *out, size_t out_size) {
-    char dir[256];
-    char base[256];
-    const char *slash = strrchr(path, '/');
-    if (slash) {
-        size_t dir_len = (size_t)(slash - path);
-        if (dir_len == 0 || dir_len >= sizeof(dir)) {
-            return -1;
-        }
-        memcpy(dir, path, dir_len);
-        dir[dir_len] = '\0';
-        snprintf(base, sizeof(base), "%s", slash + 1);
-    } else {
-        snprintf(dir, sizeof(dir), ".");
-        snprintf(base, sizeof(base), "%s", path);
-    }
-
-    cbm_dir_t *d = cbm_opendir(dir);
-    if (!d) {
-        return -1;
-    }
-    size_t base_len = strlen(base);
-    int found = -1;
-    cbm_dirent_t *ent;
-    while ((ent = cbm_readdir(d)) != NULL) {
-        size_t name_len = strlen(ent->name);
-        if (name_len > base_len + 5 && strncmp(ent->name, base, base_len) == 0 &&
-            strncmp(ent->name + base_len, ".tmp.", 5) == 0) {
-            snprintf(out, out_size, "%s/%s", dir, ent->name);
-            found = 0;
-            break;
-        }
-    }
-    cbm_closedir(d);
-    return found;
-}
-
 /* ── Tests ─────────────────────────────────────────────────────── */
 
 TEST(sw_minimal_data) {
@@ -153,7 +100,7 @@ TEST(sw_minimal_data) {
          .label = "Module",
          .name = "main",
          .qualified_name = "test.main",
-         .file_path = "main.go",
+         .file_path = "main.cpp",
          .start_line = 1,
          .end_line = 10,
          .properties = "{}"},
@@ -162,7 +109,7 @@ TEST(sw_minimal_data) {
          .label = "Function",
          .name = "hello",
          .qualified_name = "test.main.hello",
-         .file_path = "main.go",
+         .file_path = "main.cpp",
          .start_line = 3,
          .end_line = 5,
          .properties = "{}"},
@@ -173,12 +120,10 @@ TEST(sw_minimal_data) {
          .source_id = 1,
          .target_id = 2,
          .type = "DEFINES",
-         .properties = "{}",
-         .url_path = ""},
+         .properties = "{}"},
     };
 
-    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-14T00:00:00Z", nodes, 2, edges, 1,
-                          NULL, 0, NULL, 0);
+    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-14T00:00:00Z", nodes, 2, edges, 1);
     ASSERT_EQ(rc, 0);
 
     /* Verify via SQLite */
@@ -251,18 +196,18 @@ TEST(sw_imports_local_name_unique) {
         {.id = 1,
          .project = "test",
          .label = "File",
-         .name = "consumer.ts",
+         .name = "consumer.cpp",
          .qualified_name = "test.consumer.ts.__file__",
-         .file_path = "consumer.ts",
+         .file_path = "consumer.cpp",
          .start_line = 1,
          .end_line = 3,
          .properties = "{}"},
         {.id = 2,
          .project = "test",
          .label = "File",
-         .name = "lib.ts",
+         .name = "lib.cpp",
          .qualified_name = "test.lib.ts.__file__",
-         .file_path = "lib.ts",
+         .file_path = "lib.cpp",
          .start_line = 1,
          .end_line = 2,
          .properties = "{}"},
@@ -274,7 +219,6 @@ TEST(sw_imports_local_name_unique) {
          .target_id = 2,
          .type = "IMPORTS",
          .properties = "{\"local_name\":\"A\"}",
-         .url_path = "",
          .local_name = "A"},
         {.id = 2,
          .project = "test",
@@ -282,12 +226,10 @@ TEST(sw_imports_local_name_unique) {
          .target_id = 2,
          .type = "IMPORTS",
          .properties = "{\"local_name\":\"B\"}",
-         .url_path = "",
          .local_name = "B"},
     };
 
-    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-14T00:00:00Z", nodes, 2, edges, 2,
-                          NULL, 0, NULL, 0);
+    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-14T00:00:00Z", nodes, 2, edges, 2);
     ASSERT_EQ(rc, 0);
 
     sqlite3 *db = NULL;
@@ -334,7 +276,7 @@ TEST(sw_scale_and_indexes) {
     /* 100 nodes across multiple files/labels */
     CBMDumpNode nodes[100];
     const char *labels[] = {"Function", "Method", "Class", "Module", "Variable"};
-    const char *files[] = {"alpha.go", "beta.go", "gamma.py", "delta.ts", "epsilon.rs"};
+    const char *files[] = {"alpha.cpp", "beta.cpp", "gamma.cpp", "delta.cpp", "epsilon.rs"};
     char names[100][32];
     char qns[100][64];
 
@@ -397,13 +339,12 @@ TEST(sw_scale_and_indexes) {
             .target_id = tgt,
             .type = edge_types[ty_idx],
             .properties = eprops[edge_count],
-            .url_path = "",
         };
         edge_count++;
     }
 
-    int rc = cbm_write_db(path, "proj", "/repo", "2026-03-14T12:00:00Z", nodes, 100, edges,
-                          edge_count, NULL, 0, NULL, 0);
+    int rc =
+        cbm_write_db(path, "proj", "/repo", "2026-03-14T12:00:00Z", nodes, 100, edges, edge_count);
     ASSERT_EQ(rc, 0);
 
     sqlite3 *db = NULL;
@@ -452,7 +393,7 @@ TEST(sw_scale_and_indexes) {
 
     /* file_path index */
     sqlite3_prepare_v2(db,
-                       "SELECT COUNT(*) FROM nodes WHERE project='proj' AND file_path='alpha.go'",
+                       "SELECT COUNT(*) FROM nodes WHERE project='proj' AND file_path='alpha.cpp'",
                        -1, &stmt, NULL);
     sqlite3_step(stmt);
     cnt = sqlite3_column_int(stmt, 0);
@@ -530,8 +471,7 @@ TEST(sw_long_index_keys_overflow) {
          .properties = "{}"},
     };
 
-    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-14T00:00:00Z", nodes, 3, NULL, 0,
-                          NULL, 0, NULL, 0);
+    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-14T00:00:00Z", nodes, 3, NULL, 0);
     ASSERT_EQ(rc, 0);
 
     sqlite3 *db = NULL;
@@ -561,8 +501,7 @@ TEST(sw_empty) {
     char path[256];
     ASSERT_EQ(make_temp_db(path, sizeof(path)), 0);
 
-    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-14T00:00:00Z", NULL, 0, NULL, 0, NULL,
-                          0, NULL, 0);
+    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-14T00:00:00Z", NULL, 0, NULL, 0);
     ASSERT_EQ(rc, 0);
 
     sqlite3 *db = NULL;
@@ -595,7 +534,7 @@ TEST(sw_multi_page) {
     for (int i = 0; i < N; i++) {
         snprintf(node_names[i], sizeof(node_names[i]), "f%04d", i);
         snprintf(node_qns[i], sizeof(node_qns[i]), "p.f%04d", i);
-        snprintf(node_files[i], sizeof(node_files[i]), "pkg%d/file.go", i % 10);
+        snprintf(node_files[i], sizeof(node_files[i]), "pkg%d/file.cpp", i % 10);
         nodes[i] = (CBMDumpNode){
             .id = (int64_t)(i + 1),
             .project = "p",
@@ -609,8 +548,7 @@ TEST(sw_multi_page) {
         };
     }
 
-    int rc =
-        cbm_write_db(path, "p", "/r", "2026-01-01T00:00:00Z", nodes, N, NULL, 0, NULL, 0, NULL, 0);
+    int rc = cbm_write_db(path, "p", "/r", "2026-01-01T00:00:00Z", nodes, N, NULL, 0);
     ASSERT_EQ(rc, 0);
 
     sqlite3 *db = NULL;
@@ -691,8 +629,7 @@ static int sw_write_long_names_and_wipe(int n, int key_size, char *err_out, size
                 .properties = "{}",
             };
         }
-        int wrc = cbm_write_db(path, "p", "/r", "2026-08-26T00:00:00Z", nodes, n, NULL, 0, NULL, 0,
-                               NULL, 0);
+        int wrc = cbm_write_db(path, "p", "/r", "2026-08-26T00:00:00Z", nodes, n, NULL, 0);
         rc = wrc == 0 ? SQLITE_OK : -1;
     }
     free(nodes);
@@ -759,14 +696,13 @@ TEST(sw_oversized_node) {
         .label = "Function",
         .name = "huge_fn",
         .qualified_name = "test.huge_fn",
-        .file_path = "huge.go",
+        .file_path = "huge.cpp",
         .start_line = 1,
         .end_line = 9999,
         .properties = big_props,
     }};
 
-    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-28T00:00:00Z", nodes, 1, NULL, 0,
-                          NULL, 0, NULL, 0);
+    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-28T00:00:00Z", nodes, 1, NULL, 0);
     free(big_props);
     ASSERT_EQ(rc, 0);
 
@@ -818,8 +754,7 @@ TEST(sw_stream_open_does_not_truncate_destination) {
     ASSERT_EQ(n, sizeof(sentinel) - 1);
     ASSERT_EQ(memcmp(buf, sentinel, sizeof(sentinel) - 1), 0);
 
-    int rc = cbm_writer_finalize(w, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0, NULL, 0,
-                                 NULL, 0, NULL, 0);
+    int rc = cbm_writer_finalize(w, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0, NULL, 0);
     ASSERT_EQ(rc, 0);
 
     sqlite3 *db = NULL;
@@ -850,8 +785,7 @@ TEST(sw_publish_removes_destination_sidecars) {
     ASSERT_EQ(write_fixture_file(wal, "stale-wal"), 0);
     ASSERT_EQ(write_fixture_file(shm, "stale-shm"), 0);
 
-    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0, NULL, 0, NULL,
-                          0, NULL, 0);
+    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0, NULL, 0);
     ASSERT_EQ(rc, 0);
     ASSERT(!fixture_file_equals(wal, "stale-wal"));
     ASSERT(!fixture_file_equals(shm, "stale-shm"));
@@ -884,8 +818,7 @@ TEST(sw_publish_failure_preserves_destination_sidecars) {
     ASSERT_EQ(write_fixture_file(wal, "live-wal"), 0);
     ASSERT_EQ(write_fixture_file(shm, "live-shm"), 0);
 
-    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0, NULL, 0, NULL,
-                          0, NULL, 0);
+    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0, NULL, 0);
     ASSERT(rc != 0);
 
     ASSERT_EQ(count_temp_outputs_for(path), 0);
@@ -912,8 +845,7 @@ TEST(sw_publish_supports_non_ascii_path) {
     ASSERT_EQ(write_fixture_file(wal, "stale-wal"), 0);
     ASSERT_EQ(write_fixture_file(shm, "stale-shm"), 0);
 
-    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0, NULL, 0, NULL,
-                          0, NULL, 0);
+    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0, NULL, 0);
     ASSERT_EQ(rc, 0);
     ASSERT(!fixture_file_equals(wal, "stale-wal"));
     ASSERT(!fixture_file_equals(shm, "stale-shm"));
@@ -930,67 +862,6 @@ TEST(sw_publish_supports_non_ascii_path) {
 
     cbm_unlink(path);
     cbm_rmdir(dir);
-    PASS();
-}
-
-TEST(sw_publish_preserves_live_reader) {
-#ifdef _WIN32
-    SKIP_PLATFORM("POSIX open-reader rename semantics");
-#endif
-    char path[256];
-    ASSERT_EQ(make_temp_db(path, sizeof(path)), 0);
-
-    CBMDumpNode old_nodes[1] = {{
-        .id = 1,
-        .project = "test",
-        .label = "Function",
-        .name = "old_fn",
-        .qualified_name = "test.old_fn",
-        .file_path = "old.go",
-        .start_line = 1,
-        .end_line = 2,
-        .properties = "{}",
-    }};
-    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-07-07T00:00:00Z", old_nodes, 1, NULL, 0,
-                          NULL, 0, NULL, 0);
-    ASSERT_EQ(rc, 0);
-
-    sqlite3 *reader = NULL;
-    rc = sqlite3_open(path, &reader);
-    ASSERT_EQ(rc, SQLITE_OK);
-    rc = sqlite3_exec(reader, "PRAGMA mmap_size=268435456", NULL, NULL, NULL);
-    ASSERT_EQ(rc, SQLITE_OK);
-    rc = sqlite3_exec(reader, "BEGIN", NULL, NULL, NULL);
-    ASSERT_EQ(rc, SQLITE_OK);
-    ASSERT_EQ(assert_node_name(reader, "old_fn"), 0);
-
-    CBMDumpNode new_nodes[1] = {{
-        .id = 1,
-        .project = "test",
-        .label = "Function",
-        .name = "new_fn",
-        .qualified_name = "test.new_fn",
-        .file_path = "new.go",
-        .start_line = 1,
-        .end_line = 2,
-        .properties = "{}",
-    }};
-    rc = cbm_write_db(path, "test", "/tmp/test", "2026-07-07T00:00:01Z", new_nodes, 1, NULL, 0,
-                      NULL, 0, NULL, 0);
-    ASSERT_EQ(rc, 0);
-
-    ASSERT_EQ(assert_node_name(reader, "old_fn"), 0);
-    rc = sqlite3_exec(reader, "COMMIT", NULL, NULL, NULL);
-    ASSERT_EQ(rc, SQLITE_OK);
-    sqlite3_close(reader);
-
-    sqlite3 *db = NULL;
-    rc = sqlite3_open(path, &db);
-    ASSERT_EQ(rc, SQLITE_OK);
-    ASSERT_EQ(assert_node_name(db, "new_fn"), 0);
-    sqlite3_close(db);
-
-    cbm_unlink(path);
     PASS();
 }
 
@@ -1024,45 +895,6 @@ TEST(sw_open_truncated_path_names_its_reason) {
     PASS();
 }
 
-TEST(sw_publish_failure_reports_the_rename_not_the_cleanup) {
-#ifdef _WIN32
-    SKIP_PLATFORM("removing a still-open file to make the cleanup unlink fail");
-#endif
-    char dir[256];
-    snprintf(dir, sizeof(dir), "/tmp/cbm_sw_cleanup_XXXXXX");
-    ASSERT(cbm_mkdtemp(dir) != NULL);
-
-    char final_path[320];
-    snprintf(final_path, sizeof(final_path), "%s/db.sqlite", dir);
-    ASSERT_EQ(write_fixture_file(final_path, "destination"), 0);
-
-    cbm_db_writer_t *w = cbm_writer_open(final_path);
-    ASSERT(w != NULL);
-
-    /* Turn the still-open temp into a directory. The publish rename then fails
-     * with ENOTDIR (directory onto a file), and the cleanup unlink fails too
-     * (EISDIR on Linux, EPERM on macOS) — so only a saved errno still carries
-     * the rename's reason out to the caller. */
-    char temp[512];
-    ASSERT_EQ(find_temp_output_for(final_path, temp, sizeof(temp)), 0);
-    ASSERT_EQ(cbm_unlink(temp), 0);
-    ASSERT(cbm_mkdir_p(temp, 0700));
-
-    errno = 0;
-    int rc = cbm_writer_finalize(w, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0, NULL, 0,
-                                 NULL, 0, NULL, 0);
-    int publish_errno = errno;
-    ASSERT(rc != 0);
-    ASSERT_EQ(publish_errno, ENOTDIR);
-    /* The destination is intact: a failed publish never replaces it. */
-    ASSERT(fixture_file_equals(final_path, "destination"));
-
-    cbm_rmdir(temp);
-    cbm_unlink(final_path);
-    cbm_rmdir(dir);
-    PASS();
-}
-
 SUITE(sqlite_writer) {
     RUN_TEST(sw_minimal_data);
     RUN_TEST(sw_imports_local_name_unique);
@@ -1076,8 +908,6 @@ SUITE(sqlite_writer) {
     RUN_TEST(sw_publish_removes_destination_sidecars);
     RUN_TEST(sw_publish_failure_preserves_destination_sidecars);
     RUN_TEST(sw_publish_supports_non_ascii_path);
-    RUN_TEST(sw_publish_preserves_live_reader);
     RUN_TEST(sw_page_offsets_do_not_wrap_past_4gib);
     RUN_TEST(sw_open_truncated_path_names_its_reason);
-    RUN_TEST(sw_publish_failure_reports_the_rename_not_the_cleanup);
 }

@@ -1,0 +1,4 @@
+post_extract_spin_lut.c.txt
+    A prefix of src/math/fp/ltc_ecc_fp_mulmod.c of LibTomCrypt
+    (https://github.com/libtom/libtomcrypt), which its authors dedicated to the
+    public domain. Input of ../repro_post_extract_spin.c.

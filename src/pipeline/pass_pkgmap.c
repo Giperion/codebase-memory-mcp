@@ -2030,36 +2030,6 @@ static CBMHashTable *namespace_map_build(const cbm_pipeline_ctx_t *ctx, const ch
     return map;
 }
 
-CBMHashTable *cbm_pipeline_namespace_map_build_names(const char *project_name,
-                                                     const char *const *namespaces,
-                                                     const char *const *rels, int count) {
-    return namespace_map_build(NULL, project_name, namespaces, rels, count);
-}
-
-/* Convenience for callers whose results are all in memory (the sequential
- * definitions pass). A caller that can SPILL must use the _names variant and
- * fill the parked slots from cbm_result_spill_namespace, or its map silently
- * loses those files. */
-CBMHashTable *cbm_pipeline_namespace_map_build(const char *project_name,
-                                               CBMFileResult *const *results,
-                                               const char *const *rels, int count) {
-    if (count < 0 || (count > 0 && (!results || !rels)) ||
-        (size_t)count > SIZE_MAX / sizeof(char *))
-        return NULL;
-    if (count == 0)
-        return cbm_pipeline_namespace_map_build_names(project_name, NULL, rels, 0);
-    const char **names = cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)count * sizeof(char *));
-    if (!names) {
-        return NULL;
-    }
-    for (int i = 0; i < count; i++) {
-        names[i] = results[i] ? results[i]->namespace_name : NULL;
-    }
-    CBMHashTable *map = cbm_pipeline_namespace_map_build_names(project_name, names, rels, count);
-    cbm_free(CBM_MEM_CLASS_OTHER, names);
-    return map;
-}
-
 static void ns_map_free_entry(const char *key, void *value, void *ud) {
     (void)ud;
     cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);

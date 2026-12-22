@@ -81,7 +81,7 @@ static void sum_worker(int idx, void *ctx) {
 TEST(parallel_for_sum) {
     _Atomic int sum;
     atomic_init(&sum, 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(1000, sum_worker, &sum, opts);
     ASSERT_EQ(atomic_load(&sum), 1000 * 999 / 2);
     PASS();
@@ -101,7 +101,7 @@ TEST(parallel_for_coverage) {
     _Atomic int visited[1000];
     for (int i = 0; i < 1000; i++)
         atomic_init(&visited[i], 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(1000, coverage_worker, visited, opts);
     for (int i = 0; i < 1000; i++) {
         ASSERT_EQ(atomic_load(&visited[i]), 1);
@@ -115,7 +115,7 @@ static void noop_worker(int idx, void *ctx) {
 }
 
 TEST(parallel_for_zero) {
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(0, noop_worker, NULL, opts);
     PASS();
 }
@@ -123,7 +123,7 @@ TEST(parallel_for_zero) {
 TEST(parallel_for_one) {
     _Atomic int count;
     atomic_init(&count, 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(1, sum_worker, &count, opts);
     /* idx=0, so sum should be 0 — but count_worker adds idx. Use a different approach. */
     /* Actually sum_worker adds idx to sum, idx=0 → sum=0. Let's verify via count. */
@@ -134,16 +134,7 @@ TEST(parallel_for_one) {
 TEST(parallel_for_single_worker) {
     _Atomic int sum;
     atomic_init(&sum, 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 1, .force_pthreads = false};
-    cbm_parallel_for(100, sum_worker, &sum, opts);
-    ASSERT_EQ(atomic_load(&sum), 100 * 99 / 2);
-    PASS();
-}
-
-TEST(parallel_for_force_pthreads) {
-    _Atomic int sum;
-    atomic_init(&sum, 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = true};
+    cbm_parallel_for_opts_t opts = {.max_workers = 1};
     cbm_parallel_for(100, sum_worker, &sum, opts);
     ASSERT_EQ(atomic_load(&sum), 100 * 99 / 2);
     PASS();
@@ -157,7 +148,7 @@ static void slot_writer(int idx, void *ctx) {
 TEST(parallel_for_per_slot_write) {
     int results[1000];
     memset(results, 0, sizeof(results));
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(1000, slot_writer, results, opts);
     for (int i = 0; i < 1000; i++) {
         ASSERT_EQ(results[i], i * 2);
@@ -195,7 +186,7 @@ TEST(parallel_for_actually_parallel) {
     concurrency_ctx_t cc;
     atomic_init(&cc.concurrent_max, 0);
     atomic_init(&cc.concurrent_now, 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(100, concurrency_worker, &cc, opts);
     /* At least 2 of the 4 workers must have run concurrently. No skip: every CI
      * runner is multi-core, so failing to demonstrate parallelism here is a real
@@ -216,7 +207,7 @@ static void tls_worker(int idx, void *ctx_ptr) {
 TEST(tls_persistence_across_dispatch) {
     _Atomic int reuse_count;
     atomic_init(&reuse_count, 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(1000, tls_worker, &reuse_count, opts);
     /* If TLS persists across iterations on same thread, reuse_count > 0.
      * This validates _Thread_local TSParser* will persist in extraction. */
@@ -230,7 +221,7 @@ TEST(parallel_for_negative_count) {
     /* count=-1 → no iterations (documented: "If count <= 0, this is a no-op") */
     _Atomic int sum;
     atomic_init(&sum, 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(-1, sum_worker, &sum, opts);
     ASSERT_EQ(atomic_load(&sum), 0);
     PASS();
@@ -238,7 +229,7 @@ TEST(parallel_for_negative_count) {
 
 TEST(parallel_for_null_fn) {
     /* NULL function pointer — should not crash (no-op or safe handling) */
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     /* count=0 makes this a no-op before fn is called, so safe */
     cbm_parallel_for(0, NULL, NULL, opts);
     PASS();
@@ -248,7 +239,7 @@ TEST(parallel_for_max_workers_one) {
     /* max_workers=1 → serial execution, correct result */
     _Atomic int sum;
     atomic_init(&sum, 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 1, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 1};
     cbm_parallel_for(50, sum_worker, &sum, opts);
     ASSERT_EQ(atomic_load(&sum), 50 * 49 / 2);
     PASS();
@@ -258,7 +249,7 @@ TEST(parallel_for_max_workers_zero_auto) {
     /* max_workers=0 → auto-detect, should produce correct result */
     _Atomic int sum;
     atomic_init(&sum, 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 0, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 0};
     cbm_parallel_for(100, sum_worker, &sum, opts);
     ASSERT_EQ(atomic_load(&sum), 100 * 99 / 2);
     PASS();
@@ -269,7 +260,7 @@ TEST(parallel_for_large_count_coverage) {
     _Atomic int visited[1000];
     for (int i = 0; i < 1000; i++)
         atomic_init(&visited[i], 0);
-    cbm_parallel_for_opts_t opts = {.max_workers = 8, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 8};
     cbm_parallel_for(1000, coverage_worker, visited, opts);
     /* Every index must be visited exactly once */
     for (int i = 0; i < 1000; i++) {
@@ -280,7 +271,7 @@ TEST(parallel_for_large_count_coverage) {
 
 TEST(parallel_for_immediate_return_callback) {
     /* Callback that returns immediately — no crash, no hang */
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(500, noop_worker, NULL, opts);
     PASS();
 }
@@ -302,7 +293,7 @@ TEST(parallel_for_context_passed_correctly) {
     atomic_init(&ctx.counter, 0);
     ctx.magic = 0xDEAD;
 
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(100, count_and_verify_worker, &ctx, opts);
     /* All 100 iterations should have received the correct context */
     ASSERT_EQ(atomic_load(&ctx.counter), 100);
@@ -321,7 +312,7 @@ TEST(parallel_for_no_duplicates) {
     for (int i = 0; i < 500; i++)
         atomic_init(&counts[i], 0);
 
-    cbm_parallel_for_opts_t opts = {.max_workers = 8, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 8};
     cbm_parallel_for(500, count_visit_worker, counts, opts);
 
     for (int i = 0; i < 500; i++) {
@@ -341,7 +332,7 @@ static void capture_idx_worker(int idx, void *ctx) {
 TEST(parallel_for_single_iteration_idx_zero) {
     /* count=1 → single iteration with idx=0 */
     g_received_idx = -1;
-    cbm_parallel_for_opts_t opts = {.max_workers = 4, .force_pthreads = false};
+    cbm_parallel_for_opts_t opts = {.max_workers = 4};
     cbm_parallel_for(1, capture_idx_worker, NULL, opts);
     ASSERT_EQ(g_received_idx, 0);
     PASS();
@@ -354,10 +345,10 @@ TEST(parallel_for_serial_matches_parallel) {
     atomic_init(&serial_sum, 0);
     atomic_init(&parallel_sum, 0);
 
-    cbm_parallel_for_opts_t serial_opts = {.max_workers = 1, .force_pthreads = false};
+    cbm_parallel_for_opts_t serial_opts = {.max_workers = 1};
     cbm_parallel_for(200, sum_worker, &serial_sum, serial_opts);
 
-    cbm_parallel_for_opts_t parallel_opts = {.max_workers = 8, .force_pthreads = false};
+    cbm_parallel_for_opts_t parallel_opts = {.max_workers = 8};
     cbm_parallel_for(200, sum_worker, &parallel_sum, parallel_opts);
 
     ASSERT_EQ(atomic_load(&serial_sum), atomic_load(&parallel_sum));
@@ -384,7 +375,6 @@ SUITE(worker_pool) {
     RUN_TEST(parallel_for_zero);
     RUN_TEST(parallel_for_one);
     RUN_TEST(parallel_for_single_worker);
-    RUN_TEST(parallel_for_force_pthreads);
     RUN_TEST(parallel_for_per_slot_write);
     RUN_TEST(parallel_for_actually_parallel);
     RUN_TEST(tls_persistence_across_dispatch);

@@ -1,44 +1,11 @@
 /*
- * repro_issue510.c — Reproduce-first case for OPEN bug #510.
+ * repro_issue510.c — Regression case for bug #510: ".gitignore (non repo root)
+ * gaps and overrides".
  *
- * Issue: #510 — ".gitignore (non repo root) gaps and overrides"
- *
- * Root cause (discovered via discover.c):
- *   cbm_discover_ex() loads the root .gitignore ONLY when a .git directory is
- *   present at repo_path (is_git_repo gate, ~line 777).  For a non-git-root
- *   call (e.g. indexing pkg/ directly), is_git_repo = false and gitignore =
- *   NULL.  The nested-gitignore fallback also fails: try_load_nested_gitignore()
- *   has the guard "if (frame->local_gi || frame->prefix[0] == '\0') return NULL"
- *   (line 630).  The initial walk frame always has prefix == "" (empty), so
- *   prefix[0] == '\0' is true and the function returns NULL without even
- *   stat-ing the .gitignore file.  Result: the .gitignore sitting at the root
- *   of the indexed directory is completely silently ignored, so every file
- *   that it excludes gets indexed anyway.
- *
- * Expected (correct) behaviour:
- *   When cbm_discover() is called on a directory that is NOT a git repo root
- *   but DOES contain a .gitignore, that .gitignore MUST be honoured.
- *   A file matching a pattern in that .gitignore must NOT appear in the
- *   discovered file list.
- *
- * Actual (buggy) behaviour:
- *   cbm_discover() returns the excluded file as a normal discovered file
- *   because try_load_nested_gitignore() refuses to load .gitignore when
- *   the walk frame prefix is empty (i.e. the indexed directory itself).
- *
- * Why RED on current code:
- *   The fixture creates a directory WITHOUT a .git sub-directory (so the
- *   is_git_repo gate stays false), writes a .gitignore containing "secret.py",
- *   and writes secret.py + keep.py.  After cbm_discover(), the loop below
- *   checks that secret.py is NOT in the result.  On the current code the
- *   check FAILS because secret.py is present in the discovered list.
- *
- * Fix location (not implemented here):
- *   src/discover/discover.c, function try_load_nested_gitignore():
- *   Remove (or invert) the "frame->prefix[0] == '\0'" early-return guard so
- *   that the function also loads .gitignore from the root indexed directory.
- *   Additionally, cbm_discover_ex() should attempt to load a root .gitignore
- *   even when the directory is not a git repo.
+ * cbm_discover() loaded the root .gitignore only when a .git directory was
+ * present, and the nested-gitignore path skipped the root frame. So the
+ * .gitignore of a directory that is indexed directly (a package inside a
+ * repository) was ignored and the files it excludes were indexed anyway.
  */
 #include <foundation/compat.h>
 #include "test_framework.h"
@@ -54,18 +21,18 @@
  * Directory layout (NOT a git repo — no .git/ subdir):
  *
  *   <tmpdir>/
- *     .gitignore        <- contains "secret.py"
- *     secret.py         <- should be EXCLUDED by .gitignore
- *     keep.py           <- should be INCLUDED (not matched by any pattern)
+ *     .gitignore        <- contains "secret.cpp"
+ *     secret.cpp         <- should be EXCLUDED by .gitignore
+ *     keep.cpp           <- should be INCLUDED (not matched by any pattern)
  *
  * Precondition check (to isolate the discovery layer from extraction):
- *   The root .gitignore is parseable and matches "secret.py".
- *   cbm_gitignore_matches(gi, "secret.py", false) == true.
+ *   The root .gitignore is parseable and matches "secret.cpp".
+ *   cbm_gitignore_matches(gi, "secret.cpp", false) == true.
  *   This GREEN precondition proves the matcher itself is correct; if it
  *   turns RED instead, the bug is in the matcher, not discovery.
  *
- * Primary assertion (RED on buggy code):
- *   After cbm_discover(), "secret.py" must NOT appear in the file list.
+ * Primary assertion:
+ *   After cbm_discover(), "secret.cpp" must NOT appear in the file list.
  *
  * The test does NOT create a .git directory, mirroring the exact scenario
  * from issue #510 Repro 1-A: indexing a sub-package directly rather than
@@ -78,18 +45,18 @@ TEST(repro_issue510_nested_gitignore_honored) {
     ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
 
     /* Write fixture files */
-    ASSERT_EQ(0, th_write_file(TH_PATH(tmpdir, ".gitignore"), "secret.py\n"));
-    ASSERT_EQ(0, th_write_file(TH_PATH(tmpdir, "secret.py"),
-                               "def secret(): return \"SECRET_TOKEN_111\"\n"));
-    ASSERT_EQ(0, th_write_file(TH_PATH(tmpdir, "keep.py"),
-                               "def ok(): return 1\n"));
+    ASSERT_EQ(0, th_write_file(TH_PATH(tmpdir, ".gitignore"), "secret.cpp\n"));
+    ASSERT_EQ(0, th_write_file(TH_PATH(tmpdir, "secret.cpp"),
+                               "int secret() { return 111; }\n"));
+    ASSERT_EQ(0, th_write_file(TH_PATH(tmpdir, "keep.cpp"),
+                               "int ok() { return 1; }\n"));
 
     /* --- Precondition: matcher itself handles the pattern correctly --- */
-    cbm_gitignore_t *gi = cbm_gitignore_parse("secret.py\n");
+    cbm_gitignore_t *gi = cbm_gitignore_parse("secret.cpp\n");
     ASSERT_NOT_NULL(gi);
     /* If this assertion fails, the bug is in the gitignore matcher, not
      * in discovery — a different bug, not #510. */
-    ASSERT_TRUE(cbm_gitignore_matches(gi, "secret.py", false));
+    ASSERT_TRUE(cbm_gitignore_matches(gi, "secret.cpp", false));
     cbm_gitignore_free(gi);
 
     /* --- Run discovery on the directory (no .git present) --- */
@@ -98,29 +65,24 @@ TEST(repro_issue510_nested_gitignore_honored) {
     int rc = cbm_discover(tmpdir, NULL, &files, &count);
     ASSERT_EQ(0, rc);
 
-    /* --- Primary assertion: secret.py must NOT be discovered --- */
+    /* --- Primary assertion: secret.cpp must NOT be discovered --- */
     bool secret_found = false;
     bool keep_found   = false;
     for (int i = 0; i < count; i++) {
-        if (strcmp(files[i].rel_path, "secret.py") == 0) {
+        if (strcmp(files[i].rel_path, "secret.cpp") == 0) {
             secret_found = true;
         }
-        if (strcmp(files[i].rel_path, "keep.py") == 0) {
+        if (strcmp(files[i].rel_path, "keep.cpp") == 0) {
             keep_found = true;
         }
     }
     cbm_discover_free(files, count);
     th_rmtree(tmpdir);
 
-    /* keep.py is a valid Python file and MUST be discovered. */
+    /* keep.cpp is a C++ file and MUST be discovered. */
     ASSERT_TRUE(keep_found);
 
-    /*
-     * RED assertion: secret.py matches the root .gitignore pattern and
-     * must be excluded.  On buggy code try_load_nested_gitignore() skips
-     * the root frame (prefix == ""), so secret.py IS discovered and this
-     * ASSERT_FALSE fires RED.
-     */
+    /* secret.cpp matches the root .gitignore pattern and must be excluded. */
     ASSERT_FALSE(secret_found);
 
     PASS();

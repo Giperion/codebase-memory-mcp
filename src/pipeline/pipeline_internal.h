@@ -73,9 +73,6 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
  * (cbm_registry_test_double_path). Both call resolvers and both reference
  * resolvers ask it, so full and incremental indexes agree. */
 bool cbm_pipeline_caller_is_test(const cbm_gbuf_node_t *source, const char *rel, CBMLanguage lang);
-#ifdef CBM_ENABLE_TEST_SEAMS
-void cbm_pxc_test_import_probe_fail_after(int successful_allocations);
-#endif
 
 /* ── Shared pipeline constants ─────────────────────────────────── */
 
@@ -344,14 +341,6 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
                                     int file_count, const char *const *namespaces,
                                     CBMHashTable **namespace_map);
 
-/* Build a namespace → File-node-QN map from the files' namespace names. Each
- * file that declared a namespace contributes one entry keyed by the namespace
- * string (e.g. "App.Utils"). A file missing from the map does not fail to
- * resolve -- it resolves through the looser fallback, so an incomplete map
- * CHANGES the graph instead of shrinking it. */
-CBMHashTable *cbm_pipeline_namespace_map_build_names(const char *project_name,
-                                                     const char *const *namespaces,
-                                                     const char *const *rels, int count);
 void cbm_pipeline_namespace_map_free(CBMHashTable *map);
 
 /* Parse a manifest file and collect pkg entries. Returns true if basename matched. */
@@ -743,16 +732,6 @@ void cbm_pipeline_incremental_test_after_stage_created_once(cbm_pipeline_test_ho
                                                             void *userdata);
 cbm_incremental_route_t cbm_pipeline_incremental_test_last_route(void);
 void cbm_pipeline_incremental_test_reset_faults(void);
-/* The last closure plan: an accepted plan's re-parse set size, surface-changed
- * files and dependents (decline NULL), or a declined plan's reason (counters
- * -1). All -1 / NULL after a reset and when no plan ran. */
-typedef struct {
-    int files;
-    int surface_changed;
-    int dependents;
-    const char *decline;
-} cbm_incremental_closure_plan_t;
-cbm_incremental_closure_plan_t cbm_pipeline_incremental_test_last_closure_plan(void);
 
 /* Shared persistence-hook plumbing. Tests use the incremental facade above so
  * one reset covers route, extraction, and publication faults. */

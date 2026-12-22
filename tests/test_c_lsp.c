@@ -1,9 +1,6 @@
 /*
  * test_c_lsp.c — Tests for C/C++ LSP type-aware call resolution.
  *
- * AUTO-GENERATED from internal/cbm/lsp_c_test.go by scripts/port_clsp_tests.py
- * Total: 739 tests ported 1:1.
- *
  * Categories:
  *   - Simple var decl, pointer/dot access, auto inference
  *   - Namespace-qualified, constructors, new/delete
@@ -22,10 +19,8 @@
 #include "../src/foundation/compat.h"
 #include "cbm.h"
 #include "lsp/c_lsp.h"
-#include "lsp/py_lsp.h"
 #include "lsp/cs_lsp.h"
-#include "lsp/ts_lsp.h"
-#include "lsp/go_lsp.h"
+#include "lsp/rust_lsp.h"
 #include "lsp/type_registry.h"
 #include "lsp/lsp_work.h"
 #include "../src/pipeline/lsp_resolve.h"
@@ -35,7 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* ── Helpers (same as test_go_lsp.c) ───────────────────────────── */
+/* ── Helpers ───────────────────────────── */
 
 static int find_resolved(const CBMFileResult *r, const char *callerSub, const char *calleeSub) {
     for (int i = 0; i < r->resolved_calls.count; i++) {
@@ -68,9 +63,7 @@ static CBMFileResult *extract_cpp(const char *src) {
 }
 
 static CBMFileResult *extract_c_family(const char *src, CBMLanguage language) {
-    const char *path = language == CBM_LANG_C      ? "main.c"
-                       : language == CBM_LANG_CUDA ? "main.cu"
-                                                   : "main.cpp";
+    const char *path = language == CBM_LANG_C ? "main.c" : "main.cpp";
     return cbm_extract_file(src, (int)strlen(src), language, "test", path, 0, NULL, NULL);
 }
 
@@ -145,7 +138,7 @@ TEST(clsp_auto_inference) {
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(find_resolved(r, "test", "Foo.bar"), 0);
     {
-        /* Go test: strategy should NOT be "lsp_unresolved" (auto deduction should resolve) */
+        /* The strategy should NOT be "lsp_unresolved" (auto deduction should resolve) */
         int idx = find_resolved(r, "test", "Foo.bar");
         if (idx >= 0)
             ASSERT_STR_NEQ(r->resolved_calls.items[idx].strategy, "lsp_unresolved");
@@ -729,19 +722,18 @@ TEST(clsp_calls_attributed_to_function_issue220) {
 
 /* Issue #355: indexing segfaulted while extracting a heavily-macro'd xxhash
  * C header (`dhw/xx_hash.h`). The reporter's exact file isn't available, so
- * this drives the vendored xxhash.h (~7.5k lines, same macro-dense family)
- * through C extraction as a proxy/regression guard. Runs under ASan. */
-TEST(clsp_nocrash_issue355_xxhash_header) {
-    FILE *fp = fopen("vendored/xxhash/xxhash.h", "rb");
+ * two macro-dense headers of this repository go through C extraction. */
+static int extract_header_file(const char *path) {
+    FILE *fp = fopen(path, "rb");
     if (!fp) {
-        FAIL("vendored/xxhash/xxhash.h not found (run from repo root)");
+        FAIL("vendored header not found (run from repo root)");
     }
     fseek(fp, 0, SEEK_END);
     long n = ftell(fp);
     fseek(fp, 0, SEEK_SET);
     if (n <= 0) {
         fclose(fp);
-        FAIL("xxhash.h unreadable");
+        FAIL("vendored header unreadable");
     }
     char *buf = (char *)malloc((size_t)n + 1);
     if (!buf) {
@@ -751,11 +743,16 @@ TEST(clsp_nocrash_issue355_xxhash_header) {
     size_t rd = fread(buf, 1, (size_t)n, fp);
     fclose(fp);
     buf[rd] = '\0';
-    CBMFileResult *r =
-        cbm_extract_file(buf, (int)rd, CBM_LANG_C, "test", "xxhash.h", 0, NULL, NULL);
+    CBMFileResult *r = cbm_extract_file(buf, (int)rd, CBM_LANG_C, "test", "macros.h", 0, NULL, NULL);
+    free(buf);
     ASSERT_NOT_NULL(r);
     cbm_free_result(r);
-    free(buf);
+    PASS();
+}
+
+TEST(clsp_nocrash_issue355_macro_dense_header) {
+    ASSERT_EQ(extract_header_file("internal/cbm/vendored/verstable/verstable.h"), 0);
+    ASSERT_EQ(extract_header_file("vendored/yyjson/yyjson.h"), 0);
     PASS();
 }
 
@@ -1994,7 +1991,7 @@ TEST(clsp_virtual_override) {
                                    "");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(find_resolved(r, "test", "draw"), 0);
-    /* Go test: t.Logf only (not t.Errorf) — strategy check is informational */
+    /* The strategy is informational. */
     cbm_free_result(r);
     PASS();
 }
@@ -2016,7 +2013,7 @@ TEST(clsp_base_pointer_call) {
                                    "");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(find_resolved(r, "test", "render"), 0);
-    /* Go test: t.Logf only (not t.Errorf) — strategy check is informational */
+    /* The strategy is informational. */
     cbm_free_result(r);
     PASS();
 }
@@ -5223,7 +5220,7 @@ TEST(clsp_audit_cpp_user_defined_literal) {
                     "}\n"
                     "");
     ASSERT_NOT_NULL(r);
-    /* User-defined literal resolution is informational (Go uses t.Log, not t.Errorf) */
+    /* User-defined literal resolution is informational */
     (void)find_resolved(r, "test", "seconds");
     cbm_free_result(r);
     PASS();
@@ -6214,7 +6211,7 @@ TEST(clsp_call_gap_copy_constructor_emission) {
                                    "");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(find_resolved(r, "test", "draw"), 0);
-    /* Copy constructor strategy check is informational (Go uses t.Logf) */
+    /* Copy constructor strategy check is informational */
     (void)find_resolved(r, "test", "Widget.Widget");
     cbm_free_result(r);
     PASS();
@@ -6293,7 +6290,7 @@ TEST(clsp_call_gap_implicit_this_method_call) {
                                    "");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(find_resolved(r, "run", "helper"), 0);
-    /* Implicit this strategy check is informational (Go uses t.Logf) */
+    /* Implicit this strategy check is informational */
     cbm_free_result(r);
     PASS();
 }
@@ -15992,207 +15989,11 @@ TEST(clsp_tier2_shared_registry_readonly_cpp) {
     PASS();
 }
 
-/* Cross-language check of the same Tier-2 shared-registry read-only invariant for
- * the other languages that build a shared cross-registry (py, c#, ts, go). The
- * registry-level seal (type_registry.c: add_func/_type no-op when reg->read_only)
- * guards all of them at one chokepoint. Each test: build+finalize the shared
- * registry, resolve a source, assert func_count/type_count are unchanged. (TS
- * deliberately mutates a per-file OVERLAY chained to the base — the base must
- * still be untouched.) */
-TEST(seal_py_shared_registry_readonly) {
-    CBMArena arena;
-    cbm_arena_init(&arena);
-    CBMTypeRegistry *reg = cbm_py_build_cross_registry(&arena, NULL, 0);
-    ASSERT_NOT_NULL(reg);
-    int fb = reg->func_count, tb = reg->type_count;
-    const char *src = "def helper(x):\n    return x + 1\n\ndef caller():\n    return helper(1)\n";
-    CBMResolvedCallArray out = {0};
-    cbm_run_py_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.mod", reg, NULL, NULL,
-                                       0, NULL, &out, NULL);
-    ASSERT_EQ(reg->func_count, fb);
-    ASSERT_EQ(reg->type_count, tb);
-    cbm_arena_destroy(&arena);
-    PASS();
-}
-
-/* Sibling of seal_py_shared_registry_readonly at the FIELD-ARRAY granularity.
- *
- * The count-based seal tests only catch mutations routed through
- * cbm_registry_add_func/_type (which the read_only seal no-ops). But
- * py_register_instance_field (py_lsp.c:495), invoked from the `self.x = ...`
- * assignment handler (py_lsp.c:1616), writes the registered type's
- * field_names/field_types arrays DIRECTLY (py_lsp.c:517 in-place; :543-544 pointer
- * reassign) with NO read_only guard — bypassing the seal. In the fused parallel
- * resolve path pass_parallel.c:2726 hands EVERY worker the one shared, finalized,
- * read_only registry (pipeline.c:901 → cbm_py_build_cross_registry), so this is a
- * cross-thread data race AND a cross-file dangling pointer (the appended arrays are
- * allocated in the per-file resolve arena, freed when that file completes) into a
- * sealed registry. func_count/type_count stay put, which is exactly why the sibling
- * test above stays green while the bug persists.
- *
- * INVARIANT (green <=> fixed): resolving a `self.x = ...` method body against the
- * sealed shared registry leaves the class's field arrays byte-identical. RED today
- * (new field "x" is appended → field_names pointer + count both change); GREEN once
- * py_register_instance_field honors ctx->registry->read_only. */
-TEST(seal_py_shared_registry_readonly_fields) {
-    CBMArena arena;
-    cbm_arena_init(&arena);
-
-    /* One Python class Foo (+ method m) so the shared registry holds a type
-     * "test.mod.Foo" that resolve's self.x= handler will target. */
-    CBMLSPDef defs[2];
-    memset(defs, 0, sizeof(defs));
-    defs[0].qualified_name = "test.mod.Foo";
-    defs[0].short_name = "Foo";
-    defs[0].label = "Class";
-    defs[0].def_module_qn = "test.mod";
-    defs[0].lang = CBM_LANG_PYTHON;
-    defs[1].qualified_name = "test.mod.Foo.m";
-    defs[1].short_name = "m";
-    defs[1].label = "Method";
-    defs[1].receiver_type = "test.mod.Foo";
-    defs[1].def_module_qn = "test.mod";
-    defs[1].lang = CBM_LANG_PYTHON;
-
-    CBMTypeRegistry *reg = cbm_py_build_cross_registry(&arena, defs, 2);
-    ASSERT_NOT_NULL(reg);
-    ASSERT_TRUE(reg->read_only);
-
-    /* Snapshot Foo's field arrays before resolve. The entry is stable across
-     * resolve: read_only blocks add_type, so reg->types is never reallocated. */
-    const CBMRegisteredType *rt = cbm_registry_lookup_type(reg, "test.mod.Foo");
-    ASSERT_NOT_NULL(rt);
-    const char **names_before = rt->field_names;
-    int count_before = 0;
-    if (rt->field_names)
-        while (rt->field_names[count_before])
-            count_before++;
-
-    /* A method assigning a NEW instance field on self → the buggy code appends
-     * "x" directly into the sealed registry entry. */
-    const char *src = "class Foo:\n"
-                      "    def m(self):\n"
-                      "        self.x = 1\n";
-    CBMResolvedCallArray out = {0};
-    cbm_run_py_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.mod", reg, NULL, NULL,
-                                       0, NULL, &out, NULL);
-
-    /* The sealed registry entry must be untouched by resolve. */
-    int count_after = 0;
-    if (rt->field_names)
-        while (rt->field_names[count_after])
-            count_after++;
-    ASSERT_EQ(count_after, count_before);
-    ASSERT_TRUE(rt->field_names == names_before);
-
-    cbm_arena_destroy(&arena);
-    PASS();
-}
-
-/* #1277: the production resolver receives a writable overlay, so refining an
- * existing field must detach its pointer array from the sealed fallback. */
-TEST(seal_py_overlay_existing_field_keeps_shared_type) {
-    CBMArena arena;
-    cbm_arena_init(&arena);
-    CBMLSPDef defs[4] = {0};
-    defs[0].qualified_name = "test.mod.Foo";
-    defs[0].short_name = "Foo";
-    defs[0].label = "Class";
-    defs[0].def_module_qn = "test.mod";
-    defs[0].field_defs = "x:test.contracts.Contract";
-    defs[1].qualified_name = "test.mod.Foo.m";
-    defs[1].short_name = "m";
-    defs[1].label = "Method";
-    defs[1].receiver_type = "test.mod.Foo";
-    defs[1].def_module_qn = "test.mod";
-    defs[2].qualified_name = "test.contracts.Contract";
-    defs[2].short_name = "Contract";
-    defs[2].label = "Class";
-    defs[2].def_module_qn = "test.contracts";
-    defs[3].qualified_name = "test.contracts.Contract.process_batch";
-    defs[3].short_name = "process_batch";
-    defs[3].label = "Method";
-    defs[3].receiver_type = "test.contracts.Contract";
-    defs[3].def_module_qn = "test.contracts";
-    for (int i = 0; i < 4; i++) {
-        defs[i].lang = CBM_LANG_PYTHON;
-    }
-    CBMTypeRegistry *reg = cbm_py_build_cross_registry(&arena, defs, 4);
-    ASSERT_NOT_NULL(reg);
-    ASSERT_TRUE(reg->read_only);
-    const CBMRegisteredType *base = cbm_registry_lookup_type(reg, "test.mod.Foo");
-    ASSERT_NOT_NULL(base);
-    ASSERT_NOT_NULL(base->field_names);
-    ASSERT_NOT_NULL(base->field_types);
-    const char **names_before = base->field_names;
-    const CBMType **types_before = base->field_types;
-    const CBMType *type_before = base->field_types[0];
-    ASSERT_NOT_NULL(type_before);
-    ASSERT_NULL(base->field_types[1]);
-
-    CBMArena scratch;
-    cbm_arena_init(&scratch);
-    CBMTypeRegistry overlay;
-    cbm_registry_init(&overlay, &scratch);
-    overlay.fallback = reg;
-    const char *writer = "class Foo:\n"
-                         "    def m(self):\n"
-                         "        self.x = 1\n";
-    CBMResolvedCallArray out = {0};
-    cbm_run_py_lsp_cross_with_registry(&scratch, writer, (int)strlen(writer), "test.mod", &overlay,
-                                       NULL, NULL, 0, NULL, &out, NULL);
-
-    /* Observe while scratch is live, then release both arenas before any
-     * failure assertion so the regression also fails cleanly under LSan. */
-    bool shared_names_unchanged = base->field_names == names_before;
-    bool shared_types_unchanged = base->field_types == types_before;
-    bool shared_element_unchanged = base->field_types[0] == type_before;
-    bool shared_terminator_unchanged = base->field_types[1] == NULL;
-    const CBMRegisteredType *refined = cbm_registry_lookup_type(&overlay, "test.mod.Foo");
-    bool local_refined = refined && refined != base && refined->field_types &&
-                         refined->field_types != types_before && refined->field_types[0] &&
-                         refined->field_types[0] != type_before &&
-                         refined->field_types[0]->kind == CBM_TYPE_BUILTIN &&
-                         refined->field_types[1] == NULL;
-    cbm_arena_destroy(&scratch);
-
-    /* Never read a corrupted shared pointer after scratch destruction. When
-     * intact, a later file must still see the original Contract field. */
-    int hits = 0;
-    if (shared_names_unchanged && shared_types_unchanged && shared_element_unchanged &&
-        shared_terminator_unchanged && local_refined) {
-        cbm_arena_init(&scratch);
-        cbm_registry_init(&overlay, &scratch);
-        overlay.fallback = reg;
-        const char *reader = "from mod import Foo\n\n"
-                             "def run(foo: Foo):\n"
-                             "    foo.x.process_batch()\n";
-        const char *import_names[] = {"Foo"};
-        const char *import_qns[] = {"test.mod.Foo"};
-        memset(&out, 0, sizeof(out));
-        cbm_run_py_lsp_cross_with_registry(&scratch, reader, (int)strlen(reader), "test.reader",
-                                           &overlay, import_names, import_qns, 1, NULL, &out, NULL);
-        for (int i = 0; i < out.count; i++) {
-            const CBMResolvedCall *call = &out.items[i];
-            if (call->caller_qn && call->callee_qn &&
-                strcmp(call->caller_qn, "test.reader.run") == 0 &&
-                strcmp(call->callee_qn, "test.contracts.Contract.process_batch") == 0 &&
-                call->kind == CBM_RESOLVED_INVOCATION &&
-                call->confidence >= CBM_LSP_CONFIDENCE_FLOOR) {
-                hits++;
-            }
-        }
-        cbm_arena_destroy(&scratch);
-    }
-    cbm_arena_destroy(&arena);
-    ASSERT_TRUE(shared_names_unchanged);
-    ASSERT_TRUE(shared_types_unchanged);
-    ASSERT_TRUE(shared_element_unchanged);
-    ASSERT_TRUE(shared_terminator_unchanged);
-    ASSERT_TRUE(local_refined);
-    ASSERT_EQ(hits, 1);
-    PASS();
-}
+/* The same Tier-2 shared-registry read-only invariant for C# and Rust, which build
+ * a shared cross-registry too. The registry-level seal (type_registry.c:
+ * add_func/_type no-op when reg->read_only) guards all of them at one chokepoint.
+ * Each test: build+finalize the shared registry, resolve a source, assert
+ * func_count/type_count are unchanged. */
 
 TEST(seal_cs_shared_registry_readonly) {
     CBMArena arena;
@@ -16211,34 +16012,18 @@ TEST(seal_cs_shared_registry_readonly) {
     PASS();
 }
 
-TEST(seal_ts_shared_registry_readonly) {
+TEST(seal_rust_shared_registry_readonly) {
     CBMArena arena;
     cbm_arena_init(&arena);
-    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, NULL, 0);
+    CBMTypeRegistry *reg = cbm_rust_build_cross_registry(&arena, NULL, 0);
     ASSERT_NOT_NULL(reg);
     int fb = reg->func_count, tb = reg->type_count;
-    const char *src = "class Box { unwrap(): number { return 0; } }\n"
-                      "function caller(b: Box): number { return b.unwrap(); }\n";
+    const char *src = "struct Boxed { v: i32 }\n"
+                      "impl Boxed { fn unwrap(&self) -> i32 { self.v } }\n"
+                      "fn caller(b: &Boxed) -> i32 { b.unwrap() }\n";
     CBMResolvedCallArray out = {0};
-    cbm_run_ts_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.mod", false, false,
-                                       false, reg, NULL, 0, NULL, NULL, 0, NULL, &out);
-    ASSERT_EQ(reg->func_count, fb);
-    ASSERT_EQ(reg->type_count, tb);
-    cbm_arena_destroy(&arena);
-    PASS();
-}
-
-TEST(seal_go_shared_registry_readonly) {
-    CBMArena arena;
-    cbm_arena_init(&arena);
-    CBMTypeRegistry *reg = cbm_go_build_cross_registry(&arena, NULL, 0);
-    ASSERT_NOT_NULL(reg);
-    int fb = reg->func_count, tb = reg->type_count;
-    const char *src = "package main\nfunc helper(x int) int { return x + 1 }\n"
-                      "func caller() int { return helper(1) }\n";
-    CBMResolvedCallArray out = {0};
-    cbm_run_go_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.mod", NULL, reg, NULL,
-                                       NULL, 0, NULL, &out);
+    cbm_run_rust_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.mod", reg, NULL, NULL,
+                                         0, NULL, NULL, &out, NULL);
     ASSERT_EQ(reg->func_count, fb);
     ASSERT_EQ(reg->type_count, tb);
     cbm_arena_destroy(&arena);
@@ -16306,9 +16091,9 @@ static int assert_cpp_family_repeated_method_occurrences(CBMLanguage language) {
     ASSERT_NOT_NULL(semantics[1]);
     ASSERT_NOT_NULL(strstr(semantics[0]->callee_qn, "Alpha.render"));
     ASSERT_NOT_NULL(strstr(semantics[1]->callee_qn, "Bravo.render"));
-    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[0], false) ==
+    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[0]) ==
                 semantics[0]);
-    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[1], false) ==
+    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[1]) ==
                 semantics[1]);
     cbm_free_result(result);
     return 0;
@@ -16316,10 +16101,6 @@ static int assert_cpp_family_repeated_method_occurrences(CBMLanguage language) {
 
 TEST(clsp_cpp_repeated_same_leaf_calls_join_exact_occurrences) {
     return assert_cpp_family_repeated_method_occurrences(CBM_LANG_CPP);
-}
-
-TEST(clsp_cuda_repeated_same_leaf_calls_join_exact_occurrences) {
-    return assert_cpp_family_repeated_method_occurrences(CBM_LANG_CUDA);
 }
 
 TEST(clsp_c_reassigned_function_pointer_calls_join_exact_occurrences) {
@@ -16384,9 +16165,9 @@ TEST(clsp_c_reassigned_function_pointer_calls_join_exact_occurrences) {
     ASSERT_NOT_NULL(semantics[1]);
     ASSERT_NOT_NULL(strstr(semantics[0]->callee_qn, "alpha_target"));
     ASSERT_NOT_NULL(strstr(semantics[1]->callee_qn, "bravo_target"));
-    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[0], false) ==
+    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[0]) ==
                 semantics[0]);
-    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[1], false) ==
+    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, calls[1]) ==
                 semantics[1]);
     cbm_free_result(result);
     PASS();
@@ -16469,7 +16250,7 @@ TEST(clsp_cpp_new_expression_joins_exact_occurrence) {
     }
     ASSERT_NOT_NULL(carrier);
     ASSERT_NOT_NULL(semantic);
-    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, carrier, false) ==
+    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, carrier) ==
                 semantic);
     cbm_free_result(result);
     PASS();
@@ -16508,7 +16289,7 @@ TEST(clsp_c_global_initializer_does_not_inherit_previous_function_caller) {
     ASSERT_NOT_NULL(carrier);
     ASSERT_NOT_NULL(semantic);
     ASSERT_STR_EQ(semantic->caller_qn, carrier->enclosing_func_qn);
-    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, carrier, false) ==
+    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, carrier) ==
                 semantic);
     cbm_free_result(result);
     PASS();
@@ -16576,9 +16357,9 @@ static int assert_cpp_family_preprocessed_collision_isolated(CBMLanguage languag
     }
     ASSERT_NOT_NULL(raw_alpha_semantic);
     ASSERT_NOT_NULL(expanded_bravo_semantic);
-    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, raw_alpha, false) ==
+    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, raw_alpha) ==
                 raw_alpha_semantic);
-    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, expanded_bravo, false) ==
+    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, expanded_bravo) ==
                 expanded_bravo_semantic);
     cbm_free_result(result);
     return 0;
@@ -16586,10 +16367,6 @@ static int assert_cpp_family_preprocessed_collision_isolated(CBMLanguage languag
 
 TEST(clsp_cpp_preprocessed_coordinate_collision_isolated) {
     return assert_cpp_family_preprocessed_collision_isolated(CBM_LANG_CPP);
-}
-
-TEST(clsp_cuda_preprocessed_coordinate_collision_isolated) {
-    return assert_cpp_family_preprocessed_collision_isolated(CBM_LANG_CUDA);
 }
 
 TEST(clsp_c_preprocessed_coordinate_collision_isolated) {
@@ -16650,9 +16427,9 @@ TEST(clsp_c_preprocessed_coordinate_collision_isolated) {
     ASSERT_NOT_NULL(alpha_semantic);
     ASSERT_NOT_NULL(bravo_semantic);
     const CBMResolvedCall *first_join =
-        cbm_pipeline_find_lsp_resolution(&result->resolved_calls, colliding_calls[0], false);
+        cbm_pipeline_find_lsp_resolution(&result->resolved_calls, colliding_calls[0]);
     const CBMResolvedCall *second_join =
-        cbm_pipeline_find_lsp_resolution(&result->resolved_calls, colliding_calls[1], false);
+        cbm_pipeline_find_lsp_resolution(&result->resolved_calls, colliding_calls[1]);
     ASSERT_TRUE((first_join == alpha_semantic && second_join == bravo_semantic) ||
                 (first_join == bravo_semantic && second_join == alpha_semantic));
     cbm_free_result(result);
@@ -16759,10 +16536,9 @@ TEST(clsp_preprocessed_destructor_rewrite_respects_origin_during_rewrite) {
     bool preprocessed_name_ok =
         preprocessed_carrier->callee_name &&
         strcmp(cbm_lsp_bare_segment(preprocessed_carrier->callee_name), "~Bravo") == 0;
-    bool raw_join_ok = cbm_pipeline_find_lsp_resolution(&result->resolved_calls, raw_carrier,
-                                                        false) == raw_semantic;
+    bool raw_join_ok = cbm_pipeline_find_lsp_resolution(&result->resolved_calls, raw_carrier) == raw_semantic;
     bool preprocessed_join_ok =
-        cbm_pipeline_find_lsp_resolution(&result->resolved_calls, preprocessed_carrier, false) ==
+        cbm_pipeline_find_lsp_resolution(&result->resolved_calls, preprocessed_carrier) ==
         preprocessed_semantic;
     if (!raw_name_ok || !preprocessed_name_ok || !raw_join_ok || !preprocessed_join_ok) {
         printf("  destructor origin rewrite diagnostic: raw=%s/%d preprocessed=%s/%d\n",
@@ -17367,10 +17143,10 @@ TEST(clsp_issue1527_depth_failure_reports_all_entry_points) {
         } else {
             CBMLSPStatus status =
                 mode == 0 ? cbm_run_c_lsp_cross_status(&arena, src, (int)strlen(src), "test", true,
-                                                       defs, 2, NULL, NULL, 0, NULL, &out, true)
+                                                       defs, 2, NULL, NULL, 0, NULL, &out)
                           : cbm_run_c_lsp_cross_with_registry_status(&arena, src, (int)strlen(src),
                                                                      "test", true, &overlay, NULL,
-                                                                     NULL, 0, NULL, &out, true);
+                                                                     NULL, 0, NULL, &out);
             correct = correct && status == CBM_LSP_DEPTH_EXCEEDED;
         }
         correct = correct && out.count == 0;
@@ -17415,23 +17191,17 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_c_reassigned_function_pointer_calls_join_exact_occurrences);
     RUN_TEST(clsp_c_nested_function_pointer_shadow_restores_outer_target);
     RUN_TEST(clsp_cpp_repeated_same_leaf_calls_join_exact_occurrences);
-    RUN_TEST(clsp_cuda_repeated_same_leaf_calls_join_exact_occurrences);
     RUN_TEST(clsp_cpp_new_expression_joins_exact_occurrence);
     RUN_TEST(clsp_c_global_initializer_does_not_inherit_previous_function_caller);
     RUN_TEST(clsp_c_preprocessed_coordinate_collision_isolated);
     RUN_TEST(clsp_cpp_preprocessed_coordinate_collision_isolated);
-    RUN_TEST(clsp_cuda_preprocessed_coordinate_collision_isolated);
     RUN_TEST(clsp_preprocessed_destructor_rewrite_respects_origin_during_rewrite);
     RUN_TEST(clsp_tier2_shared_registry_readonly_c);
     RUN_TEST(clsp_tier2_shared_registry_readonly_cpp);
-    RUN_TEST(seal_py_shared_registry_readonly);
     RUN_TEST(registry_overlay_chain_iterates_and_copies_on_write);
     RUN_TEST(clsp_method_return_refinement_is_copy_on_write);
-    RUN_TEST(seal_py_shared_registry_readonly_fields);
-    RUN_TEST(seal_py_overlay_existing_field_keeps_shared_type);
     RUN_TEST(seal_cs_shared_registry_readonly);
-    RUN_TEST(seal_ts_shared_registry_readonly);
-    RUN_TEST(seal_go_shared_registry_readonly);
+    RUN_TEST(seal_rust_shared_registry_readonly);
     RUN_TEST(registry_short_name_indexes);
     RUN_TEST(clsp_simple_var_decl);
     RUN_TEST(clsp_pointer_arrow);
@@ -17464,7 +17234,7 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_nocrash_template_extra_call_args);
     RUN_TEST(clsp_nocrash_template_function_multi_param_nested_call);
     RUN_TEST(clsp_calls_attributed_to_function_issue220);
-    RUN_TEST(clsp_nocrash_issue355_xxhash_header);
+    RUN_TEST(clsp_nocrash_issue355_macro_dense_header);
     RUN_TEST(clsp_nocrash_issue312_default_template_auto_param);
     RUN_TEST(clsp_nocrash_lambda);
     RUN_TEST(clsp_nocrash_nested_namespace);

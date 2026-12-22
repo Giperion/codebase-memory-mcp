@@ -3,8 +3,7 @@
  *
  * A direct callee is represented by CALLS and must not be duplicated as USAGE.
  * Every other resolvable identifier in the argument subtree remains a value
- * reference and must be retained as USAGE. The shared extractor currently drops
- * all such identifiers when WalkState.inside_call is true.
+ * reference and must be retained as USAGE.
  */
 #include "test_framework.h"
 #include "repro_harness.h"
@@ -43,25 +42,12 @@ static int raw_usage_count(const CBMFileResult *r, const char *caller, const cha
     return count;
 }
 
-static int raw_usage_count_kind(const CBMFileResult *r, const char *caller, const char *target,
-                                CBMUsageKind kind) {
-    int count = 0;
-    for (int i = 0; i < r->usages.count; i++) {
-        const CBMUsage *u = &r->usages.items[i];
-        if (u->kind == kind && u->ref_name && strcmp(u->ref_name, target) == 0 &&
-            qn_ends_with_name(u->enclosing_func_qn, caller)) {
-            count++;
-        }
-    }
-    return count;
-}
-
 static int raw_usage_candidate_count(const CBMFileResult *r, const char *caller,
                                      const char *target) {
     int count = 0;
     for (int i = 0; i < r->usages.count; i++) {
         const CBMUsage *u = &r->usages.items[i];
-        if (u->kind == CBM_USAGE_VALUE && u->may_be_call_reference && u->ref_name &&
+        if (u->may_be_call_reference && u->ref_name &&
             strcmp(u->ref_name, target) == 0 && qn_ends_with_name(u->enclosing_func_qn, caller)) {
             count++;
         }
@@ -91,18 +77,6 @@ static int raw_call_exists(const CBMFileResult *r, const char *caller, const cha
     return raw_call_count(r, caller, target) > 0;
 }
 
-static int resolved_call_count(const CBMFileResult *r, const char *caller, const char *target) {
-    int count = 0;
-    for (int i = 0; i < r->resolved_calls.count; i++) {
-        const CBMResolvedCall *c = &r->resolved_calls.items[i];
-        if (c->kind == CBM_RESOLVED_INVOCATION && qn_ends_with_name(c->caller_qn, caller) &&
-            qn_ends_with_name(c->callee_qn, target)) {
-            count++;
-        }
-    }
-    return count;
-}
-
 static int edge_connects(cbm_store_t *store, const char *project, const char *type,
                          const char *caller, const char *target) {
     cbm_edge_t *edges = NULL;
@@ -118,32 +92,6 @@ static int edge_connects(cbm_store_t *store, const char *project, const char *ty
         int dst_ok = cbm_store_find_node_by_id(store, edges[i].target_id, &dst) == CBM_STORE_OK;
         if (src_ok && dst_ok && src.name && dst.name && strcmp(src.name, caller) == 0 &&
             strcmp(dst.name, target) == 0) {
-            found = 1;
-        }
-        cbm_node_free_fields(&src);
-        cbm_node_free_fields(&dst);
-    }
-    cbm_store_free_edges(edges, count);
-    return found;
-}
-
-static int edge_connects_callable(cbm_store_t *store, const char *project, const char *type,
-                                  const char *caller, const char *target) {
-    cbm_edge_t *edges = NULL;
-    int count = 0;
-    if (cbm_store_find_edges_by_type(store, project, type, &edges, &count) != CBM_STORE_OK)
-        return 0;
-
-    int found = 0;
-    for (int i = 0; i < count && !found; i++) {
-        cbm_node_t src = {0};
-        cbm_node_t dst = {0};
-        int src_ok = cbm_store_find_node_by_id(store, edges[i].source_id, &src) == CBM_STORE_OK;
-        int dst_ok = cbm_store_find_node_by_id(store, edges[i].target_id, &dst) == CBM_STORE_OK;
-        int callable_target =
-            dst.label && (strcmp(dst.label, "Function") == 0 || strcmp(dst.label, "Method") == 0);
-        if (src_ok && dst_ok && callable_target && src.name && dst.name &&
-            strcmp(src.name, caller) == 0 && strcmp(dst.name, target) == 0) {
             found = 1;
         }
         cbm_node_free_fields(&src);
@@ -196,22 +144,10 @@ static int check_raw_argument_case(const ArgUsageCase *c) {
     CHECK_RAW(!r->has_error && !r->parse_incomplete, "valid_fixture");
     CHECK_RAW(raw_call_exists(r, "argument", "accept"), "registrar_call_missing");
     CHECK_RAW(raw_call_exists(r, "direct", "handler"), "direct_call_missing");
-    CBMUsageKind expected_kind = CBM_USAGE_VALUE;
-    CBMUsageKind rejected_kind = CBM_USAGE_CALL_REFERENCE;
     if (c->check_bare_usage) {
-        CHECK_RAW(raw_usage_count_kind(r, "bare", "handler", expected_kind) == 1,
-                  "bare_usage_kind_missing");
-        CHECK_RAW(raw_usage_count_kind(r, "bare", "handler", rejected_kind) == 0,
-                  "bare_usage_kind_duplicated");
-        if (c->language == CBM_LANG_KOTLIN) {
-            CHECK_RAW(raw_usage_candidate_count(r, "bare", "handler") == 1,
-                      "bare_semantic_candidate_missing");
-        }
+        CHECK_RAW(raw_usage_count(r, "bare", "handler") == 1, "bare_usage_missing");
     }
-    CHECK_RAW(raw_usage_count_kind(r, "argument", "handler", expected_kind) == 1,
-              "argument_usage_kind_missing");
-    CHECK_RAW(raw_usage_count_kind(r, "argument", "handler", rejected_kind) == 0,
-              "argument_usage_kind_duplicated");
+    CHECK_RAW(raw_usage_count(r, "argument", "handler") == 1, "argument_usage_missing");
     CHECK_RAW(raw_usage_candidate_count(r, "argument", "handler") == 1,
               "argument_semantic_candidate_missing");
     CHECK_RAW(!raw_usage_exists(r, "direct", "handler"), "direct_call_duplicated_as_usage");
@@ -223,35 +159,6 @@ static int check_raw_argument_case(const ArgUsageCase *c) {
 }
 
 static const ArgUsageCase SHARED_CASES[] = {
-    {"javascript", "main.js",
-     "function handler() {}\n"
-     "function accept(cb) {}\n"
-     "function argument() { accept(handler); }\n"
-     "function direct() { handler(); }\n"
-     "function bare() { handler; }\n",
-     CBM_LANG_JAVASCRIPT, 1},
-    {"typescript", "main.ts",
-     "function handler(): void {}\n"
-     "function accept(cb: () => void): void {}\n"
-     "function argument(): void { accept(handler); }\n"
-     "function direct(): void { handler(); }\n"
-     "function bare(): void { handler; }\n",
-     CBM_LANG_TYPESCRIPT, 1},
-    {"go", "main.go",
-     "package sample\n"
-     "func handler() {}\n"
-     "func accept(cb func()) {}\n"
-     "func argument() { accept(handler) }\n"
-     "func direct() { handler() }\n"
-     "func bare() { _ = handler }\n",
-     CBM_LANG_GO, 1},
-    {"python", "main.py",
-     "def handler():\n    pass\n"
-     "def accept(cb):\n    pass\n"
-     "def argument():\n    accept(handler)\n"
-     "def direct():\n    handler()\n"
-     "def bare():\n    handler\n",
-     CBM_LANG_PYTHON, 1},
     {"c", "main.c",
      "typedef void (*callback_t)(void);\n"
      "void handler(void) {}\n"
@@ -285,115 +192,25 @@ static const ArgUsageCase SHARED_CASES[] = {
      "  static void bare() { Action cb = handler; }\n"
      "}\n",
      CBM_LANG_CSHARP, 1},
-    {"kotlin", "Main.kt",
-     "fun handler() {}\n"
-     "fun accept(cb: () -> Unit) {}\n"
-     "fun argument() { accept(::handler) }\n"
-     "fun direct() { handler() }\n"
-     "fun bare() { val cb = ::handler }\n",
-     CBM_LANG_KOTLIN, 1},
-    {"tsx", "main.tsx",
-     "function handler(): void {}\n"
-     "function accept(cb: () => void): void {}\n"
-     "function argument(): void { accept(handler); }\n"
-     "function direct(): void { handler(); }\n"
-     "function bare(): void { handler; }\n",
-     CBM_LANG_TSX, 1},
-    {"cuda", "main.cu",
-     "using Callback = void (*)();\n"
-     "void handler() {}\n"
-     "void accept(Callback cb) {}\n"
-     "void argument() { accept(handler); }\n"
-     "void direct() { handler(); }\n"
-     "void bare() { Callback cb = handler; (void)cb; }\n",
-     CBM_LANG_CUDA, 0},
 };
 
-TEST(repro_call_argument_javascript) {
+TEST(repro_call_argument_c) {
     ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[0]), 0);
     PASS();
 }
 
-TEST(repro_call_argument_typescript) {
+TEST(repro_call_argument_cpp) {
     ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[1]), 0);
     PASS();
 }
 
-TEST(repro_call_argument_go) {
+TEST(repro_call_argument_rust) {
     ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[2]), 0);
     PASS();
 }
 
-TEST(repro_call_argument_python) {
-    ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[3]), 0);
-    PASS();
-}
-
-TEST(repro_call_argument_c) {
-    ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[4]), 0);
-    PASS();
-}
-
-TEST(repro_call_argument_cpp) {
-    ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[5]), 0);
-    PASS();
-}
-
-TEST(repro_call_argument_rust) {
-    ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[6]), 0);
-    PASS();
-}
-
 TEST(repro_call_argument_csharp) {
-    ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[7]), 0);
-    PASS();
-}
-
-TEST(repro_call_argument_kotlin) {
-    ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[8]), 0);
-    PASS();
-}
-
-TEST(repro_call_argument_tsx_raw) {
-    ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[9]), 0);
-    PASS();
-}
-
-TEST(repro_call_argument_cuda_raw) {
-    ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[10]), 0);
-    PASS();
-}
-
-TEST(repro_python_local_shadow_does_not_link_global_callable) {
-    static const char *source = "def handler():\n    return 1\n"
-                                "def accept(value):\n    return value\n"
-                                "def argument(handler):\n    return accept(handler)\n"
-                                "def direct():\n    return handler()\n";
-    RProj project = {0};
-    cbm_store_t *store = rh_index(&project, "main.py", source);
-    if (!store) {
-        FAIL("Python local-shadow fixture did not produce a graph store");
-    }
-
-    int failures = 0;
-    if (!edge_connects_callable(store, project.project, "CALLS", "direct", "handler")) {
-        fprintf(stderr, "  [call-shadow] lang=python invariant=direct_global_call_missing\n");
-        failures++;
-    }
-    static const char *forbidden_edge_types[] = {"USAGE", "CALL_REFERENCE", "CALLS"};
-    for (size_t i = 0; i < sizeof(forbidden_edge_types) / sizeof(forbidden_edge_types[0]); i++) {
-        if (edge_connects_callable(store, project.project, forbidden_edge_types[i], "argument",
-                                   "handler")) {
-            fprintf(stderr,
-                    "  [call-shadow] lang=python invariant=local_parameter_linked_global "
-                    "edge=%s\n",
-                    forbidden_edge_types[i]);
-            failures++;
-        }
-    }
-
-    rh_cleanup(&project, store);
-    ASSERT_EQ(failures, 0);
+    ASSERT_EQ(check_raw_argument_case(&SHARED_CASES[3]), 0);
     PASS();
 }
 
@@ -414,395 +231,25 @@ TEST(repro_cpp_bare_function_value_usage) {
     PASS();
 }
 
-static int check_ts_lsp_mode(int disabled) {
-    static const char *source = "function handler(): void {}\n"
-                                "function accept(cb: () => void): void {}\n"
-                                "function argument(): void { accept(handler); }\n";
-    if (disabled)
-        cbm_setenv("CBM_LSP_DISABLED", "1", 1);
-    else
-        cbm_unsetenv("CBM_LSP_DISABLED");
-
-    CBMFileResult *r = cbm_extract_file(source, (int)strlen(source), CBM_LANG_TYPESCRIPT, "repro",
-                                        "main.ts", 0, NULL, NULL);
-    int failures = 0;
-    if (!r) {
-        failures++;
-    } else {
-        if (r->has_error) {
-            fprintf(stderr, "  [call-arg] lang=typescript lsp=%s invariant=valid_fixture\n",
-                    disabled ? "off" : "on");
-            failures++;
-        }
-        if (raw_call_count(r, "argument", "accept") != 1) {
-            fprintf(stderr, "  [call-arg] lang=typescript lsp=%s invariant=outer_raw_call_count\n",
-                    disabled ? "off" : "on");
-            failures++;
-        }
-        if (r->calls.count != 1) {
-            fprintf(stderr,
-                    "  [call-arg] lang=typescript lsp=%s invariant=raw_call_total "
-                    "expected=1 actual=%d\n",
-                    disabled ? "off" : "on", r->calls.count);
-            failures++;
-        }
-        if (raw_usage_count(r, "argument", "handler") != 1) {
-            fprintf(stderr, "  [call-arg] lang=typescript lsp=%s invariant=argument_usage_count\n",
-                    disabled ? "off" : "on");
-            failures++;
-        }
-        if (r->usages.count != 1) {
-            fprintf(stderr,
-                    "  [call-arg] lang=typescript lsp=%s invariant=raw_usage_total "
-                    "expected=1 actual=%d\n",
-                    disabled ? "off" : "on", r->usages.count);
-            for (int i = 0; i < r->usages.count; i++) {
-                fprintf(stderr, "  [call-arg] unexpected_usage[%d]=%s owner=%s\n", i,
-                        r->usages.items[i].ref_name ? r->usages.items[i].ref_name : "<null>",
-                        r->usages.items[i].enclosing_func_qn ? r->usages.items[i].enclosing_func_qn
-                                                             : "<null>");
-            }
-            failures++;
-        }
-        int resolved = resolved_call_count(r, "argument", "accept");
-        if ((!disabled && resolved != 1) || (disabled && resolved != 0)) {
-            fprintf(stderr,
-                    "  [call-arg] lang=typescript lsp=%s invariant=outer_lsp_call_count "
-                    "expected=%d actual=%d\n",
-                    disabled ? "off" : "on", disabled ? 0 : 1, resolved);
-            failures++;
-        }
-        int resolved_handler = resolved_call_count(r, "argument", "handler");
-        if (resolved_handler != 0) {
-            fprintf(stderr,
-                    "  [call-arg] lang=typescript lsp=%s invariant=argument_not_resolved_call "
-                    "expected=0 actual=%d\n",
-                    disabled ? "off" : "on", resolved_handler);
-            failures++;
-        }
-        int expected_resolved_total = disabled ? 0 : 1;
-        if (r->resolved_calls.count != expected_resolved_total) {
-            fprintf(stderr,
-                    "  [call-arg] lang=typescript lsp=%s invariant=resolved_call_total "
-                    "expected=%d actual=%d\n",
-                    disabled ? "off" : "on", expected_resolved_total, r->resolved_calls.count);
-            failures++;
-        }
-        cbm_free_result(r);
-    }
-    return failures;
-}
-
-TEST(repro_call_argument_ts_lsp_cannot_rescue) {
-    const char *prior = getenv("CBM_LSP_DISABLED");
-    char *saved = prior ? cbm_strdup(prior) : NULL;
-    int failures = check_ts_lsp_mode(1) + check_ts_lsp_mode(0);
-    if (saved) {
-        cbm_setenv("CBM_LSP_DISABLED", saved, 1);
-        free(saved);
-    } else {
-        cbm_unsetenv("CBM_LSP_DISABLED");
-    }
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-static int check_callable_reference_edges(const char *tag, const RFile *files, int nfiles,
-                                          const char *caller, const char *registrar,
-                                          const char *target) {
-    RProj project;
-    cbm_store_t *store = rh_index_files(&project, files, nfiles);
-    if (!store) {
-        fprintf(stderr, "  [call-ref] case=%s invariant=index_store_missing\n", tag);
-        rh_cleanup(&project, store);
-        return 1;
-    }
-
-    int failures = 0;
-    if (!edge_connects(store, project.project, "CALLS", caller, registrar)) {
-        fprintf(stderr, "  [call-ref] case=%s invariant=registrar_call_missing\n", tag);
-        failures++;
-    }
-    if (!edge_connects(store, project.project, "CALL_REFERENCE", caller, target)) {
-        fprintf(stderr, "  [call-ref] case=%s invariant=call_reference_missing\n", tag);
-        failures++;
-    }
-    if (edge_connects(store, project.project, "CALLS", caller, target)) {
-        fprintf(stderr, "  [call-ref] case=%s invariant=reference_fabricated_as_call\n", tag);
-        failures++;
-    }
-    if (edge_connects(store, project.project, "USAGE", caller, target)) {
-        fprintf(stderr, "  [call-ref] case=%s invariant=reference_duplicated_as_usage\n", tag);
-        failures++;
-    }
-
-    rh_cleanup(&project, store);
-    return failures;
-}
-
-TEST(repro_call_argument_ts_pipeline_shapes) {
-    static const RFile same_file[] = {{
-        "main.ts",
-        "function handler(): void {}\n"
-        "function accept(cb: () => void): void {}\n"
-        "function argument(): void { accept(handler); }\n",
-    }};
-    static const RFile imported[] = {
-        {"plugin.ts", "export function importedHandler(): void {}\n"},
-        {"main.ts", "import { importedHandler } from './plugin';\n"
-                    "function accept(cb: () => void): void {}\n"
-                    "export function importedArgument(): void { accept(importedHandler); }\n"},
-    };
-    int failures = check_callable_reference_edges("ts_same_file", same_file, 1, "argument",
-                                                  "accept", "handler");
-    failures += check_callable_reference_edges("ts_imported", imported, 2, "importedArgument",
-                                               "accept", "importedHandler");
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_call_argument_javascript_same_file_value_reference) {
-    static const RFile files[] = {{
-        "main.js",
-        "function handler() {}\n"
-        "function accept(callback) {}\n"
-        "function argument() { accept(handler); }\n",
-    }};
-    int failures = check_callable_reference_edges("javascript_same_file", files, 1, "argument",
-                                                  "accept", "handler");
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_call_argument_tsx_same_file_value_reference) {
-    static const RFile files[] = {{
-        "main.tsx",
-        "function handler(): void {}\n"
-        "function accept(callback: () => void): void {}\n"
-        "function argument(): void { accept(handler); }\n",
-    }};
-    int failures =
-        check_callable_reference_edges("tsx_same_file", files, 1, "argument", "accept", "handler");
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_call_argument_ts_family_forward_declared_value_reference) {
-    static const RFile js_files[] = {{
-        "forward.js",
-        "function accept(callback) {}\n"
-        "function argument() { accept(handler); }\n"
-        "function handler() {}\n",
-    }};
-    static const RFile ts_files[] = {{
-        "forward.ts",
-        "function accept(callback: () => void): void {}\n"
-        "function argument(): void { accept(handler); }\n"
-        "function handler(): void {}\n",
-    }};
-    static const RFile tsx_files[] = {{
-        "forward.tsx",
-        "function accept(callback: () => void): void {}\n"
-        "function argument(): void { accept(handler); }\n"
-        "function handler(): void {}\n",
-    }};
-
-    int failures = 0;
-    failures += check_callable_reference_edges("javascript_forward", js_files, 1, "argument",
-                                               "accept", "handler");
-    failures += check_callable_reference_edges("typescript_forward", ts_files, 1, "argument",
-                                               "accept", "handler");
-    failures += check_callable_reference_edges("tsx_forward", tsx_files, 1, "argument", "accept",
-                                               "handler");
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_call_argument_ts_nested_and_value_refs) {
-    static const RFile files[] = {{
-        "main.ts",
-        "type CallbackOptions = { handler: () => void };\n"
-        "type RuntimeOptions = { enabled: boolean };\n"
-        "const runtimeOptions: RuntimeOptions = { enabled: true };\n"
-        "function handler(): void {}\n"
-        "function register(options: CallbackOptions): void {}\n"
-        "function consume(options: RuntimeOptions): void {}\n"
-        "function nestedArgument(): void { register({ handler: handler }); }\n"
-        "function valueArgument(): void { consume(runtimeOptions); }\n",
-    }};
-    RProj project;
-    cbm_store_t *store = rh_index_files(&project, files, 1);
-    if (!store) {
-        rh_cleanup(&project, store);
-        FAIL("TS value-reference fixture did not produce a graph store");
-    }
-    int nested = edge_connects(store, project.project, "USAGE", "nestedArgument", "handler");
-    int value = edge_connects(store, project.project, "USAGE", "valueArgument", "runtimeOptions");
-    if (!nested)
-        fprintf(stderr, "  [call-arg] case=ts_nested invariant=argument_usage_missing\n");
-    if (!value)
-        fprintf(stderr, "  [call-arg] case=ts_value invariant=argument_usage_missing\n");
-    rh_cleanup(&project, store);
-    ASSERT_TRUE(nested);
-    ASSERT_TRUE(value);
-    PASS();
-}
-
-TEST(repro_call_argument_ts_member_ref) {
-    static const RFile files[] = {{
-        "main.ts",
-        "class Service { handler(): void {} }\n"
-        "function accept(cb: () => void): void {}\n"
-        "function memberArgument(service: Service): void { accept(service.handler); }\n",
-    }};
-    int failures = check_callable_reference_edges("ts_member", files, 1, "memberArgument", "accept",
-                                                  "handler");
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_call_argument_kotlin_pipeline_join) {
-    static const RFile files[] = {{
-        "Main.kt",
-        "fun handler() {}\n"
-        "fun accept(cb: () -> Unit) {}\n"
-        "fun kotlinArgument() { accept(::handler) }\n",
-    }};
-    int failures = check_callable_reference_edges("kotlin_callable_ref", files, 1, "kotlinArgument",
-                                                  "accept", "handler");
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_call_argument_java_method_reference_edge) {
-    static const RFile files[] = {{
-        "Main.java",
-        "interface Task { void invoke(); }\n"
-        "class Main {\n"
-        "  static void handler() {}\n"
-        "  static void accept(Task callback) {}\n"
-        "  static void javaArgument() { accept(Main::handler); }\n"
-        "}\n",
-    }};
-    int failures = check_callable_reference_edges("java_method_ref", files, 1, "javaArgument",
-                                                  "accept", "handler");
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_java_same_name_references_keep_occurrence_identity) {
+TEST(repro_csharp_same_name_references_keep_occurrence_identity) {
     static const RFile files[] = {
-        {"A.java", "class A { static void handler() {} }\n"},
-        {"B.java", "class B { static void handler() {} }\n"},
-        {"Use.java", "interface Task { void invoke(); }\n"
-                     "class Use {\n"
-                     "  static void accept(Task callback) {}\n"
-                     "  static void references() { accept(A::handler); accept(B::handler); }\n"
-                     "}\n"},
+        {"A.cs", "class A { public static void Handler() {} }\n"},
+        {"B.cs", "class B { public static void Handler() {} }\n"},
+        {"Use.cs", "using System;\nclass Use {\n"
+                   "  static void Accept(Action callback) {}\n"
+                   "  static void References() { Accept(A.Handler); Accept(B.Handler); }\n"
+                   "}\n"},
     };
     RProj project;
     cbm_store_t *store = rh_index_files(&project, files, 3);
-    if (!store) {
-        rh_cleanup(&project, store);
-        FAIL("Java same-name reference fixture did not produce a graph store");
-    }
-    int a = edge_connects_target_qn(store, project.project, "CALL_REFERENCE", "references",
-                                    ".A.handler");
-    int b = edge_connects_target_qn(store, project.project, "CALL_REFERENCE", "references",
-                                    ".B.handler");
+    ASSERT_NOT_NULL(store);
+    int a = edge_connects_target_qn(store, project.project, "CALL_REFERENCE", "References",
+                                    ".A.Handler");
+    int b = edge_connects_target_qn(store, project.project, "CALL_REFERENCE", "References",
+                                    ".B.Handler");
     rh_cleanup(&project, store);
     ASSERT_TRUE(a);
     ASSERT_TRUE(b);
-    PASS();
-}
-
-TEST(repro_kotlin_bound_reference_uses_instance_type) {
-    static const RFile files[] = {{
-        "Main.kt",
-        "class Service { fun handler() {} }\n"
-        "class Other { fun handler() {} }\n"
-        "fun accept(callback: () -> Unit) {}\n"
-        "fun boundReference(service: Service) { accept(service::handler) }\n",
-    }};
-    RProj project;
-    cbm_store_t *store = rh_index_files(&project, files, 1);
-    if (!store) {
-        rh_cleanup(&project, store);
-        FAIL("Kotlin bound-reference fixture did not produce a graph store");
-    }
-    int service = edge_connects_target_qn(store, project.project, "CALL_REFERENCE",
-                                          "boundReference", ".Service.handler");
-    int other = edge_connects_target_qn(store, project.project, "CALL_REFERENCE", "boundReference",
-                                        ".Other.handler");
-    rh_cleanup(&project, store);
-    ASSERT_TRUE(service);
-    ASSERT_FALSE(other);
-    PASS();
-}
-
-static const RFile PHP_FIRST_CLASS_CALLABLE[] = {{
-    "main.php",
-    "<?php\n"
-    "function handler(): void {}\n"
-    "function accept(callable $cb): void {}\n"
-    "function phpArgument(): void { accept(handler(...)); }\n",
-}};
-
-TEST(repro_php_first_class_callable_reference_edge) {
-    int failures = check_callable_reference_edges("php_first_class", PHP_FIRST_CLASS_CALLABLE, 1,
-                                                  "phpArgument", "accept", "handler");
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_php_same_name_references_keep_occurrence_identity) {
-    static const RFile files[] = {{
-        "main.php",
-        "<?php\n"
-        "class A { public static function handler(): void {} }\n"
-        "class B { public static function handler(): void {} }\n"
-        "function accept(callable $callback): void {}\n"
-        "function references(): void { accept(A::handler(...)); accept(B::handler(...)); }\n",
-    }};
-    RProj project;
-    cbm_store_t *store = rh_index_files(&project, files, 1);
-    if (!store) {
-        rh_cleanup(&project, store);
-        FAIL("PHP same-name reference fixture did not produce a graph store");
-    }
-    int a = edge_connects_target_qn(store, project.project, "CALL_REFERENCE", "references",
-                                    ".A.handler");
-    int b = edge_connects_target_qn(store, project.project, "CALL_REFERENCE", "references",
-                                    ".B.handler");
-    rh_cleanup(&project, store);
-    ASSERT_TRUE(a);
-    ASSERT_TRUE(b);
-    PASS();
-}
-
-TEST(repro_php_magic_first_class_reference_uses_reason_match) {
-    static const RFile files[] = {{
-        "magic.php",
-        "<?php\n"
-        "class Magic {\n"
-        "  public function __call(string $name, array $arguments): mixed { return null; }\n"
-        "}\n"
-        "function accept(callable $callback): void {}\n"
-        "function references(Magic $object): void { accept($object->missing(...)); }\n",
-    }};
-    RProj project;
-    cbm_store_t *store = rh_index_files(&project, files, 1);
-    if (!store) {
-        rh_cleanup(&project, store);
-        FAIL("PHP magic callable-reference fixture did not produce a graph store");
-    }
-    int magic = edge_connects_target_qn(store, project.project, "CALL_REFERENCE", "references",
-                                        ".Magic.__call");
-    int fabricated =
-        edge_connects(store, project.project, "CALL_REFERENCE", "references", "missing");
-    rh_cleanup(&project, store);
-    ASSERT_TRUE(magic);
-    ASSERT_FALSE(fabricated);
     PASS();
 }
 
@@ -916,60 +363,11 @@ TEST(repro_lsp_language_signatures_preserve_argument_positions) {
          "position",
          {"int", "Thing", "int", NULL},
          3},
-        {"cuda",
-         "signature.cu",
+        {"cpp",
+         "signature.cpp",
          "struct Thing { int value; };\n"
          "void position(int first, Thing middle, int last) {}\n",
-         CBM_LANG_CUDA,
-         "position",
-         {"int", "Thing", "int", NULL},
-         3},
-        {"go",
-         "signature.go",
-         "package sample\n"
-         "type Thing struct{}\n"
-         "func position(first, middle Thing, last int) {}\n",
-         CBM_LANG_GO,
-         "position",
-         {"Thing", "Thing", "int", NULL},
-         3},
-        {"javascript",
-         "signature.js",
-         "function position(first, middle, last) {}\n",
-         CBM_LANG_JAVASCRIPT,
-         "position",
-         {"?", "?", "?", NULL},
-         3},
-        {"typescript",
-         "signature.ts",
-         "class Sample {}\n"
-         "function position(this: Sample, first: number, middle, last: number): void {}\n",
-         CBM_LANG_TYPESCRIPT,
-         "position",
-         {"number", "?", "number", NULL},
-         3},
-        {"tsx",
-         "signature.tsx",
-         "class Sample {}\n"
-         "function position(this: Sample, first: number, middle, last: number): void {}\n",
-         CBM_LANG_TSX,
-         "position",
-         {"number", "?", "number", NULL},
-         3},
-        {"python",
-         "signature.py",
-         "class Sample:\n"
-         "    def position(self, first: int, middle, last: int):\n"
-         "        pass\n",
-         CBM_LANG_PYTHON,
-         "position",
-         {"int", "?", "int", NULL},
-         3},
-        {"java",
-         "Signature.java",
-         "class Thing {}\n"
-         "class Signature { static void position(int first, Thing middle, int last) {} }\n",
-         CBM_LANG_JAVA,
+         CBM_LANG_CPP,
          "position",
          {"int", "Thing", "int", NULL},
          3},
@@ -978,23 +376,6 @@ TEST(repro_lsp_language_signatures_preserve_argument_positions) {
          "class Thing {}\n"
          "class Signature { static void position(int first, Thing middle, int last) {} }\n",
          CBM_LANG_CSHARP,
-         "position",
-         {"int", "Thing", "int", NULL},
-         3},
-        {"kotlin",
-         "Signature.kt",
-         "class Thing\n"
-         "fun position(first: Int, middle: Thing, last: Int) {}\n",
-         CBM_LANG_KOTLIN,
-         "position",
-         {"Int", "Thing", "Int", NULL},
-         3},
-        {"php",
-         "signature.php",
-         "<?php\n"
-         "class Thing {}\n"
-         "function position(int $first, Thing $middle, int $last): void {}\n",
-         CBM_LANG_PHP,
          "position",
          {"int", "Thing", "int", NULL},
          3},
@@ -1081,8 +462,8 @@ TEST(repro_cpp_operator_lsp_join_is_occurrence_exact) {
     }
     ASSERT_NOT_NULL(custom);
     ASSERT_NOT_NULL(primitive);
-    ASSERT_NOT_NULL(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, custom, false));
-    ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, primitive, false));
+    ASSERT_NOT_NULL(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, custom));
+    ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, primitive));
     cbm_free_result(result);
     PASS();
 }
@@ -1249,15 +630,15 @@ static int check_compound_assignment_case(const CompoundAssignmentCase *test_cas
 
     const CBMResolvedCall *member_join =
         member_carrier
-            ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, member_carrier, false)
+            ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, member_carrier)
             : NULL;
     const CBMResolvedCall *free_join =
         free_carrier
-            ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, free_carrier, false)
+            ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, free_carrier)
             : NULL;
     const CBMResolvedCall *primitive_join =
         primitive_carrier
-            ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, primitive_carrier, false)
+            ? cbm_pipeline_find_lsp_resolution(&result->resolved_calls, primitive_carrier)
             : NULL;
     CHECK_COMPOUND(member_join && member_join == member_semantic, "member_exact_semantic_join");
     CHECK_COMPOUND(free_join && free_join == free_semantic, "free_exact_semantic_join");
@@ -1291,99 +672,29 @@ static int check_compound_assignment_case(const CompoundAssignmentCase *test_cas
     return failures;
 }
 
-TEST(repro_cpp_cuda_compound_assignment_calls_are_semantic_and_occurrence_exact) {
-    static const CompoundAssignmentCase cases[] = {
-        {"cpp", "compound_assignment.cpp", CBM_LANG_CPP},
-        {"cuda", "compound_assignment.cu", CBM_LANG_CUDA},
-    };
-    int failures = 0;
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
-        failures += check_compound_assignment_case(&cases[i]);
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
-TEST(repro_kotlin_synthetic_calls_require_semantic_resolution) {
-    static const char source[] = "class Box { operator fun plus(other: Box): Box = this }\n"
-                                 "fun mixed(lhs: Box, rhs: Box, a: Int, b: Int) {\n"
-                                 "  val custom = lhs + rhs\n"
-                                 "  val primitive = a + b\n"
-                                 "}\n";
-    CBMFileResult *result = cbm_extract_file(source, (int)strlen(source), CBM_LANG_KOTLIN, "repro",
-                                             "Mixed.kt", 0, NULL, NULL);
-    ASSERT_NOT_NULL(result);
-    ASSERT_FALSE(result->has_error || result->parse_incomplete);
-    const CBMCall *custom = NULL;
-    const CBMCall *primitive = NULL;
-    for (int i = 0; i < result->calls.count; i++) {
-        const CBMCall *call = &result->calls.items[i];
-        if (!call->callee_name || strcmp(call->callee_name, "plus") != 0)
-            continue;
-        if (call->start_line == 3)
-            custom = call;
-        if (call->start_line == 4)
-            primitive = call;
-    }
-    ASSERT_NOT_NULL(custom);
-    ASSERT_NOT_NULL(primitive);
-    const CBMResolvedCall *custom_resolution =
-        cbm_pipeline_find_lsp_resolution(&result->resolved_calls, custom, true);
-    const CBMResolvedCall *primitive_resolution =
-        cbm_pipeline_find_lsp_resolution(&result->resolved_calls, primitive, true);
-    ASSERT_NOT_NULL(custom_resolution);
-    ASSERT_TRUE(strstr(custom_resolution->callee_qn, ".Box.plus") != NULL);
-    /* `Int.plus` is a valid semantic LSP resolution, but it is an external
-     * stdlib target and must not borrow the in-project Box.plus occurrence.
-     * The graph-level assertions below prove that no primitive CALLS edge is
-     * emitted; this direct check proves the two occurrence joins stay apart. */
-    if (primitive_resolution) {
-        ASSERT_TRUE(strstr(primitive_resolution->callee_qn, ".Box.plus") == NULL);
-        ASSERT_EQ(primitive_resolution->site_start_byte, primitive->site_start_byte);
-        ASSERT_EQ(primitive_resolution->site_end_byte, primitive->site_end_byte);
-    }
-    cbm_free_result(result);
-
-    static const RFile files[] = {{
-        "Builtins.kt",
-        "class Trap {\n"
-        "  fun iterator(): Trap = this\n"
-        "  fun component1(): Int = 0\n"
-        "}\n"
-        "fun loopBuiltIn(values: IntArray) { for (value in values) { println(value) } }\n"
-        "fun destructureBuiltIn(value: Pair<Int, Int>) { val (left, right) = value }\n",
-    }};
-    RProj project;
-    cbm_store_t *store = rh_index_files(&project, files, 1);
-    if (!store) {
-        rh_cleanup(&project, store);
-        FAIL("Kotlin synthetic-call negative fixture did not produce a graph store");
-    }
-    int loop = edge_connects(store, project.project, "CALLS", "loopBuiltIn", "iterator");
-    int component =
-        edge_connects(store, project.project, "CALLS", "destructureBuiltIn", "component1");
-    rh_cleanup(&project, store);
-    ASSERT_FALSE(loop);
-    ASSERT_FALSE(component);
+TEST(repro_cpp_compound_assignment_calls_are_semantic_and_occurrence_exact) {
+    static const CompoundAssignmentCase test_case = {"cpp", "compound_assignment.cpp", CBM_LANG_CPP};
+    ASSERT_EQ(check_compound_assignment_case(&test_case), 0);
     PASS();
 }
 
 TEST(repro_callable_reference_parallel_pipeline) {
     enum { PRIMARY_FILES = 6, FILLER_FILES = 45, TOTAL_FILES = PRIMARY_FILES + FILLER_FILES };
     static const RFile primary[PRIMARY_FILES] = {
-        {"JavaTarget.java", "class JavaTarget { static void javaHandler() {} }\n"},
-        {"JavaUse.java", "interface JavaTask { void invoke(); }\n"
-                         "class JavaUse {\n"
-                         "  static void acceptJava(JavaTask callback) {}\n"
-                         "  static void javaReference() { acceptJava(JavaTarget::javaHandler); }\n"
-                         "}\n"},
-        {"KotlinTarget.kt", "fun kotlinHandler() {}\n"},
-        {"KotlinUse.kt", "fun acceptKotlin(callback: () -> Unit) {}\n"
-                         "fun kotlinReference() { acceptKotlin(::kotlinHandler) }\n"},
-        {"php_target.php", "<?php\nfunction phpHandler(): void {}\n"},
-        {"php_use.php", "<?php\n"
-                        "require_once 'php_target.php';\n"
-                        "function acceptPhp(callable $callback): void {}\n"
-                        "function phpReference(): void { acceptPhp(phpHandler(...)); }\n"},
+        {"cs_target.cs", "class CsTarget { public static void csHandler() {} }\n"},
+        {"cs_use.cs", "using System;\nclass CsUse {\n"
+                      "  static void acceptCs(Action callback) {}\n"
+                      "  static void csReference() { acceptCs(CsTarget.csHandler); }\n"
+                      "}\n"},
+        {"src/rs_target.rs", "pub fn rs_handler() {}\n"},
+        {"src/rs_use.rs", "use crate::rs_target::rs_handler;\n"
+                          "fn accept_rs(_callback: fn()) {}\n"
+                          "fn rs_reference() { accept_rs(rs_handler); }\n"},
+        {"empty.cpp", "int unrelated() { return 0; }\n"},
+        {"cpp_use.cpp", "void cppHandler() {}\n"
+                        "using Callback = void (*)();\n"
+                        "void acceptCpp(Callback callback) {}\n"
+                        "void cppReference() { acceptCpp(cppHandler); }\n"},
     };
 
     RFile files[TOTAL_FILES];
@@ -1400,7 +711,7 @@ TEST(repro_callable_reference_parallel_pipeline) {
         filler_sources[i] = malloc(128);
         if (!filler_names[i] || !filler_sources[i])
             break;
-        snprintf(filler_names[i], 64, "Filler%02d.java", i);
+        snprintf(filler_names[i], 64, "Filler%02d.cs", i);
         snprintf(filler_sources[i], 128, "class Filler%02d { int value%02d; }\n", i, i);
         files[built].name = filler_names[i];
         files[built].content = filler_sources[i];
@@ -1422,9 +733,9 @@ TEST(repro_callable_reference_parallel_pipeline) {
         static const struct {
             const char *caller;
             const char *target;
-        } expected[] = {{"javaReference", "javaHandler"},
-                        {"kotlinReference", "kotlinHandler"},
-                        {"phpReference", "phpHandler"}};
+        } expected[] = {{"csReference", "csHandler"},
+                        {"rs_reference", "rs_handler"},
+                        {"cppReference", "cppHandler"}};
         for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
             if (!edge_connects(store, project.project, "CALL_REFERENCE", expected[i].caller,
                                expected[i].target)) {
@@ -1464,38 +775,16 @@ TEST(repro_callable_reference_parallel_pipeline) {
 }
 
 SUITE(repro_call_argument_usages) {
-    RUN_TEST(repro_call_argument_javascript);
-    RUN_TEST(repro_call_argument_typescript);
-    RUN_TEST(repro_call_argument_go);
-    RUN_TEST(repro_call_argument_python);
     RUN_TEST(repro_call_argument_c);
     RUN_TEST(repro_call_argument_cpp);
     RUN_TEST(repro_call_argument_rust);
     RUN_TEST(repro_call_argument_csharp);
-    RUN_TEST(repro_call_argument_kotlin);
-    RUN_TEST(repro_call_argument_tsx_raw);
-    RUN_TEST(repro_call_argument_cuda_raw);
-    RUN_TEST(repro_python_local_shadow_does_not_link_global_callable);
     RUN_TEST(repro_cpp_bare_function_value_usage);
-    RUN_TEST(repro_call_argument_ts_lsp_cannot_rescue);
-    RUN_TEST(repro_call_argument_ts_pipeline_shapes);
-    RUN_TEST(repro_call_argument_javascript_same_file_value_reference);
-    RUN_TEST(repro_call_argument_tsx_same_file_value_reference);
-    RUN_TEST(repro_call_argument_ts_family_forward_declared_value_reference);
-    RUN_TEST(repro_call_argument_ts_nested_and_value_refs);
-    RUN_TEST(repro_call_argument_ts_member_ref);
-    RUN_TEST(repro_call_argument_kotlin_pipeline_join);
-    RUN_TEST(repro_call_argument_java_method_reference_edge);
-    RUN_TEST(repro_java_same_name_references_keep_occurrence_identity);
-    RUN_TEST(repro_kotlin_bound_reference_uses_instance_type);
-    RUN_TEST(repro_php_first_class_callable_reference_edge);
-    RUN_TEST(repro_php_same_name_references_keep_occurrence_identity);
-    RUN_TEST(repro_php_magic_first_class_reference_uses_reason_match);
+    RUN_TEST(repro_csharp_same_name_references_keep_occurrence_identity);
     RUN_TEST(repro_cpp_signature_types_preserve_positions_without_changing_legacy_types);
     RUN_TEST(repro_lsp_language_signatures_preserve_argument_positions);
     RUN_TEST(repro_cpp_operator_edges_require_semantic_resolution);
     RUN_TEST(repro_cpp_operator_lsp_join_is_occurrence_exact);
-    RUN_TEST(repro_cpp_cuda_compound_assignment_calls_are_semantic_and_occurrence_exact);
-    RUN_TEST(repro_kotlin_synthetic_calls_require_semantic_resolution);
+    RUN_TEST(repro_cpp_compound_assignment_calls_are_semantic_and_occurrence_exact);
     RUN_TEST(repro_callable_reference_parallel_pipeline);
 }

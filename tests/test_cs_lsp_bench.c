@@ -1,37 +1,13 @@
 /*
- * test_cs_lsp_bench.c — parity-tracking benchmark for cs_lsp.
- *
- * The fixture is a synthetic but representative ~260-line C# file that
- * exercises the parity features cs_lsp implements:
- *   - using / using static / using alias / global using
- *   - file-scoped namespace
- *   - class / record / interface / struct / enum
- *   - inheritance + interface implementation
- *   - generics: List<T>, Dictionary<K,V>, generic methods
- *   - async / await with Task<T> / ValueTask<T> unwrap
- *   - LINQ method syntax (Where / Select / First / Count / ToList ...)
- *   - properties (auto + expression-bodied), fields, indexers
- *   - primary constructors (records + C# 12 classes)
- *   - method chaining via return-type propagation
- *   - this / base dispatch
- *   - var inference, foreach element typing
- *   - common BCL stdlib calls (Console, string, StringBuilder, Math)
- *
- * This is NOT a Roslyn parity proof — it measures the resolution rate
- * (resolved_calls vs textual calls) on idiomatic code, which is the
- * subset cs_lsp targets. See the honest scope notes in cs_lsp.c.
- *
- * Reports: total textual calls, resolved calls (raw), high-confidence
- * resolutions (>= 0.90), and the resolution ratio. Asserts a floor of
- * 45% under sanitizers (idiomatic-code production expectation is higher;
- * the gap is dominated by ctor-synthetic 0.50 markers and BCL long tail).
+ * test_cs_lsp_bench.c — Resolution rate of the C# engine on an ordinary source file:
+ * usings, records, interfaces, inheritance, generics, async, LINQ, method chains and
+ * common library calls. At least 45% of the calls must resolve, within a time budget.
  */
 #include "test_framework.h"
 #include "cbm.h"
-#include "foundation/sanitized.h"
+#include "foundation/platform.h"
 #include "lsp/cs_lsp.h"
 #include <stdlib.h>
-#include <time.h>
 
 static const char *bench_source =
     "global using System;\n"
@@ -181,27 +157,15 @@ static const char *bench_source =
     "    }\n"
     "}\n";
 
-static double elapsed_ms(struct timespec t0, struct timespec t1) {
-    double s = (double)(t1.tv_sec - t0.tv_sec);
-    double ns = (double)(t1.tv_nsec - t0.tv_nsec);
-    return s * 1000.0 + ns / 1000000.0;
-}
-
 TEST(cslsp_bench_resolution_ratio) {
-    /* Perf benchmark: time-budgeted. Under ASan+UBSan the budget is scaled
-     * (see the sanitizer-aware time-budget assert below); the benchmark always
-     * runs so regressions surface in every configuration. */
     int slen = (int)strlen(bench_source);
 
-    struct timespec t0;
-    struct timespec t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    uint64_t start = cbm_now_ns();
     CBMFileResult *r = cbm_extract_file(bench_source, slen, CBM_LANG_CSHARP,
                                         "test", "bench.cs", 0, NULL, NULL);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms = (double)(cbm_now_ns() - start) / 1000000.0;
     ASSERT_NOT_NULL(r);
 
-    double ms = elapsed_ms(t0, t1);
     int calls = r->calls.count;
     int resolved = r->resolved_calls.count;
     int high_conf = 0;
@@ -223,29 +187,11 @@ TEST(cslsp_bench_resolution_ratio) {
     /* Free the result BEFORE asserting so a budget miss doesn't leak. */
     cbm_free_result(r);
 
-    ASSERT_GTE(calls, 1);
-    ASSERT_GTE(resolved, 1);
-
-    /* Floor at 45% under sanitizers. The gap to 100% is dominated by:
-     *  - ctor-synthetic 0.50 markers (counted as resolved but low-conf)
-     *  - BCL long-tail calls not in the curated stdlib
-     *  - LINQ lambda-body inference (out of scope, documented)
-     * This benchmark exists to track regressions, not to claim Roslyn
-     * parity. */
-    if (calls >= 20) {
-        ASSERT_GTE(resolved * 100, calls * 45);
-    }
-
-    /* Time budget. Instrumentation slows the parse ~5-10×, so scale the budget
-     * when a sanitizer is active. Native: 200 ms for a ~260-line fixture;
-     * sanitized: 2000 ms. The condition used to name ASan specifically, which
-     * left the TSan and MSan lanes measuring an instrumented parse against the
-     * native 200 ms. */
-#if CBM_SANITIZED
-    ASSERT(ms < 2000.0);
-#else
+    /* Constructors without an indexed target, library calls and calls inside LINQ
+     * lambdas stay below full resolution. */
+    ASSERT_GTE(calls, 20);
+    ASSERT_GTE(resolved * 100, calls * 45);
     ASSERT(ms < 200.0);
-#endif
     PASS();
 }
 

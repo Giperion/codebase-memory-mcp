@@ -1,7 +1,6 @@
 /*
- * repro_invariant_lib.h — Shared helpers for the all-grammar / all-LSP invariant
- * suite. Every per-language and per-LSP-pass invariant file includes this so the
- * assertions are uniform and the failure messages are diagnostic.
+ * repro_invariant_lib.h — Shared helpers of the per-language and per-strategy
+ * invariant tests.
  *
  * Two harness tiers:
  *   - single-file extraction:  inv_rx() / the inv_extract_* checks (cbm_extract_file)
@@ -25,8 +24,7 @@ static inline CBMFileResult *inv_rx(const char *src, CBMLanguage lang, const cha
 }
 
 /* INV(extract-clean): extraction returns non-NULL and does not set has_error on
- * valid input (a parser crash/abort would not return at all → subprocess-isolate
- * crash-prone inputs with rh_extract_crashes instead). */
+ * valid input. */
 static inline int inv_extract_clean(const char *src, CBMLanguage lang, const char *file) {
     CBMFileResult *r = inv_rx(src, lang, file);
     if (!r)

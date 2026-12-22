@@ -483,7 +483,6 @@ TEST(arena_lazy_opens_on_first_alloc_only) {
     ASSERT_EQ(a.nblocks, 1);
     ASSERT_EQ(a.block_sizes[0], 4096);
     ASSERT_EQ(a.used, 104);
-    ASSERT_EQ(a.waste_grows, 0); /* the opening block is not a growth */
 
     void *q = cbm_arena_alloc(&a, 4000); /* does not fit the rest: one doubled block */
     ASSERT_NOT_NULL(q);

@@ -29,6 +29,7 @@ struct Memory {
     std::map<std::pair<uint32_t, uint32_t>, const cbm_ref_symbol_t *> members; // by number and class
     std::vector<cbm_ref_target_t> targets;
     std::vector<cbm_ref_hit_t> hits;
+    std::vector<cbm_ref_reason_t> reasons;
     std::string reason;
 };
 
@@ -50,11 +51,15 @@ class Question {
     Question(cbm_refs_t *refs, const cbm_ref_query_t *query, cbm_ref_result_t *out)
         : ix(refs->index), engine(*refs->engine), query(query), out(out), memory(new Memory) {
         out->memory = memory;
+        engine.begin_question();
         find_files(query->path_prefix, limits.first_file, limits.end_file);
         limits.uses = query->uses ? query->uses | 1u << CBM_REF_UNKNOWN : ~0u;
         limits.keep_unresolved = !query->no_unresolved;
-        limits.stop_at = query->time_limit_ms > 0 ? GetTickCount64() + ULONGLONG(query->time_limit_ms) : 0;
+        limits.stop_at = query->time_limit_ms > 0 ? Limits::now() + query->time_limit_ms : 0;
         limits.cancelled = query->cancelled;
+        if (query->memory_limit_mb) {
+            limits.most_memory = size_t(std::max(query->memory_limit_mb, 0)) << 20;
+        }
         find_targets();
     }
     void uses(bool calls_only);
@@ -73,6 +78,7 @@ class Question {
     std::vector<Target> targets;
     uint64_t limited = 0, signs = 0, changed = 0; // places
     uint64_t unknown_aliases = 0, operators = 0;
+    uint64_t why[WHY_COUNT] = {};
     bool stopped = false, bases_unsure = false, aliases_left = false;
 
     void find_targets();
@@ -166,6 +172,10 @@ void Question::find_targets() {
     if (engine.classes_without && !targets.empty()) {
         incomplete("another class of this name has no such operator in the sources: a macro may write it");
     }
+    if (query->only_target > 0) {
+        size_t number = size_t(query->only_target) - 1;
+        targets = number < targets.size() ? std::vector<Target>{targets[number]} : std::vector<Target>();
+    }
     for (const Target &t : targets) {
         bases_unsure |= !t.sure;
         uint32_t best = t.symbols[0];
@@ -196,13 +206,17 @@ void Question::incomplete(const std::string &why) {
 
 // What this way of asking cannot find at all.
 void Question::explain_gaps() {
-    bool operators = false, conversions = false, constructors = false, destructors = false;
+    bool operators = false, conversions = false, constructors = false, destructors = false, macros = false;
     for (const Target &t : targets) {
+        macros |= t.is_macro;
         operators |= t.is_operator;
         conversions |= t.is_function && !t.is_operator && ix.name(t.name).starts_with("operator ");
         constructors |= t.is_constructor || (limits.calls_only && !t.is_macro && !t.generated &&
                                              is_class_kind(ix.decls[t.symbols[0]].kind));
         destructors |= t.is_destructor;
+    }
+    if (macros && engine.is_keyword(targets[0].name)) { // all have the same
+        incomplete("the language has a word of this name: where the macro is meant instead is not looked for");
     }
     if (operators) {
         incomplete("operator signs in the bodies of macros are not looked at");
@@ -226,7 +240,7 @@ void Question::finish() {
         incomplete(std::to_string(ix.truncated_files) + " files have too many names and are not fully indexed");
     }
     if (limited) {
-        incomplete(std::to_string(limited) + " unresolved places were given up: too much work");
+        incomplete(std::to_string(limited) + " places were given up: too much work");
     }
     if (signs) {
         incomplete(std::to_string(signs) + " places with this operator sign have operands of unknown type");
@@ -246,8 +260,20 @@ void Question::finish() {
     if (stopped) {
         incomplete("stopped before the end: the time is up, or it was cancelled");
     }
+    if (engine.was_crowded()) {
+        incomplete("stopped before the end: it took too much memory");
+    }
     out->targets = memory->targets.data();
     out->target_count = int(memory->targets.size());
+    for (int i = 0; i < WHY_COUNT; i++) {
+        if (why[i]) {
+            memory->reasons.push_back({reason_texts[i], why[i]});
+        }
+    }
+    std::stable_sort(memory->reasons.begin(), memory->reasons.end(),
+                     [](const cbm_ref_reason_t &a, const cbm_ref_reason_t &b) { return a.places > b.places; });
+    out->reasons = memory->reasons.empty() ? nullptr : memory->reasons.data();
+    out->reason_count = int(memory->reasons.size());
     out->hits = memory->hits.data();
     out->count = int(memory->hits.size());
     out->incomplete = !memory->reason.empty();
@@ -334,6 +360,10 @@ void Question::count(const Answer &answer) {
     for (int i = 0; i < CBM_REF_CERTAINTY_COUNT; i++) {
         out->by_certainty[i] += answer.by_certainty[i];
     }
+    for (int i = 0; i < WHY_COUNT; i++) {
+        why[i] += answer.why[i];
+    }
+    out->likely += answer.likely;
     out->left_out += answer.left_out;
     out->unlikely += answer.unlikely;
     out->other += answer.other;
@@ -409,6 +439,8 @@ void Question::callees() {
     });
     for (const Place &p : places) {
         out->by_certainty[p.certainty]++;
+        out->likely += p.certainty != CBM_REF_UNRESOLVED && p.use.likely;
+        why[p.use.why] += p.certainty == CBM_REF_UNRESOLVED;
         limited += p.use.limited;
     }
     if (query->no_unresolved) {

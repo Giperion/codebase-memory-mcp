@@ -76,7 +76,7 @@ bool Resolver::end_fact() {
 
 // The fact that was in the way of the last try, and those that are in the way of this one: each with a fresh limit.
 void Resolver::unblock() {
-    for (int i = 0; i < MOST_TRIES && blocked.symbol != NONE; i++) {
+    for (int i = 0; i < MOST_TRIES && spent < MOST_SPENT && blocked.symbol != NONE; i++) {
         Blocked b = blocked;
         blocked = Blocked();
         start_place();
@@ -101,6 +101,9 @@ void Resolver::unblock() {
             special_arguments(b.symbol, own);
             break;
         }
+        if (blocked.kind == b.kind && blocked.symbol == b.symbol) { // too much by itself
+            break;
+        }
     }
     blocked = Blocked();
 }
@@ -112,8 +115,8 @@ bool Resolver::is_stranger(uint32_t file) {
     std::atomic<int8_t> &known = shared.strangers[file];
     if (!known) {
         const std::vector<uint32_t> &all = included(file);
-        bool alone = std::all_of(all.begin(), all.end(),
-                                 [&](uint32_t f) { return (ix.files[f].flags & CBM_FILEF_THIRD_PARTY) != 0; });
+        // Ours all lead to the core. Others may only have the name of a header of theirs, "util.h".
+        bool alone = std::none_of(all.begin(), all.end(), [&](uint32_t f) { return is_core(ix.path(f)); });
         known = alone ? 1 : 2;
     }
     return known == 1;
@@ -332,7 +335,7 @@ std::vector<Resolver::Parameter> Resolver::template_parameters(uint32_t symbol) 
 
 bool Resolver::wanted(uint32_t symbol, uint32_t want, uint32_t file) const {
     const ni_decl_t &s = ix.decls[symbol];
-    bool kind = ((is_type_kind(s.kind) || is_test_class(s)) && (want & WANT_TYPE)) ||
+    bool kind = ((want & WANT_TYPE) && (is_type_kind(s.kind) || ix.is_test_class(s))) ||
                 (is_value_kind(s.kind) && (want & WANT_VALUE)) ||
                 (is_function_kind(s.kind) && (want & WANT_FUNCTION)) ||
                 (s.kind == CBM_SYM_NAMESPACE && (want & WANT_NAMESPACE));
@@ -342,16 +345,21 @@ bool Resolver::wanted(uint32_t symbol, uint32_t want, uint32_t file) const {
     }
     // What another .cpp file declares cannot be seen. A member of a class can, and then the class itself was visible.
     return s.file == file || file == NONE || (ix.file_marks[s.file] & FILE_HEADER) ||
-           (s.parent != NONE && is_class_kind(ix.decls[s.parent].kind)) || (s.marks & CBM_PLACE_QUALIFIED);
+           (s.parent != NONE && ix.is_class(ix.decls[s.parent])) || (s.marks & CBM_PLACE_QUALIFIED);
 }
 
-bool Resolver::any_wanted(Range g, uint32_t want, uint32_t file) const {
-    for (uint32_t s : g) {
-        if (wanted(s, want, file)) {
-            return true;
-        }
+bool Resolver::any_wanted(Range g, uint32_t want, uint32_t file) {
+    enum { FEW = 16 };
+    auto look = [&] { return std::any_of(g.begin(), g.end(), [&](uint32_t s) { return wanted(s, want, file); }); };
+    if (g.size() <= FEW) {
+        return look();
     }
-    return false;
+    uint32_t key = want | 0x40000000u; // a namespace is opened in thousands of files
+    CachedChoice &c = choice(g, file, key ^ uint32_t(g.size()) << 5);
+    if (c.first != g.first || c.file != file || c.want != (key ^ uint32_t(g.size()) << 5)) {
+        c = {g.first, file, key ^ uint32_t(g.size()) << 5, look(), false};
+    }
+    return c.symbol != 0;
 }
 
 int common_folders(const char *a, const char *b) {
@@ -365,6 +373,14 @@ int common_folders(const char *a, const char *b) {
 bool Resolver::is_generated(uint32_t name) const {
     return name != NONE && (name == n_static_class || name == n_static_struct ||
                             ix.name(name).starts_with(cbm_refs_names.generated_start));
+}
+
+// "#include <regex.h>" in third-party code is the header of the system, not our Regex.h, though the index has only that.
+static bool is_accident(const RefIndex &ix, uint32_t file, const ni_link_t &link) {
+    auto foreign = [&](uint32_t f) { return (ix.files[f].flags & CBM_FILEF_THIRD_PARTY) != 0; };
+    std::string_view written = ix.name(link.name), path = ix.path(link.file);
+    written = written.substr(written.find_last_of("/\\") + 1);
+    return foreign(file) && !foreign(link.file) && path.substr(path.rfind('/') + 1) != written;
 }
 
 const std::vector<uint32_t> &Resolver::includes_of(uint32_t file) {
@@ -381,7 +397,7 @@ const std::vector<uint32_t> &Resolver::includes_of(uint32_t file) {
             for (const ni_link_t *l = link; l < links.last; l++) { // they have the same order
                 if (l->name == v.name(i + 1)) {
                     link = l + 1;
-                    if (l->file != NONE && !is_inactive(file, i)) {
+                    if (l->file != NONE && !is_inactive(file, i) && !is_accident(ix, file, *l)) {
                         out.push_back(l->file);
                     }
                     break;
@@ -422,9 +438,8 @@ const std::vector<uint32_t> &Resolver::included(uint32_t file) {
 // The best type or namespace of a group: the definition that is nearest to the file.
 // Is one of the group declared in the file or in one that it includes?
 Resolver::Sight Resolver::visibility(Range g, uint32_t want, uint32_t file) {
-    uint64_t h = (uint64_t(g.first - ix.index->by_scope) << 32 | file) * 0xE7037ED1A0B428DBull + want;
-    CachedChoice &c = choices[h >> 48];
     uint32_t key = want | 0x80000000u;
+    CachedChoice &c = choice(g, file, key);
     if (c.first != g.first || c.file != file || c.want != key) {
         Sight sight = NOT_THERE;
         for (uint32_t s : g) {
@@ -446,8 +461,7 @@ uint32_t Resolver::choose(Range g, uint32_t want, uint32_t file, bool *ambiguous
     if (g.size() < 2) {
         return choose_uncached(g, want, file, ambiguous);
     }
-    uint64_t h = (uint64_t(g.first - ix.index->by_scope) << 32 | file) * 0x9E3779B97F4A7C15ull + want;
-    CachedChoice &c = choices[h >> 48];
+    CachedChoice &c = choice(g, file, want);
     if (c.first != g.first || c.file != file || c.want != (want | uint32_t(g.size()) << 4)) {
         bool several = false;
         uint32_t symbol = choose_uncached(g, want, file, &several);
@@ -487,7 +501,8 @@ uint32_t Resolver::choose_uncached(Range g, uint32_t want, uint32_t file, bool *
                                            : 0) +
                     (flags & FILE_OTHER_PLATFORM && sym.file != file ? -3000 : 100) +
                     (sym.body_token != NONE || sym.kind == CBM_SYM_ALIAS ? 50 : 0) -
-                    (sym.marks & CBM_PLACE_MADE ? 90 : 0) - (is_self_alias(s) ? 5000 : 0);
+                    (sym.marks & CBM_PLACE_MADE ? 90 : 0) - (is_self_alias(s) ? 5000 : 0) -
+                    (g.size() > 1 && is_class_kind(sym.kind) && is_specialization(s) ? 4000 : 0);
         if (g.size() > 1 && file != NONE) {
             bool aside = (flags & FILE_ASIDE) && !(ix.file_marks[file] & FILE_ASIDE);
             score += common_folders(ix.path(sym.file), ix.path(file)) * 4 - (aside ? 600 : 0) +
@@ -528,7 +543,7 @@ uint32_t Resolver::class_of_scope(uint32_t scope, uint32_t file) {
             found = Shared::NO_CLASS;
             break;
         }
-        if ((is_type_kind(sym.kind) || is_test_class(sym)) && !(sym.flags & (CBM_SYMF_FORWARD | CBM_SYMF_MIRROR))) {
+        if ((is_type_kind(sym.kind) || ix.is_test_class(sym)) && !(sym.flags & (CBM_SYMF_FORWARD | CBM_SYMF_MIRROR))) {
             found = found == Shared::NO_CLASS ? s : uint32_t(Shared::SEVERAL);
         }
     }
@@ -713,9 +728,11 @@ Resolver::Found Resolver::lookup(uint32_t name, uint32_t want, const Context &c)
     if (c.self.arg_count || c.self.outer) {
         return lookup_uncached(name, want, c);
     }
-    uint64_t h = (uint64_t(name) << 32 | c.scope) * 0x9E3779B97F4A7C15ull ^ uint64_t(c.file) * 0xE7037ED1A0B428DBull;
+    uint32_t self = c.self.kind == T_CLASS ? c.self.symbol : uint32_t(NONE);
+    uint64_t h =
+        (uint64_t(name) << 32 | c.scope) * 0x9E3779B97F4A7C15ull ^ uint64_t(c.file ^ self << 8) * 0xE7037ED1A0B428DBull;
     CachedLookup &e = lookups[h >> 50];
-    if (e.name != name || e.scope != c.scope || e.file != c.file || e.want != want) {
+    if (e.name != name || e.scope != c.scope || e.file != c.file || e.want != want || e.self != self) {
         uint32_t before = lowest;
         bool limited_before = limited;
         lowest = NONE;
@@ -727,7 +744,7 @@ Resolver::Found Resolver::lookup(uint32_t name, uint32_t want, const Context &c)
         if (!sound || f.owner.arg_count || f.owner.outer) { // or it points into the memory of this body
             return f;
         }
-        e = {name, c.scope, c.file, want, f};
+        e = {name, c.scope, c.file, want, self, f};
     }
     return e.found;
 }
@@ -763,6 +780,9 @@ Resolver::Found Resolver::lookup_uncached(uint32_t name, uint32_t want, const Co
     };
     for (uint32_t scope = c.scope;; scope = ix.scopes[scope].parent) {
         uint32_t cls = class_of_scope(scope, c.file);
+        if (cls != NONE && c.self.kind == T_CLASS && ix.decls[c.self.symbol].inner == scope) {
+            cls = c.self.symbol; // one of several specializations
+        }
         if (cls != NONE) {
             Type self;
             self.kind = T_CLASS;
@@ -882,7 +902,7 @@ const Env *Resolver::env_of(const Type &t, const Env *next, int level) {
         }
         if (i < t.arg_count) {
             next = bind(params[i].name, t.args[i], next);
-        } else if (params[i].value && params[i].is_type && depth < 8) {
+        } else if (params[i].value && params[i].is_type && !too_deep(MOST_DEPTH)) {
             depth++;
             Context c;
             c.file = s.file;
@@ -903,10 +923,14 @@ Context Resolver::context_of(uint32_t symbol, const Type *owner) {
     c.file = s.file;
     c.scope = s.scope;
     c.declaration = symbol;
-    if (owner && owner->kind == T_CLASS) {
+    if (owner && owner->kind == T_CLASS && (owner->arg_count || owner->outer)) {
         c.self = *owner;
-        c.env = owner->arg_count || owner->outer ? env_of(*owner, nullptr) : nullptr;
+        c.env = env_of(*owner, nullptr);
+    } else if (s.parent != NONE && is_class_kind(ix.decls[s.parent].kind)) { // whoever asks: others get the same answer
+        c.self.kind = T_CLASS;
+        c.self.symbol = s.parent;
     }
+    c.self.likely = c.self.constant = false; // that is for the one who asks to add
     return c;
 }
 
@@ -1094,11 +1118,11 @@ const std::vector<Type> &Resolver::special_arguments(uint32_t cls, std::vector<T
 }
 
 uint32_t Resolver::specialization(uint32_t cls, const Type *args, uint32_t count) {
-    enum { DEEPEST = 20, FEW = 100 };
+    enum { FEW = 100 };
     uint32_t best = cls, seen = 0;
     int best_score = 0;
     // Libraries like Boost compute with specializations: following that would take forever.
-    if (depth > DEEPEST || (ix.files[ix.decls[cls].file].flags & CBM_FILEF_THIRD_PARTY)) {
+    if (too_deep(MOST_DEPTH) || (ix.files[ix.decls[cls].file].flags & CBM_FILEF_THIRD_PARTY)) {
         return cls;
     }
     for (uint32_t s : group(ix.decls[cls].scope, ix.decls[cls].name)) {
@@ -1199,8 +1223,9 @@ Type Resolver::type_of_path(const View &v, const Path &p, uint32_t parts, const 
             }
             if (local && local->kind == LOCAL_CLASS) {
                 t = Type();
-                t.kind = T_LOCAL;
-                t.symbol = local->init;
+                t.symbol = local_class(*local);
+                t.kind = t.symbol == NONE ? T_LOCAL : T_CLASS;
+                t.symbol = t.symbol == NONE ? local->init : t.symbol;
                 continue;
             }
         }
@@ -1221,6 +1246,12 @@ Type Resolver::type_of_path(const View &v, const Path &p, uint32_t parts, const 
             t.kind = T_PARAM;
             t.name = name;
             t.why = WHY_DEPENDENT;
+            continue;
+        }
+        if (!args && c.self.kind == T_CLASS && ix.decls[c.self.symbol].name == name) { // within TFoo<int> it means that
+            t = c.self;
+            t.pointers = 0;
+            t.ref = NO_REF;
             continue;
         }
         if (name == n_super || name == n_this_class) {
@@ -1767,7 +1798,7 @@ Type Resolver::result_type(uint32_t symbol, const Type *owner, const Type *args,
                 break;
             }
         }
-        if (t.kind == T_AUTO && s.body_token != NONE && depth < 6) {
+        if (t.kind == T_AUTO && s.body_token != NONE && !too_deep(MOST_DEPTH)) {
             for (uint32_t i = s.body_token; i < s.end_token; i++) {
                 if (v.t[i] == K_RETURN) {
                     t = expression(v, i + 1, s.end_token, c, next); // locals are unknown here
@@ -1793,7 +1824,7 @@ std::vector<Type> Resolver::read_bases_in(uint32_t cls, const Context &c) {
     std::vector<Type> out;
     const ni_decl_t &s = ix.decls[cls];
     View v = file_view(s.file);
-    if ((s.flags & CBM_SYMF_VIA_MACRO) && s.body_token == NONE) {
+    if ((s.flags & CBM_SYMF_VIA_MACRO) && (s.body_token == NONE || s.kind == CBM_SYM_TEST)) {
         out = made_bases(cls, c);
         if (!out.empty() || s.kind != CBM_SYM_DELEGATE) {
             return out;
@@ -1869,7 +1900,31 @@ const std::vector<Type> &Resolver::bases(uint32_t cls) {
 
 // ---- operators of classes ----
 
-Type Resolver::call_operator(const Type &t, const char *, uint32_t name) {
+Type Resolver::call_operator(const Type &t, uint32_t name) {
+    enum { MOST = 64 };
+    if (!body || t.kind != T_CLASS || !t.arg_count || limited) {
+        return call_operator_uncached(t, name);
+    }
+    auto is_same = [&](const Body::Result &r) { // the arguments of a local variable are always the same ones
+        return r.name == name && r.object.symbol == t.symbol && r.object.args == t.args && r.object.outer == t.outer &&
+               r.object.pointers == t.pointers && r.object.constant == t.constant && r.object.likely == t.likely;
+    };
+    auto it = std::find_if(body->results.begin(), body->results.end(), is_same);
+    if (it != body->results.end()) {
+        return it->type;
+    }
+    Type type = call_operator_uncached(t, name);
+    if (!limited && lowest == NONE && depth < DEEPEST_KEPT) {
+        if (body->results.size() == MOST) {
+            body->results.clear();
+        }
+        body->results.push_back({t, type, name});
+        learnt++;
+    }
+    return type;
+}
+
+Type Resolver::call_operator_uncached(const Type &t, uint32_t name) {
     Type none;
     none.why = WHY_NO_RESULT;
     if (t.kind != T_CLASS) {
@@ -1919,7 +1974,7 @@ Type Resolver::pointee(const Type &t) {
             r.ref = LVALUE_REF;
             return r;
         }
-        Type inner = call_operator(r, "->", n_arrow);
+        Type inner = call_operator(r, n_arrow);
         if (!usable(inner) && inner.kind != T_PARAM) {
             return inner;
         }
@@ -1940,7 +1995,7 @@ Type Resolver::dereferenced(const Type &t) {
         r.ref = LVALUE_REF;
         return r;
     }
-    return call_operator(t, "*", n_star);
+    return call_operator(t, n_star);
 }
 
 // Of a container: something with a place, and as constant as the container.
@@ -1965,7 +2020,7 @@ Type Resolver::element(const Type &t) {
             return element_of(t, map);
         }
     }
-    return call_operator(t, "[]", n_square);
+    return call_operator(t, n_square);
 }
 
 Type Resolver::range_element(const Type &t) {
@@ -1995,7 +2050,7 @@ Type Resolver::range_element(const Type &t) {
         r.ref = LVALUE_REF;
         return r;
     }
-    Type it = call_operator(t, "begin", n_begin);
+    Type it = call_operator(t, n_begin);
     return usable(it) ? dereferenced(it) : it;
 }
 

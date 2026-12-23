@@ -119,6 +119,20 @@ Range RefIndex::symbols_in(uint32_t scope, uint32_t wanted) const {
     return {first, last};
 }
 
+bool RefIndex::is_test_class(const ni_decl_t &s) const {
+    if (s.kind != CBM_SYM_TEST || s.body_token == NONE) {
+        return s.kind == CBM_SYM_TEST;
+    }
+    const ni_decl_t *end = decls + files[s.file].first + files[s.file].count;
+    for (const ni_decl_t *m = &s + 1; m < end && m->decl_token < s.end_token; m++) {
+        if (m->parent == uint32_t(&s - decls) &&
+            (m->kind == CBM_SYM_METHOD || m->kind == CBM_SYM_FIELD || m->kind == CBM_SYM_TEST)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 uint32_t RefIndex::line_of(uint32_t f, uint32_t token) const {
     const uint8_t *p = index->lines + files[f].lines, *end = p + files[f].line_count;
     uint32_t line = 1, count = 0;

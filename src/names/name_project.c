@@ -147,17 +147,24 @@ bool cbm_name_project_add_skip(cbm_name_project_t *p, const char *path, const ch
     return true;
 }
 
+static char **read_texts(yyjson_val *list, size_t *count) {
+    size_t i, max;
+    yyjson_val *item;
+    char **texts = calloc(yyjson_arr_size(list) + 1, sizeof(*texts));
+    yyjson_arr_foreach(list, i, max, item) {
+        const char *text = yyjson_get_str(item);
+        if (texts && text && (texts[*count] = _strdup(text)) != NULL) {
+            ++*count;
+        }
+    }
+    return texts;
+}
+
 static void read_lists(yyjson_val *root, cbm_name_project_t *p) {
     size_t i, max;
     yyjson_val *item;
-    yyjson_val *failed = yyjson_obj_get(root, "failed_files");
-    p->failed_files = calloc(yyjson_arr_size(failed) + 1, sizeof(*p->failed_files));
-    yyjson_arr_foreach(failed, i, max, item) {
-        const char *text = yyjson_get_str(item);
-        if (p->failed_files && text && (p->failed_files[p->failed_file_count] = _strdup(text)) != NULL) {
-            p->failed_file_count++;
-        }
-    }
+    p->failed_files = read_texts(yyjson_obj_get(root, "failed_files"), &p->failed_file_count);
+    p->unread = read_texts(yyjson_obj_get(root, "unread"), &p->unread_count);
     yyjson_arr_foreach(yyjson_obj_get(root, "graph_skips"), i, max, item) {
         const char *path = yyjson_get_str(yyjson_obj_get(item, "path"));
         const char *phase = yyjson_get_str(yyjson_obj_get(item, "phase"));
@@ -167,11 +174,38 @@ static void read_lists(yyjson_val *root, cbm_name_project_t *p) {
     }
 }
 
+uint64_t cbm_name_project_file_version(const char *project) {
+    char path[CBM_SZ_4K];
+    return make_path(project, INFO_TAIL, path, sizeof(path)) ? cbm_name_index_file_version(path) : 0;
+}
+
+uint64_t cbm_name_project_version(const char *project) {
+    char path[CBM_SZ_4K];
+    uint64_t version = make_path(project, INDEX_TAIL, path, sizeof(path)) ? ni_memory_description(path, NULL) : 0;
+    return version ? version : cbm_name_project_file_version(project);
+}
+
+static bool parse(char *json, size_t size, cbm_name_project_t *out);
+
 bool cbm_name_project_load(const char *project, cbm_name_project_t *out) {
-    *out = (cbm_name_project_t){0};
+    char path[CBM_SZ_4K];
+    char *json = NULL;
+    if (make_path(project, INDEX_TAIL, path, sizeof(path)) && ni_memory_description(path, &json) && json) {
+        return parse(json, strlen(json), out);
+    }
+    return cbm_name_project_load_file(project, out);
+}
+
+bool cbm_name_project_load_file(const char *project, cbm_name_project_t *out) {
     char path[CBM_SZ_4K];
     size_t size = 0;
     char *json = make_path(project, INFO_TAIL, path, sizeof(path)) ? ni_read_file(path, &size) : NULL;
+    return parse(json, size, out);
+}
+
+/* Frees the text. */
+static bool parse(char *json, size_t size, cbm_name_project_t *out) {
+    *out = (cbm_name_project_t){0};
     if (!json) {
         return false;
     }
@@ -201,16 +235,28 @@ void cbm_name_project_free(cbm_name_project_t *p) {
     for (size_t i = 0; i < p->failed_file_count; i++) {
         free(p->failed_files[i]);
     }
+    for (size_t i = 0; i < p->unread_count; i++) {
+        free(p->unread[i]);
+    }
     for (size_t i = 0; i < p->graph_skip_count; i++) {
         free(p->graph_skips[i].path);
         free(p->graph_skips[i].phase);
     }
     free(p->failed_files);
+    free(p->unread);
     free(p->graph_skips);
     *p = (cbm_name_project_t){0};
 }
 
 /* ---- writing ---- */
+
+static void add_texts(yyjson_mut_doc *doc, yyjson_mut_val *root, const char *key, char *const *texts, size_t count) {
+    yyjson_mut_val *list = yyjson_mut_arr(doc);
+    for (size_t i = 0; i < count; i++) {
+        yyjson_mut_arr_add_str(doc, list, texts[i]);
+    }
+    yyjson_mut_obj_add_val(doc, root, key, list);
+}
 
 static yyjson_mut_doc *to_json(const cbm_name_project_t *p) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -224,11 +270,8 @@ static yyjson_mut_doc *to_json(const cbm_name_project_t *p) {
     for (size_t i = 0; i < NUMBER_COUNT; i++) {
         yyjson_mut_obj_add_sint(doc, root, NUMBERS[i].key, *number_at(p, i));
     }
-    yyjson_mut_val *failed = yyjson_mut_arr(doc);
-    for (size_t i = 0; i < p->failed_file_count; i++) {
-        yyjson_mut_arr_add_str(doc, failed, p->failed_files[i]);
-    }
-    yyjson_mut_obj_add_val(doc, root, "failed_files", failed);
+    add_texts(doc, root, "failed_files", p->failed_files, p->failed_file_count);
+    add_texts(doc, root, "unread", p->unread, p->unread_count);
     yyjson_mut_val *skips = yyjson_mut_arr(doc);
     for (size_t i = 0; i < p->graph_skip_count; i++) {
         yyjson_mut_val *skip = yyjson_mut_arr_add_obj(doc, skips);
@@ -240,7 +283,19 @@ static yyjson_mut_doc *to_json(const cbm_name_project_t *p) {
     return doc;
 }
 
-bool cbm_name_project_save(const cbm_name_project_t *p) {
+/* Does the file say this already, apart from the time? */
+static bool is_same_text(const char *path, const char *text) {
+    size_t size = 0;
+    char *old = ni_read_file(path, &size);
+    const char *a = old ? strstr(old, "\"indexed_at\"") : NULL, *b = strstr(text, "\"indexed_at\"");
+    const char *a_end = a ? strchr(a, '\n') : NULL, *b_end = b ? strchr(b, '\n') : NULL;
+    bool same =
+        a_end && b_end && a - old == b - text && memcmp(old, text, (size_t)(a - old)) == 0 && strcmp(a_end, b_end) == 0;
+    free(old);
+    return same;
+}
+
+static bool save(const cbm_name_project_t *p, bool always) {
     char path[CBM_SZ_4K];
     if (!make_path(p->name, INFO_TAIL, path, sizeof(path))) {
         return false;
@@ -248,7 +303,25 @@ bool cbm_name_project_save(const cbm_name_project_t *p) {
     yyjson_mut_doc *doc = to_json(p);
     size_t size = 0;
     char *text = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, &size);
-    bool done = text && ni_publish(path, text, size);
+    bool done = text && ((!always && is_same_text(path, text)) || ni_publish(path, text, size));
+    free(text);
+    yyjson_mut_doc_free(doc);
+    return done;
+}
+
+bool cbm_name_project_save(const cbm_name_project_t *p) {
+    return save(p, true);
+}
+
+bool cbm_name_project_save_changes(const cbm_name_project_t *p) {
+    return save(p, false);
+}
+
+bool cbm_name_project_save_in_memory(const cbm_name_project_t *p) {
+    char path[CBM_SZ_4K];
+    yyjson_mut_doc *doc = to_json(p);
+    char *text = yyjson_mut_write(doc, 0, NULL);
+    bool done = text && make_path(p->name, INDEX_TAIL, path, sizeof(path)) && ni_memory_describe(path, text);
     free(text);
     yyjson_mut_doc_free(doc);
     return done;

@@ -8265,19 +8265,14 @@ TEST(trace_evidence_strategy_class_vocabulary_is_closed) {
     static const char *const lang[] = {
         "cs_method_typed",     "cs_static_typed",     "cs_self_method",
         "cs_inherited_method", "cs_method_inherited", "cs_extension_method",
-        "cs_using_static",     "cs_namespace_func",   "cs_ctor",
-        "cs_ctor_synthetic"};
+        "cs_using_static",     "cs_ctor",             "cs_ctor_synthetic"};
     for (size_t i = 0; i < sizeof(lang) / sizeof(lang[0]); i++) {
         const char *cls = cbm_mcp_edge_strategy_class(lang[i]);
         ASSERT_NOT_NULL(cls);
         ASSERT_STR_EQ(cls, "language_rule");
     }
-    /* Name and shape matches. Also the C# engine's last resort:
-     * cs_free_func_fallback takes any free function of that short name in the
-     * registry, scored by a shared module prefix: a name guess, not a rule of
-     * the language, so it is the one cs_ name that is not a language rule. */
-    static const char *const heur[] = {"callee_suffix", "field_type_hint", "unique_name",
-                                       "cs_free_func_fallback"};
+    /* Name and shape matches, those of the C# engine, too. */
+    static const char *const heur[] = {"callee_suffix", "field_type_hint", "unique_name", "suffix_match"};
     for (size_t i = 0; i < sizeof(heur) / sizeof(heur[0]); i++) {
         const char *cls = cbm_mcp_edge_strategy_class(heur[i]);
         ASSERT_NOT_NULL(cls);

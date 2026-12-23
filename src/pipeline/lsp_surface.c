@@ -38,7 +38,7 @@
  * another version must be re-extracted, since a dependent re-resolved against
  * it would diverge from a full index. "tp" of a C or C++ def is its template
  * header's parameter names ('|'-joined, "?" for an unnamed or non-type one). */
-enum { SURFACE_CODEC_VERSION = 12 };
+enum { SURFACE_CODEC_VERSION = 13 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still

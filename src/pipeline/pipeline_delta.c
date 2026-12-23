@@ -237,13 +237,35 @@ int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *
     return 0;
 }
 
+/* The type hierarchy between proxies: a method of a repaired file overrides one
+ * that an unchanged base declares, and only these edges lead there. The patch
+ * skips edges both ends of which it did not make. */
+static bool delta_preseed_hierarchy(sqlite3 *db, const char *project, cbm_gbuf_t *gbuf) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT source_id, target_id, type FROM edges WHERE project = ?1 AND type IN"
+                           " ('INHERITS','IMPLEMENTS','DEFINES_METHOD')",
+                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    int step_rc;
+    while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        (void)cbm_gbuf_insert_edge(gbuf, sqlite3_column_int64(stmt, 0), sqlite3_column_int64(stmt, 1),
+                                   (const char *)sqlite3_column_text(stmt, 2), "{}");
+    }
+    sqlite3_finalize(stmt);
+    return step_rc == SQLITE_DONE;
+}
+
 /* Every project node becomes a proxy. The first cut filtered by label and
  * the fail-closed patch immediately found the counterexamples (synthetic
  * Decorator nodes on django; Macro is six of the kernel's 8.5M nodes) — any
  * node the resolvers can target as an edge
  * endpoint must carry its real id in RAM, and curating that set by label is
- * guessing. The proxy load stays edge-free and property-free, which is
- * where the old full load actually spent its time. */
+ * guessing. The proxy load stays property-free and, but for the type
+ * hierarchy, edge-free, which is where the old full load actually spent its
+ * time. */
 
 int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf) {
     sqlite3 *db = cbm_store_get_db(store);
@@ -326,6 +348,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         return -1;
     }
     cbm_gbuf_set_next_id(gbuf, max_id + 1);
+    if (!delta_preseed_hierarchy(db, project, gbuf)) {
+        return -1;
+    }
     char seeded_buf[32];
     snprintf(seeded_buf, sizeof(seeded_buf), "%lld", (long long)seeded);
     cbm_log_info("delta.preseed", "proxies", seeded_buf);

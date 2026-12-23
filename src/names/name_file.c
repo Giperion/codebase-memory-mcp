@@ -79,7 +79,7 @@ uint64_t ni_body_checksum(const ni_header_t *head, const char *base) {
 }
 
 bool cbm_name_index_verify(const cbm_name_index_t *ix) {
-    return ix && ni_body_checksum(ix->head, (const char *)ix->head) == ix->head->body;
+    return ix && (ix->memory || ni_body_checksum(ix->head, (const char *)ix->head) == ix->head->body);
 }
 
 static bool sizes_fit(const ni_header_t *head) {
@@ -207,10 +207,14 @@ static HANDLE open_shared(const wchar_t *path) {
     for (int i = 0; i < OPEN_TRIES; i++) {
         file = CreateFileW(path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         DWORD error = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-        if (error != ERROR_SHARING_VIOLATION && !(error == ERROR_FILE_NOT_FOUND && is_moved_aside(path))) {
-            break; /* only a virus scanner or a backup keeps it for itself, and not for long */
+        bool gone = error == ERROR_FILE_NOT_FOUND; /* or it was replaced between the open and the look around */
+        bool moved = gone && is_moved_aside(path);
+        /* Only a virus scanner or a backup keeps it for itself, and not for long; and what is being replaced is denied
+         * for a moment. */
+        if (!moved && !(gone && !i) && error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) {
+            break;
         }
-        Sleep(OPEN_WAIT_MS);
+        Sleep(gone && !moved ? 0 : OPEN_WAIT_MS);
     }
     return file;
 }
@@ -261,17 +265,7 @@ char *ni_read_file(const char *path, size_t *size) {
 
 #define SECTION(ix, base, id) (const void *)((base) + (ix)->head->span[id].offset)
 
-cbm_name_index_t *cbm_name_index_open(const char *path) {
-    uint64_t size = 0;
-    const char *base = path ? map_file(path, &size) : NULL;
-    if (!base) {
-        return NULL;
-    }
-    cbm_name_index_t *ix = is_sound(base, size) ? calloc(1, sizeof(*ix)) : NULL;
-    if (!ix) {
-        UnmapViewOfFile(base);
-        return NULL;
-    }
+static void set_sections(cbm_name_index_t *ix, const char *base) {
     ix->head = (const ni_header_t *)base;
     ix->root = SECTION(ix, base, NI_ROOT);
     ix->project = ix->root + strlen(ix->root) + 1;
@@ -302,6 +296,69 @@ cbm_name_index_t *cbm_name_index_open(const char *path) {
     ix->lines = SECTION(ix, base, NI_LINES);
     ix->local_names = SECTION(ix, base, NI_LOCAL_NAMES);
     ix->links = SECTION(ix, base, NI_LINKS);
+}
+
+static cbm_name_index_t *new_index(void) {
+    cbm_name_index_t *ix = calloc(1, sizeof(*ix));
+    long volatile *users = ix ? malloc(sizeof(*users)) : NULL;
+    if (!users) {
+        free(ix);
+        return NULL;
+    }
+    *users = 1;
+    ix->users = users;
+    return ix;
+}
+
+static _Thread_local const cbm_name_index_t *pinned;
+
+void cbm_name_index_pin(const cbm_name_index_t *ix) {
+    pinned = ix;
+}
+
+static cbm_name_index_t *open_again(const cbm_name_index_t *other) {
+    cbm_name_index_t *ix = malloc(sizeof(*ix));
+    if (ix) {
+        *ix = *other;
+        InterlockedIncrement(ix->users);
+    }
+    return ix;
+}
+
+static cbm_name_index_t *open_in_memory(const char *path) {
+    wchar_t *wide = ni_full_path(path);
+    ni_memory_t *memory = ni_memory_take(wide);
+    free(wide);
+    cbm_name_index_t *ix = memory ? new_index() : NULL;
+    if (ix) {
+        ix->memory = memory;
+        set_sections(ix, ni_memory_base(memory));
+    } else if (memory) {
+        ni_memory_release(memory);
+    }
+    return ix;
+}
+
+cbm_name_index_t *cbm_name_index_open(const char *path) {
+    if (pinned) {
+        return open_again(pinned);
+    }
+    cbm_name_index_t *ix = path ? open_in_memory(path) : NULL;
+    return ix ? ix : ni_open_file(path);
+}
+
+cbm_name_index_t *ni_open_file(const char *path) {
+    uint64_t size = 0;
+    const char *base = path ? map_file(path, &size) : NULL;
+    if (!base) {
+        return NULL;
+    }
+    cbm_name_index_t *ix = is_sound(base, size) ? new_index() : NULL;
+    if (!ix) {
+        UnmapViewOfFile(base);
+        return NULL;
+    }
+    set_sections(ix, base);
     if (!is_whole(ix)) {
         cbm_name_index_close(ix);
         return NULL;
@@ -310,10 +367,19 @@ cbm_name_index_t *cbm_name_index_open(const char *path) {
 }
 
 void cbm_name_index_close(cbm_name_index_t *ix) {
-    if (ix) {
-        UnmapViewOfFile(ix->head);
-        free(ix);
+    if (ix && InterlockedDecrement(ix->users) == 0) {
+        if (ix->memory) {
+            ni_memory_release(ix->memory);
+        } else {
+            UnmapViewOfFile(ix->head);
+        }
+        free((void *)ix->users);
     }
+    free(ix);
+}
+
+const char *cbm_name_index_root(const cbm_name_index_t *ix) {
+    return ix->root;
 }
 
 size_t cbm_name_index_symbol_count(const cbm_name_index_t *ix) {
@@ -472,7 +538,7 @@ static void delete_leftovers(const wchar_t *path) {
     free(name);
 }
 
-static wchar_t *full_path(const char *path) {
+wchar_t *ni_full_path(const char *path) {
     wchar_t *wide = cbm_path_to_wide(path);
     DWORD size = wide ? GetFullPathNameW(wide, 0, NULL, NULL) : 0;
     wchar_t *full = size ? malloc(size * sizeof(*full)) : NULL;
@@ -502,7 +568,7 @@ static HANDLE create_temporary(const wchar_t *target, wchar_t **name) {
 }
 
 static bool create_output(ni_output_t *out, const char *path) {
-    *out = (ni_output_t){.file = INVALID_HANDLE_VALUE, .target = full_path(path)};
+    *out = (ni_output_t){.file = INVALID_HANDLE_VALUE, .target = ni_full_path(path)};
     if (out->target) {
         delete_leftovers(out->target);
         out->file = create_temporary(out->target, &out->temporary);
@@ -553,13 +619,30 @@ static BOOL CALLBACK settle_at_exit(PINIT_ONCE once, PVOID param, PVOID *context
     return atexit(cbm_name_index_settle) == 0;
 }
 
-/* Runs run(context) in the background. */
-static void run_later(void (*run)(void *context), void *context) {
+typedef struct {
+    void (*run)(void *context);
+    void *context;
+} later_t;
+
+static void run_and_count(void *item) {
+    later_t later = *(later_t *)item;
+    free(item);
+    later.run(later.context);
+    InterlockedDecrement(&unsettled);
+}
+
+void ni_run_later(void (*run)(void *context), void *context) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, settle_at_exit, NULL, NULL);
-    InterlockedIncrement(&unsettled);
-    if (!cbm_pool_start(run, context)) {
+    later_t *later = malloc(sizeof(*later));
+    if (!later) {
         run(context);
+        return;
+    }
+    *later = (later_t){run, context};
+    InterlockedIncrement(&unsettled);
+    if (!cbm_pool_start(run_and_count, later)) {
+        run_and_count(later);
     }
 }
 
@@ -567,6 +650,7 @@ static void settle(void *context) {
     enum { STEP = 16 * 1024 * 1024 }; /* nobody can open the file while a step is written */
     settling_t *s = context;
     const uint64_t settled = NI_SETTLED;
+    const FILETIME keep = {MAXDWORD, MAXDWORD}; /* the times stay: they tell one version from another */
     OVERLAPPED at = {.Offset = offsetof(ni_header_t, settled)};
     DWORD done;
     bool flushed = true;
@@ -576,6 +660,7 @@ static void settle(void *context) {
     flushed = UnmapViewOfFile(s->view) && flushed;
     if (s->file != INVALID_HANDLE_VALUE) {
         if (flushed && FlushFileBuffers(s->file)) {
+            SetFileTime(s->file, NULL, NULL, &keep);
             WriteFile(s->file, &settled, sizeof(settled), &done, &at);
         }
         CloseHandle(s->file);
@@ -584,17 +669,15 @@ static void settle(void *context) {
         CloseHandle(s->replaced);
     }
     free(s);
-    InterlockedDecrement(&unsettled);
 }
 
 static void close_index(void *index) {
     cbm_name_index_close(index);
-    InterlockedDecrement(&unsettled);
 }
 
 void ni_close_later(cbm_name_index_t *ix) {
     if (ix) {
-        run_later(close_index, ix);
+        ni_run_later(close_index, ix);
     }
 }
 
@@ -612,6 +695,20 @@ bool ni_output_open(ni_output_t *out, const char *path, uint64_t size) {
     return out->base != NULL;
 }
 
+bool ni_output_open_memory(ni_output_t *out, const char *path, uint64_t size) {
+    *out = (ni_output_t){.size = size, .file = INVALID_HANDLE_VALUE, .target = ni_full_path(path), .in_memory = true};
+    out->base = out->target ? VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : NULL;
+    return out->base != NULL;
+}
+
+bool ni_output_publish_memory(ni_output_t *out, uint64_t file, uint64_t changed) {
+    DWORD before;
+    bool done = VirtualProtect(out->base, out->size, PAGE_READONLY, &before) &&
+                ni_memory_publish(out->target, file, changed, out->base, out->size);
+    out->base = done ? NULL : out->base;
+    return done;
+}
+
 bool ni_output_publish(ni_output_t *out) {
     settling_t *s = malloc(sizeof(*s));
     if (!s || !out->base) {
@@ -627,9 +724,9 @@ bool ni_output_publish(ni_output_t *out) {
     }
     if (renamed) {
         /* Opened again without the right to delete: programs that do not share that could not read the file. */
-        s->file = CreateFileW(out->target, GENERIC_WRITE, SHARE_ALL, NULL, OPEN_EXISTING, 0, NULL);
+        s->file = CreateFileW(out->target, GENERIC_WRITE | FILE_WRITE_ATTRIBUTES, SHARE_ALL, NULL, OPEN_EXISTING, 0, NULL);
         out->base = NULL;
-        run_later(settle, s);
+        ni_run_later(settle, s);
     } else {
         if (s->replaced != INVALID_HANDLE_VALUE) {
             CloseHandle(s->replaced);
@@ -640,7 +737,9 @@ bool ni_output_publish(ni_output_t *out) {
 }
 
 void ni_output_drop(ni_output_t *out) {
-    if (out->base) {
+    if (out->base && out->in_memory) {
+        VirtualFree(out->base, 0, MEM_RELEASE);
+    } else if (out->base) {
         UnmapViewOfFile(out->base);
     }
     if (out->file && out->file != INVALID_HANDLE_VALUE) {

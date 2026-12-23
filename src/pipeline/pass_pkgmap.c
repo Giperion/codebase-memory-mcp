@@ -2094,6 +2094,12 @@ void cbm_pipeline_namespace_map_free(CBMHashTable *map) {
 
 /* ── Import maps ─────────────────────────────────────────────────── */
 
+static int compare_file_namespaces(const void *left, const void *right) {
+    const char *a = ((const cbm_file_namespace_t *)left)->rel_path;
+    const char *b = ((const cbm_file_namespace_t *)right)->rel_path;
+    return strcmp(a ? a : "", b ? b : "");
+}
+
 void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                     int file_count, const char *const *namespaces,
                                     CBMHashTable **namespace_map) {
@@ -2101,26 +2107,35 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
     if (!ctx || !ctx->gbuf || !files || !namespaces) {
         return;
     }
-    /* The fresh files first, then the previous generation's clauses for the
+    /* The fresh files, and the previous generation's clauses for the
      * files this pass does not re-extract (incremental routes only; the
      * caller guarantees the two sets are disjoint). */
     int stored = ctx->stored_namespaces ? ctx->stored_namespace_count : 0;
     size_t total = (size_t)file_count + (size_t)stored;
+    cbm_file_namespace_t *all = cbm_calloc(CBM_MEM_CLASS_OTHER, (total ? total : 1) * sizeof(*all));
     const char **all_ns = cbm_calloc(CBM_MEM_CLASS_OTHER, (total ? total : 1) * sizeof(char *));
     const char **all_rels = cbm_calloc(CBM_MEM_CLASS_OTHER, (total ? total : 1) * sizeof(char *));
-    if (!all_ns || !all_rels) {
+    if (!all || !all_ns || !all_rels) {
+        cbm_free(CBM_MEM_CLASS_OTHER, all);
         cbm_free(CBM_MEM_CLASS_OTHER, all_ns);
         cbm_free(CBM_MEM_CLASS_OTHER, all_rels);
         return;
     }
     for (int i = 0; i < file_count; i++) {
-        all_ns[i] = namespaces[i];
-        all_rels[i] = files[i].rel_path;
+        all[i] = (cbm_file_namespace_t){.rel_path = files[i].rel_path,
+                                        .namespace_name = (char *)namespaces[i]};
     }
     for (int i = 0; i < stored; i++) {
-        all_ns[file_count + i] = ctx->stored_namespaces[i].namespace_name;
-        all_rels[file_count + i] = ctx->stored_namespaces[i].rel_path;
+        all[file_count + i] = ctx->stored_namespaces[i];
     }
+    /* The first file of a namespace stands for it, so the order must not
+     * depend on which files this run happens to parse. */
+    qsort(all, total, sizeof(*all), compare_file_namespaces);
+    for (size_t i = 0; i < total; i++) {
+        all_ns[i] = all[i].namespace_name;
+        all_rels[i] = all[i].rel_path;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, all);
     *namespace_map = namespace_map_build(ctx, ctx->project_name, all_ns, all_rels, (int)total);
     cbm_free(CBM_MEM_CLASS_OTHER, all_ns);
     cbm_free(CBM_MEM_CLASS_OTHER, all_rels);

@@ -27,6 +27,9 @@ typedef struct {
 /* Options missing in `args` are those of the last run. */
 void cbm_names_run(cbm_names_run_t *run, const char *args, const char *project, const char *root, const char *mode,
                    const atomic_int *cancelled);
+/* The same with the options of the last run for a few changed files: nothing is written, see
+ * cbm_name_stage_opts_t.in_memory. */
+void cbm_names_run_in_memory(cbm_names_run_t *run, const cbm_name_project_t *last, const atomic_int *cancelled);
 /* The object "names" of an index_repository answer. */
 void cbm_names_run_describe(const cbm_names_run_t *run, yyjson_mut_doc *doc, yyjson_mut_val *root);
 void cbm_names_run_free(cbm_names_run_t *run);
@@ -37,15 +40,18 @@ bool cbm_names_run_load(cbm_names_run_t *run, const char *args, const char *proj
 bool cbm_names_describe_project(const char *project, yyjson_mut_doc *doc, yyjson_mut_val *root);
 
 /* ---- reading ---- */
-/* The index that was used last stays open; it is opened again when a new one has been published. */
+/* The index that was used last stays open; it is opened again when there is a new one, and the description is read
+ * again when it has changed. An index of another folder than the description says does not count. */
 typedef struct cbm_name_cache cbm_name_cache_t;
 cbm_name_cache_t *cbm_name_cache_new(void);
 void cbm_name_cache_free(cbm_name_cache_t *cache);
 /* Lets go of the open file, so that it can be deleted. */
 void cbm_name_cache_drop(cbm_name_cache_t *cache);
 
-/* The open index and the description of the project; NULL if there is none. Valid until the next call for another
- * project or a newer index. */
+/* A new request: from now on a newer version counts. Until the next one all its parts get the same version. */
+void cbm_name_cache_renew(cbm_name_cache_t *cache);
+/* The open index and the description of the project; NULL if there is none. Valid until the next request, or the next
+ * call for another project. */
 const cbm_name_index_t *cbm_name_cache_index(cbm_name_cache_t *cache, const char *project);
 const cbm_name_project_t *cbm_name_cache_project(const cbm_name_cache_t *cache);
 /* The references of the same index, opened when they are first needed. NULL: *why says what is wrong. */

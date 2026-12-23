@@ -93,6 +93,7 @@ bool Resolver::declares_object(const View &v, uint32_t &name) const {
 }
 
 Use Resolver::resolve_object(Body &b, uint32_t token) {
+    reload_large(b, token);
     uint32_t i = b.index_of(token);
     return i == NONE ? Use() : resolve_with(b, [&] { return resolve_object_once(b, i); });
 }

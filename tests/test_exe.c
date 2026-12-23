@@ -833,6 +833,89 @@ TEST(exe_async_index_job) {
     PASS();
 }
 
+/* A request that takes long: the client can cancel it and those that wait behind it, a ping is answered meanwhile, and
+ * the end of the input ends the work. */
+TEST(exe_cancels_what_nobody_waits_for) {
+    exe_fixture_t fx;
+    ASSERT_TRUE(exe_fixture_open(&fx));
+    ASSERT_TRUE(exe_fixture_grow(&fx, 3000));
+    mcp_session_t session;
+    ASSERT_TRUE(session_start(&session, NULL));
+    yyjson_doc_free(session_initialize(&session));
+    char args[CBM_SZ_2K], cancel[CBM_SZ_256];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"name\":\"long\",\"mode\":\"symbols\",\"rescan\":true}", fx.project);
+    static const char format[] =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":%d}}\n";
+    int running = session_send_call(&session, "index_repository", args);
+    int waiting = session_send_call(&session, "index_repository", args);
+    int last = session_send_call(&session, "list_projects", "{}");
+    snprintf(cancel, sizeof(cancel), format, waiting);
+    ASSERT_TRUE(session_send(&session, cancel));
+    snprintf(cancel, sizeof(cancel), format, running);
+    ASSERT_TRUE(session_send(&session, cancel));
+    ULONGLONG start = GetTickCount64();
+    yyjson_doc *doc = session_read_answer(&session, last); /* none for the cancelled ones */
+    ASSERT_NOT_NULL(doc);
+    yyjson_doc_free(doc);
+    ASSERT_LT(GetTickCount64() - start, 5000);
+
+    ASSERT_GT(session_send_call(&session, "index_repository", args), 0);
+    ASSERT_GT(session_send_call(&session, "index_repository", args), 0);
+    start = GetTickCount64();
+    CloseHandle(session.to_server);
+    ASSERT_EQ(exe_wait(session.process, EXE_EXIT_TIMEOUT_MS), 0);
+    ASSERT_LT(GetTickCount64() - start, 6000);
+    CloseHandle(session.from_server);
+    free(session.received);
+
+    /* A client that asks and closes its input still gets what is quick. */
+    ASSERT_TRUE(session_start(&session, NULL));
+    yyjson_doc_free(session_initialize(&session));
+    last = session_send_call(&session, "list_projects", "{}");
+    CloseHandle(session.to_server);
+    doc = session_read_answer(&session, last);
+    ASSERT_NOT_NULL(doc);
+    yyjson_doc_free(doc);
+    ASSERT_EQ(exe_wait(session.process, EXE_EXIT_TIMEOUT_MS), 0);
+    CloseHandle(session.from_server);
+    free(session.received);
+    exe_fixture_close(&fx);
+    PASS();
+}
+
+/* A small edit leaves a version in the memory of the server, a large change after it is written by another process: then
+ * the file counts, not what is in memory. */
+TEST(exe_large_change_after_a_small_one) {
+    exe_fixture_t fx;
+    ASSERT_TRUE(exe_fixture_open(&fx));
+    ASSERT_TRUE(exe_fixture_grow(&fx, 300));
+    mcp_session_t session;
+    ASSERT_TRUE(session_start(&session, NULL));
+    yyjson_doc_free(session_initialize(&session));
+    char args[CBM_SZ_2K];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"name\":\"steps\",\"mode\":\"symbols\"}", fx.project);
+    ASSERT_TRUE(session_expect(&session, "index_repository", args, "\"ready\""));
+    static const char callers[] = "{\"name\":\"make7\",\"relation\":\"callers\"}";
+    ASSERT_TRUE(session_expect(&session, "find_references", callers, "total: 2"));
+
+    ASSERT_EQ(th_write_file(TH_PATH(fx.project, "one.cpp"), "int one() { return make7(1); }\n"), 0);
+    ASSERT_TRUE(session_expect(&session, "find_references", callers, "total: 3"));
+    ASSERT_TRUE(session_expect(&session, "index_status", "{\"project\":\"steps\"}", "in the memory of this server"));
+
+    ASSERT_EQ(th_rmtree(TH_PATH(fx.project, "many")), 0);
+    ASSERT_TRUE(session_expect(&session, "find_references", "{\"name\":\"one\",\"relation\":\"callees\"}",
+                               "unresolved: 1"));
+    bool is_error = false, clean = false;
+    char *text = session_call(&session, "find_references", callers, &is_error);
+    ASSERT_NOT_NULL(text);
+    ASSERT_TRUE(is_error); /* nothing declares it any more */
+    free(text);
+    ASSERT_EQ(session_end(&session, &clean), 0);
+    ASSERT_TRUE(clean);
+    exe_fixture_close(&fx);
+    PASS();
+}
+
 /* `config set auto_watch true` is what turns the watcher on for later servers. */
 TEST(exe_config_turns_auto_watch_on) {
     exe_fixture_t fx;
@@ -908,6 +991,8 @@ SUITE(exe) {
     RUN_TEST(exe_two_processes_index_one_project);
     RUN_TEST(exe_indexing_leaves_project_unchanged);
     RUN_TEST(exe_async_index_job);
+    RUN_TEST(exe_cancels_what_nobody_waits_for);
+    RUN_TEST(exe_large_change_after_a_small_one);
     RUN_TEST(exe_config_turns_auto_watch_on);
     RUN_TEST(exe_server_ends_when_client_is_killed);
     (void)cbm_setenv("CBM_OLD_C_GRAPH", "1", 1); /* see test_main.c */

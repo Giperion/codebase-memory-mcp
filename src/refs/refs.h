@@ -51,6 +51,11 @@ typedef struct {
     const volatile long *cancelled; /* stops when it is not 0; or NULL */
     bool operators; /* callees: also what operators call, as "==" and "->"; else `left_out` counts them */
     bool writes;    /* cbm_refs_uses(): only places that write the value; `left_out` counts the others */
+    /* Only this one of the symbols that the same name, kinds and declared_in stand for: its number in `targets`,
+     * from 1. 0 = all. The answer then has this one target, and places that mean the others count as `other`. */
+    int only_target;
+    int memory_limit_mb; /* that this question may take; then it stops as if the time were up. 0 = 2048, below 0 = none
+                          */
 } cbm_ref_query_t;
 
 /* ---- answers: all pointers are valid until cbm_ref_result_free() ---- */
@@ -79,6 +84,11 @@ typedef enum {
     CBM_REF_UNRESOLVED,
     CBM_REF_CERTAINTY_COUNT
 } cbm_ref_certainty_t;
+
+typedef struct {
+    const char *text;
+    uint64_t places;
+} cbm_ref_reason_t;
 
 typedef struct {
     const char *path;
@@ -115,6 +125,11 @@ typedef struct {
     uint64_t files;    /* that were looked at */
     bool incomplete;   /* something may be missing, and `incomplete_reason` says why */
     const char *incomplete_reason; /* NULL if complete */
+    /* Why places are unresolved, the most frequent first, also those that are not listed. NULL if this was not counted.
+     */
+    const cbm_ref_reason_t *reasons;
+    int reason_count;
+    uint64_t likely; /* of all resolved hits: those with cbm_ref_hit_t.likely, listed or not */
     void *memory;
 } cbm_ref_result_t;
 

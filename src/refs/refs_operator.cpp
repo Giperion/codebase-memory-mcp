@@ -95,6 +95,9 @@ Resolver::NameIs Resolver::name_is(const View &v, uint32_t i) {
 }
 
 bool Resolver::is_bracket(const View &v, uint32_t i) {
+    if (v.t[0] == '<' && (!i || skip_angles(v, 0, true) == i + 1)) {
+        return true; // "template <...>": a function begins behind the word
+    }
     if (v.t[i] == '>') {
         i = angles_start(v, i);
     } else if (!skip_angles(v, i)) {
@@ -182,6 +185,46 @@ uint32_t Resolver::operand_start(const View &v, uint32_t i, int level) {
     return NONE;
 }
 
+uint32_t Resolver::formula_start(const View &v, uint32_t i) {
+    while (i-- > 0) {
+        uint16_t t = v.t[i];
+        if (t == ')' || t == ']' || t == '}') {
+            uint32_t open = v.match[i];
+            uint16_t before = open == NONE || !open ? uint16_t(0) : v.t[open - 1];
+            if (!before || (t == ')' && (is_control(before) || before == K_CONSTEXPR)) ||
+                (t == '}' && before < CBM_FIRST_NAME && before != '>')) {
+                return i + 1; // "if (a) b * c", "{ ... } a * b"
+            }
+            i = open;
+        } else if (t == '(' || t == '[' || t == '{' || t == ';' || t == ',' || t == '?' || t == ':' || t == '=' ||
+                   t == TK_ASSIGN_OP || (t >= K_DELETE && t <= K_THROW)) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+// Works out the whole formula at once: one operator after the other would read a long one again and again. NULL if that
+// does not lead to the operator at i.
+const Body::Operands *Resolver::find_operands(Body &b, uint32_t i) {
+    auto it = b.operands.find(i);
+    uint32_t start = it == b.operands.end() ? formula_start(b.view, i) : uint32_t(NONE), next = 0;
+    if (it == b.operands.end() && b.formulas.insert(start).second) {
+        uint32_t own_work = work, own_total = total;
+        bool before = limited;
+        limited = false;
+        work = total = 0;
+        if (start < i) {
+            expression(b.view, start, b.view.count, b.context, next);
+        }
+        work = own_work;
+        total = own_total;
+        limited = before;
+        it = b.operands.find(i);
+    }
+    return it == b.operands.end() ? nullptr : &it->second;
+}
+
 // A '<' or '>' that is no operator.
 bool Resolver::is_bracket_at(const View &v, uint32_t i) {
     return (v.t[i] == '<' || v.t[i] == '>') && is_bracket(v, i);
@@ -202,6 +245,83 @@ bool Resolver::initializes(const View &v, uint32_t i) const {
     uint32_t place = place_in_body(v, name);
     return place != NONE && std::any_of(body->locals.begin(), body->locals.end(),
                                         [&](const Local &l) { return l.at == place && l.name == v.name(name); });
+}
+
+// The name at i, which '(' follows, is known, but never as a value: a function, a macro or a type. Nearly all calls are
+// like that, so it is worth a look before the types are worked out.
+bool Resolver::calls_function(const View &v, uint32_t i) {
+    if (v.t[i] == '>') { // "f<int>(", "static_cast<int>("
+        uint32_t open = angles_start(v, i);
+        if (open && v.t[open - 1] >= K_DYNAMIC_CAST && v.t[open - 1] <= K_CONST_CAST) {
+            return true;
+        }
+        i = open ? open - 1 : i;
+    } else if (v.t[i] == ']') { // "[this]("
+        uint32_t open = v.match ? v.match[i] : uint32_t(NONE);
+        return open != NONE && (!open || !ends_operand(v, open - 1));
+    }
+    enum : uint32_t { VALUES = 1u << CBM_SYM_FIELD | 1u << CBM_SYM_PROPERTY | 1u << CBM_SYM_VARIABLE };
+    uint32_t kinds = v.is_name(i) ? ix.kinds_of(v.name(i)) : 0, place = place_in_body(v, i);
+    bool member = i && (v.t[i - 1] == '.' || v.t[i - 1] == TK_ARROW || v.t[i - 1] == TK_SCOPE);
+    if (!kinds || (!member && place != NONE && find_local(v.name(i), place))) {
+        return false;
+    }
+    if (kinds & VALUES) { // in one class it is a function, in another one a field
+        NameIs is = name_is(v, i);
+        return is == IS_TEMPLATE || is == IS_TYPE;
+    }
+    return true;
+}
+
+// Of "Name" in "a.Name(1)": postfix() would give what the call gives.
+Type Resolver::called_member(const View &v, uint32_t i, const Context &c) {
+    Type t = type_before(v, i - 1, c, nullptr);
+    t = v.t[i - 1] == TK_ARROW ? pointee(t) : t;
+    t.pointers = 0;
+    if (t.kind != T_CLASS) {
+        return t;
+    }
+    Found f;
+    Type r;
+    if (!find_member(t, v.name(i), WANT_ANY, c.file, f)) {
+        r.why = f.why == WHY_NOT_FOUND ? WHY_NO_MEMBER : f.why;
+        return r;
+    }
+    if (f.made) {
+        return made_member_type(f.owner, *f.made, v.name(i));
+    }
+    r.kind = T_FUNCTION;
+    for (uint32_t s : f.group) {
+        if (is_value_kind(ix.decls[s].kind)) {
+            r = value_type(s, &f.owner);
+            r.constant |= t.constant && !r.pointers && !r.ref && !is_mutable(s);
+            r.likely |= t.likely || f.likely;
+            break;
+        }
+    }
+    return r;
+}
+
+// "FType() = default;", "= delete;", "virtual void f() = 0;"
+bool Resolver::ends_declaration(const Body &b, uint32_t i) const {
+    uint16_t next = b.view.at(i + 1);
+    return next == K_DEFAULT || next == K_DELETE ||
+           (next >= TK_NUMBER && next <= TK_ONE && b.view.at(i + 2) == ';' && ix.decls[b.symbol].body_token == NONE);
+}
+
+// Numbers, pointers and enumerations are compared by the language itself: that is preferred to a template that would
+// take them only because it takes everything.
+bool Resolver::takes_everything(uint32_t function, const std::vector<Type> &types) {
+    std::vector<Type> own;
+    const std::vector<Type> &wanted = parameters(function, Type(), own);
+    for (size_t i = 0; i < types.size(); i++) {
+        const Type &t = types[i];
+        bool plain = t.pointers || t.kind == T_BUILTIN || is_enum(t);
+        if (!plain || i >= wanted.size() || wanted[i].kind != T_PARAM || wanted[i].pointers) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // ---- which function ----
@@ -261,6 +381,12 @@ Resolver::Candidate Resolver::find_operator(uint32_t name, const std::vector<Typ
         if (f.known) {
             std::vector<Type> own;
             const std::vector<Type> &wanted = parameters(s, owner, own);
+            for (size_t i = 0; i < given && i < wanted.size(); i++) {
+                if (is_enum(wanted[i]) && is_enum(types[first + i]) &&
+                    !same_class(wanted[i].symbol, types[first + i].symbol)) {
+                    return; // no enumeration is converted to another one: many are called "Type"
+                }
+            }
             int fit = judge_arguments(s, wanted, types.data() + first, given);
             if (fit <= HOPELESS) {
                 return;
@@ -370,13 +496,12 @@ Type Resolver::operated(const View &v, uint32_t sign, const Type &left, const Ty
         result.constant &= result.pointers != 0;
         return result;
     }
-    enum { DEEPEST = 24 };
     std::vector<Type> types = {left};
     if (!one) {
         types.push_back(right);
     }
     uint32_t name = shared.signs[t].empty() ? uint32_t(NONE) : shared.signs[t][0].name; // of ">>" and ">" the first
-    if (depth < DEEPEST && t < CBM_FIRST_NAME) {
+    if (t < CBM_FIRST_NAME && !too_deep(MOST_DEPTH)) {
         depth++;
         Candidate chosen = find_operator(name, types, c);
         Type result;
@@ -439,13 +564,20 @@ Use Resolver::resolve_sign_once(Body &b, uint32_t i, uint32_t wanted) {
     std::vector<Type> types;
     uint32_t next, length = 1;
     if (t == TK_ARROW || t == '[' || t == '(' || (t == TK_INCDEC && behind)) {
-        if (!behind || before == TK_STRING || (t == '(' && wanted != n_call)) {
+        if (!behind || before == TK_STRING || (t == '(' && (wanted != n_call || calls_function(v, i - 1)))) {
             return use;
+        }
+        if (Function own; t == '(' && is_function_kind(ix.decls[b.symbol].kind)) {
+            own = function(b.symbol);
+            if (own.known && own.open == b.origin[i]) {
+                return use; // its parameters
+            }
         }
         if (t != TK_INCDEC && before != ')' && before != ']' && (initializes(v, i) || ends_type(v, i - 1))) {
             return use; // FType Name[2]
         }
-        types.push_back(type_before(v, i, c, nullptr));
+        bool member = t == '(' && i > 2 && v.is_name(i - 1) && (v.t[i - 2] == '.' || v.t[i - 2] == TK_ARROW);
+        types.push_back(member ? called_member(v, i - 1, c) : type_before(v, i, c, nullptr));
         if (t == TK_INCDEC) {
             types.push_back(builtin(K_INT));
         } else if (t != TK_ARROW && is_object(types[0])) {
@@ -469,7 +601,7 @@ Use Resolver::resolve_sign_once(Body &b, uint32_t i, uint32_t wanted) {
         if (!level || (t == '>' && before == '>' && !is_bracket(v, i - 1))) { // the second half of ">>"
             return use;
         }
-        if (t == '=' && (!is_function_kind(ix.decls[b.symbol].kind) || initializes(v, i))) {
+        if (t == '=' && (!is_function_kind(ix.decls[b.symbol].kind) || initializes(v, i) || ends_declaration(b, i))) {
             return use;
         }
         if ((t == '<' || t == '>') && (is_bracket(v, i) || (length == 2 && is_bracket(v, i + 1)))) {
@@ -484,16 +616,20 @@ Use Resolver::resolve_sign_once(Body &b, uint32_t i, uint32_t wanted) {
                 return use;
             }
         }
-        uint32_t start = operand_start(v, i, level == LEVEL_ASSIGN ? level + 1 : level);
-        if (start == NONE) {
-            return undecided(WHY_EXPRESSION);
+        if (const Body::Operands *known = find_operands(b, i)) {
+            types = {known->left, known->right};
+        } else {
+            uint32_t start = operand_start(v, i, level == LEVEL_ASSIGN ? level + 1 : level);
+            if (start == NONE) {
+                return undecided(WHY_EXPRESSION);
+            }
+            Type left = expression(v, start, i, c, next);
+            if (next != i) {
+                return undecided(left.why);
+            }
+            types.push_back(left);
+            types.push_back(expression(v, i + length, v.count, c, next, level == LEVEL_ASSIGN ? level : level + 1));
         }
-        Type left = expression(v, start, i, c, next);
-        if (next != i) {
-            return undecided(left.why);
-        }
-        types.push_back(left);
-        types.push_back(expression(v, i + length, v.count, c, next, level == LEVEL_ASSIGN ? level : level + 1));
     }
     bool members_only = t == TK_ARROW || t == '[' || t == '(' || t == '=';
     if (std::none_of(types.begin(), types.begin() + (members_only ? 1 : ptrdiff_t(types.size())), is_object)) {
@@ -530,6 +666,9 @@ Use Resolver::resolve_sign_once(Body &b, uint32_t i, uint32_t wanted) {
             plain |= is_object(type) && ix.decls[type.symbol].kind == CBM_SYM_ENUM;
         }
         return plain ? use : undecided(WHY_NO_MEMBER);
+    }
+    if ((t == TK_COMPARE || t == '<' || t == '>') && takes_everything(chosen.symbol, types)) {
+        return use;
     }
     if (several && wanted != NONE) {
         written = written_sign(b, i, why);

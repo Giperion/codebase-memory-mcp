@@ -37,6 +37,7 @@ static const struct {
     {"calls selftest", calls_selftest, "the reference as a tool must pass, and with damage it must fail"},
     {"calls answers", calls_answers, "print the reference in the formats of a tool"},
     {"calls selfcheck", calls_selfcheck, "look for calls in the source that the reference does not have"},
+    {"calls lines", calls_lines, "look for calls in the source that a list of a tool does not mention"},
     {"calls show", calls_show, "print source lines together with their calls and uses"},
     {"calls stats", calls_stats, "count what the reference has"},
     {"calls graph", calls_graph, "print the edges of an old graph database, for compare --pairs"},

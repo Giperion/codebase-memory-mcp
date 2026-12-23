@@ -143,8 +143,16 @@ static cbm_source_status_t read_text(cbm_source_t *source, HANDLE file, uint64_t
 enum { SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
 
 cbm_source_status_t cbm_source_read(cbm_source_t *source, const wchar_t *path, uint64_t size) {
-    return read_text(
-        source, CreateFileW(path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL), size);
+    enum { TRIES = 5, WAIT_MS = 20 }; /* somebody is saving it just now */
+    HANDLE file = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < TRIES && file == INVALID_HANDLE_VALUE; i++) {
+        Sleep(i ? WAIT_MS : 0);
+        file = CreateFileW(path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        if (file == INVALID_HANDLE_VALUE && GetLastError() != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+    }
+    return read_text(source, file, size);
 }
 
 cbm_source_status_t cbm_source_read_id(cbm_source_t *source, void *volume, uint64_t id, uint64_t size) {

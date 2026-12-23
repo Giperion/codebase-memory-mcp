@@ -127,7 +127,7 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
  * per-file path. A row whose registry is lazy (Rust) is not built here: the
  * parallel resolver builds it on the first file that needs it. */
 typedef struct {
-    CBMTypeRegistry *by_engine[CBM_PXC_MAX_ENGINES]; /* indexed by engine row */
+    void *by_engine[CBM_PXC_MAX_ENGINES]; /* indexed by engine row; of the engine's own type */
 } CBMCrossLspRegistries;
 
 /* Build one row's shared registry over all defs into out->by_engine[engine].
@@ -136,11 +136,14 @@ typedef struct {
 bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs, int def_count,
                                    CBMCrossLspRegistries *out);
 /* Every row's, in row order. */
+/* Only the rows that cannot resolve a file without their shared registry (C#). */
+void cbm_pxc_build_required_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,
+                                       CBMCrossLspRegistries *out);
 void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,
                                     CBMCrossLspRegistries *out);
 /* The pre-built registry of the engine serving `lang`, or NULL if none was
  * built (or the language has no engine; r may be NULL). */
-CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang);
+void *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang);
 
 void cbm_pxc_filter_stats(uint64_t *defs_registered, uint64_t *build_files, uint64_t *filter_files,
                           uint64_t *filter_failed);

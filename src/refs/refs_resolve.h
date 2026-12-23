@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace refs {
@@ -132,6 +133,16 @@ struct Body {
         uint32_t next;
     };
     std::unordered_map<uint64_t, Known> known;
+    struct Operands { // of an operator with two of them
+        Type left, right;
+    };
+    std::unordered_map<uint32_t, Operands> operands; // by its token
+    struct Result { // of an operator of a class with arguments: "Matrix(1, 2)" stands in a formula many times
+        Type object, type;
+        uint32_t name;
+    };
+    std::vector<Result> results;
+    std::unordered_set<uint32_t> formulas; // where those start that were worked out for them
     View view;
     Context context;
     uint32_t index_of(uint32_t token) const; // NONE: in a branch that was dropped
@@ -153,7 +164,7 @@ struct Use {
     UseKind kind = USE_NONE;
     Reason why = WHY_NONE;
     bool decided = false, likely = false, called = false;
-    bool limited = false;   // undecided, and a limit was hit on the way
+    bool limited = false;   // undecided, or no use at all, and a limit was hit on the way
     bool qualified = false; // A::f(): no virtual dispatch
     bool generated = false; // in code that the header tool writes
     bool sign = false;      // written as an operator
@@ -225,11 +236,19 @@ class Resolver {
     static bool is_destructor(std::string_view name) {
         return name.starts_with("~");
     }
+    bool is_self_alias(uint32_t symbol) const; // typedef struct X X;
+    bool is_specialization(uint32_t cls) const;
+    // The type of a group that the file means.
+    uint32_t meant_type(Range group, uint32_t file) {
+        return choose(group, WANT_TYPE, file);
+    }
     uint32_t real_class(uint32_t cls) const; // where the members of FString are: class UE_STRING_CLASS
     std::string text(const Type &t) const;
     uint32_t arguments(const View &v, uint32_t open) const {
         return count_arguments(v, open);
     }
+    // The '(' of a call of the name at i: "f(", "f<int>(", "(f)(". NONE if there is none.
+    uint32_t call_open(const View &v, uint32_t i) const;
     Type type_before(Body &body, uint32_t i, uint32_t *start = nullptr); // of the expression that ends at token i - 1
 
     // The class that an alias stands for, NONE if it is something else.
@@ -255,7 +274,7 @@ class Resolver {
     bool is_stranger(uint32_t file);
 
     // For questions that are not about a place: starts with a fresh limit.
-    enum { MOST_TRIES = 64 };
+    enum { MOST_TRIES = 64, MOST_DEPTH = 24 };
     void begin() {
         start_place();
         reset_scratch();
@@ -263,7 +282,8 @@ class Resolver {
     // Runs ask() until no limit is hit. False if that does not happen: the answer may lack something.
     template <class F> bool try_hard(F ask) {
         uint32_t before = 0;
-        for (int i = 0; i < MOST_TRIES && (!i || learnt != before); i++) {
+        spent = 0;
+        for (int i = 0; i < MOST_TRIES && spent < MOST_SPENT && (!i || learnt != before); i++) {
             before = learnt;
             begin();
             ask();
@@ -277,7 +297,7 @@ class Resolver {
     }
 
     const RefIndex &ix;
-    bool any_overload = false; // the class of a method is enough, do not look for the best overload
+    bool any_overload = false; // for the name that is asked for its class is enough, not the best overload
 
   private:
     struct Found {
@@ -313,9 +333,10 @@ class Resolver {
     // Facts that were found out on the way are, so another try gets further, and what was in the way is found out in
     // between. So only what is too much work by itself remains, and the answer does not depend on what was asked
     // before.
-    enum : uint32_t { MOST_WORK = 6000, MOST_TOTAL = 60000, MOST_PENDING = 16 };
+    enum : uint32_t { MOST_WORK = 6000, MOST_TOTAL = 60000, MOST_SPENT = 120000, MOST_PENDING = 16 };
     uint32_t work = 0;   // for the place or the innermost pending fact
     uint32_t total = 0;  // since the last call from outside
+    uint32_t spent = 0;  // in all tries together
     uint32_t learnt = 0; // counts what was found out and kept; if a try adds nothing, another one is of no use
     enum FactKind : uint8_t { FACT_ALIAS, FACT_VALUE, FACT_BASES, FACT_MADE, FACT_PARAMETERS, FACT_SPECIAL };
     struct Pending { // a fact that is being found out, and what to go on with afterwards
@@ -344,13 +365,21 @@ class Resolver {
     bool begin_fact(FactKind kind, uint32_t symbol); // false: it cannot be found out now
     bool end_fact();                                 // true if the value may be stored
     void hit_limit() {
+        if (blocked.symbol == NONE && !pending.empty()) {
+            blocked = {pending.back().kind, pending.back().symbol};
+        }
         limited = true;
     }
+    // Is this too deep within other things? What is behind a limit like that is found out by itself, or not at all.
+    bool too_deep(int most) {
+        if (depth > most) {
+            hit_limit();
+        }
+        return depth > most;
+    }
     bool too_much() {
+        spent++;
         if (++work > MOST_WORK || ++total > MOST_TOTAL) {
-            if (work <= MOST_WORK && blocked.symbol == NONE && !pending.empty()) {
-                blocked = {pending.back().kind, pending.back().symbol};
-            }
             hit_limit();
             return true;
         }
@@ -379,9 +408,16 @@ class Resolver {
     Memory permanent;                                             // for the facts that all threads share
     std::vector<std::unique_ptr<std::vector<Type>>> unsure_bases; // that could not be stored; until the next body
     mutable uint32_t regions_file = NONE;
-    mutable std::vector<std::pair<uint32_t, uint32_t>> regions; // start, symbol
+    struct Region {                     // of a symbol
+        uint32_t start, symbol, around; // `around`: the region that it lies in
+        bool operator<(const Region &o) const {
+            return start != o.start ? start < o.start : symbol < o.symbol;
+        }
+    };
+    mutable std::vector<Region> regions;
     void read_regions(uint32_t file) const;
     uint32_t enclosing_scope(uint32_t file, uint32_t token) const;
+    uint32_t local_class(const Local &l) const; // a class of the function itself, NONE if the index does not have it
     struct Closure {
         uint32_t file = NONE;
         std::vector<uint32_t> files; // sorted: what the file includes, directly or not
@@ -399,7 +435,7 @@ class Resolver {
     };
     std::vector<Cached> cache;
     struct CachedLookup {
-        uint32_t name = NONE, scope = NONE, file = NONE, want = 0;
+        uint32_t name = NONE, scope = NONE, file = NONE, want = 0, self = NONE;
         Found found;
     };
     std::vector<CachedLookup> lookups;
@@ -409,12 +445,15 @@ class Resolver {
         bool ambiguous = false;
     };
     std::vector<CachedChoice> choices;
+    CachedChoice &choice(Range g, uint32_t file, uint32_t want) {
+        uint64_t key = uint64_t(g.first - ix.index->by_scope) << 32 | file;
+        return choices[(key ^ want * 0xD6E8FEB86659FD93ull) * 0x9E3779B97F4A7C15ull >> 48];
+    }
     enum Sight : uint32_t { NOT_THERE, HIDDEN, VISIBLE };
     Sight visibility(Range g, uint32_t want, uint32_t file);
     bool is_generated(
         uint32_t name) const; // by Unreal's header tool: StaticClass(), StaticStruct(), IFoo::Execute_Bar()
     Type generated_type(uint32_t name) const;
-    bool is_self_alias(uint32_t symbol) const; // typedef struct X X;
     uint32_t choose_uncached(Range g, uint32_t want, uint32_t file, bool *ambiguous);
 
     void *allocate(size_t bytes) {
@@ -441,7 +480,7 @@ class Resolver {
 
     // lookup
     bool wanted(uint32_t symbol, uint32_t want, uint32_t file) const;
-    bool any_wanted(Range g, uint32_t want, uint32_t file) const;
+    bool any_wanted(Range g, uint32_t want, uint32_t file);
     uint32_t choose(Range g, uint32_t want, uint32_t file, bool *ambiguous = nullptr);
     bool find_member(const Type &cls, uint32_t name, uint32_t want, uint32_t file, Found &out, int level = 0);
     Found lookup(uint32_t name, uint32_t want, const Context &c);
@@ -464,7 +503,6 @@ class Resolver {
     const Type *parse_args(const View &v, const Path::Part &part, const Context &c, uint32_t &count);
     // The class template or its specialization for these arguments.
     uint32_t specialization(uint32_t cls, const Type *args, uint32_t count);
-    bool is_specialization(uint32_t cls) const;
     const std::vector<Type> &special_arguments(uint32_t cls, std::vector<Type> &own);
     int fits_specialization(const Type &wanted, const Type &given);
     std::string_view number_text(const Type &number);
@@ -481,7 +519,8 @@ class Resolver {
     Type element(const Type &t);      // of "[]"
     static Type element_of(const Type &container, uint32_t arg);
     Type range_element(const Type &t); // of "for (x : t)"
-    Type call_operator(const Type &t, const char *op, uint32_t name);
+    Type call_operator(const Type &t, uint32_t name);
+    Type call_operator_uncached(const Type &t, uint32_t name);
     std::vector<Type> read_bases_in(uint32_t cls, const Context &c);
 
     // expressions
@@ -523,8 +562,14 @@ class Resolver {
     bool same_class(uint32_t a, uint32_t b) const;
     std::vector<Type> argument_types(const View &v, uint32_t open, const Context &c);
     // The function that a call means; `open` NONE: named without a call. Owner: the class that declares it.
-    Candidate choose_overload(const Found &f, const View &v, uint32_t open, const Context &c, uint16_t *fitting);
-    bool imports(uint32_t cls, uint32_t name); // "using Base::Name;" in the class
+    // `any`: one that fits the number of arguments is enough.
+    Candidate choose_overload(const Found &f, const View &v, uint32_t open, const Context &c, uint16_t *fitting,
+                              bool any = false);
+    bool imports(uint32_t cls, uint32_t name);            // "using Base::Name;" in the class
+    bool is_kept(const View &v, const Context &c) const { // what comes out can be kept in the body
+        return body && v.t == body->view.t && &c == &body->context && !limited && depth < DEEPEST_KEPT;
+    }
+    enum { DEEPEST_KEPT = 20 };
     uint32_t place_in_body(const View &v, uint32_t i) const {
         return !body ? uint32_t(NONE) : v.t == body->view.t ? i : v.place;
     }
@@ -534,6 +579,9 @@ class Resolver {
     static int operator_level(const View &v, uint32_t i, uint32_t &length); // 0 = none with two operands
     static bool is_object(const Type &t) {                                  // operators of classes may take it
         return t.kind == T_CLASS && !t.pointers;
+    }
+    bool is_enum(const Type &t) const {
+        return is_object(t) && ix.decls[t.symbol].kind == CBM_SYM_ENUM;
     }
     Type operated(const View &v, uint32_t sign, const Type &left, const Type &right, const Context &c);
     Candidate find_operator(uint32_t name, const std::vector<Type> &types, const Context &c);
@@ -545,7 +593,13 @@ class Resolver {
     bool is_bracket(const View &v, uint32_t i);   // the '<' or '>' at i encloses template arguments
     bool is_bracket_at(const View &v, uint32_t i);
     uint32_t operand_start(const View &v, uint32_t i, int level); // of the left operand of the operator at i
-    bool initializes(const View &v, uint32_t i) const;            // the '=' at i belongs to a declaration
+    static uint32_t formula_start(const View &v, uint32_t i);     // of the whole expression around it
+    const Body::Operands *find_operands(Body &b, uint32_t i);
+    bool initializes(const View &v, uint32_t i) const; // the '=' at i belongs to a declaration
+    bool ends_declaration(const Body &b, uint32_t i) const;
+    bool calls_function(const View &v, uint32_t i);
+    Type called_member(const View &v, uint32_t i, const Context &c);
+    bool takes_everything(uint32_t function, const std::vector<Type> &types); // a template for whatever comes
     Sign written_sign(Body &b, uint32_t i, Reason &why);
     Use resolve_sign_once(Body &b, uint32_t i, uint32_t wanted);
     SourceText source, number_source;
@@ -567,6 +621,9 @@ class Resolver {
         return std::none_of(text.begin(), text.end(), [](char c) { return c >= 'a' && c <= 'z'; });
     }
     static bool is_core(std::string_view path); // other files get its macros even if they do not include it themselves
+    bool gets_core(uint32_t file) {             // but not all
+        return !is_stranger(file);
+    }
     // The name is a macro for this file. `sure`: not only by its capital letters.
     bool macro_here(uint32_t name, uint32_t file, bool sure = false);
     int macro_value(uint32_t name, int level, bool rough);
@@ -574,8 +631,15 @@ class Resolver {
     const std::vector<std::pair<uint32_t, uint32_t>> &inactive_ranges(uint32_t file, bool rough = false);
     bool is_inactive(uint32_t file, uint32_t token, bool rough = false);
     bool takes_arguments(uint32_t macro) const;
+    // Parameters of the macro that stand behind "." "->" or "::" in what it becomes: "this->Assert.param". One bit
+    // each.
+    uint32_t member_parameters(uint32_t macro);
+    std::vector<uint32_t> macros; // for which it is running
+    bool macro_circle = false;
+    bool is_member_argument(Body &b, uint32_t i);
     bool is_mutable(uint32_t field) const;
-    bool reaches_macro(uint32_t macro, uint32_t file); // an #include leads to it, or it is one of the core
+    // An #include leads to it, or it is one of the core; and no condition switches it off.
+    bool reaches_macro(uint32_t macro, uint32_t file);
     uint32_t macro_definition(uint32_t name, uint32_t file, bool *ambiguous = nullptr);
     size_t expand(const std::vector<Token> &in, size_t i, uint32_t file, std::vector<Token> &out, int level);
     std::unique_ptr<Expansion> expansion(const View &v, uint32_t i, uint32_t file, uint32_t *behind);
@@ -593,7 +657,9 @@ class Resolver {
     void find_locals(Body &b);
     void read_made_parameters(Body &b);
     bool local_member(const Type &t, uint32_t name, Type &out); // of a class defined in the function
-    void read_declaration(Body &b, uint32_t i, uint32_t scope_end, bool parameter);
+    enum DeclarationIn { IN_STATEMENT, IN_PARAMETERS, IN_CONDITION, IN_CATCH, IN_MACRO };
+    void read_declaration(Body &b, uint32_t i, uint32_t scope_end, DeclarationIn in);
+    bool is_operand(Body &b, uint32_t i, const Path &p);
     void read_parameters(Body &b, uint32_t open, uint32_t scope_end);
     uint32_t statement_end(const View &v, uint32_t i) const;
 
@@ -603,23 +669,31 @@ class Resolver {
         body = &b;
         Use use;
         uint32_t before = 0;
-        for (int tries = 0; tries < MOST_TRIES && (!tries || learnt != before); tries++) {
+        spent = 0;
+        for (int tries = 0; tries < MOST_TRIES && spent < MOST_SPENT && (!tries || learnt != before); tries++) {
             before = learnt;
             start_place();
             use = once();
-            use.limited = !use.decided && limited;
-            if (!use.limited) {
+            use.limited = limited;
+            if (!limited) {
                 break;
             }
             unblock();
+        }
+        if (use.limited && use.decided) { // something that was not found out may speak for another one
+            use.likely = true;
+            use.limited = false;
         }
         blocked = Blocked();
         body = nullptr; // it belongs to the caller
         return use;
     }
+    void reload_large(Body &b, uint32_t token);
     Use resolve_once(Body &b, uint32_t i);
     bool resolve_destructor(Body &b, const View &v, uint32_t i, Use &use);
-    Use resolve_expanded(Body &body, uint32_t i); // after the expansion of the macro call around i
+    // After the expansion of the macro call around i. `member`: only if the token is behind "." there, whatever it
+    // means.
+    Use resolve_expanded(Body &body, uint32_t i, bool member = false);
     Type type_before(const View &v, uint32_t i, const Context &c, uint32_t *start);
     void decide(Use &use, Found f, const View &v, uint32_t i, const Context &c);
 

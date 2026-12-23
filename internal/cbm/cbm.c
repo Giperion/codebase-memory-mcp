@@ -3019,7 +3019,10 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
                           CBM_SOURCE_ORIGIN_RAW, NULL);
         }
         if (language == CBM_LANG_CSHARP) {
-            cbm_run_cs_lsp(a, result, source, source_len, root);
+            result->cs_facts = cbm_cs_collect_facts(a, source, root);
+            if (!include_scope || !include_scope->resolve_later) {
+                cbm_run_cs_lsp(a, result, source, root);
+            }
         }
         if (language == CBM_LANG_RUST) {
             cbm_run_rust_lsp(a, result, source, source_len, root);

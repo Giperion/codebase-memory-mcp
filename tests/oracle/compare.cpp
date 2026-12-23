@@ -328,9 +328,19 @@ static void judge_reference(const Reference &ref, ToolFile &tool, const Settings
     }
 }
 
+// Inside of a class in the body of a function: clangd does not list those.
+static bool is_in_function(const Reference &ref, const ToolSymbol &t) {
+    std::string scope = "::" + normal_name(t.scope) + "::";
+    return std::any_of(ref.symbols.begin(), ref.symbols.end(), [&](const RefSymbol &s) {
+        return (s.kind == "function" || s.kind == "method") && s.line <= t.line && t.line <= s.end_line &&
+               scope.find("::" + normal_name(s.name) + "::") != std::string::npos;
+    });
+}
+
 static bool tolerated(const Reference &ref, const ToolSymbol &t, const Settings &settings) {
     auto is_friend = [&](int line) { return std::count(ref.friends.begin(), ref.friends.end(), line) > 0; };
-    if (ref.is_inactive(t.line) || t.kind == "test" || is_friend(t.line) || is_friend(t.line - 1)) {
+    if (ref.is_inactive(t.line) || is_in_function(ref, t) || t.kind == "test" || is_friend(t.line) ||
+        is_friend(t.line - 1)) {
         return true; // the name of a friend may stand on the line after the keyword
     }
     std::string name = normal_name(t.name);

@@ -60,7 +60,7 @@ static const char *project_of(const ni_join_t *j) {
     return j->b->project ? j->b->project : "";
 }
 
-static bool lay_out(writer_t *w, const char *path) {
+static bool lay_out(writer_t *w, const char *path, bool in_memory) {
     const ni_join_t *j = &w->join;
     uint64_t text, word_text;
     ni_header_t head = {.magic = NI_MAGIC,
@@ -111,7 +111,8 @@ static bool lay_out(writer_t *w, const char *path) {
         end = head.span[i].offset + sizes[i];
     }
     head.file_size = end + CBM_NM_READABLE;
-    if (j->local_name_count >= UINT32_MAX || !ni_output_open(&w->out, path, head.file_size)) {
+    if (j->local_name_count >= UINT32_MAX ||
+        !(in_memory ? ni_output_open_memory : ni_output_open)(&w->out, path, head.file_size)) {
         return false;
     }
     memcpy(w->out.base, &head, sizeof(head));
@@ -511,12 +512,17 @@ static bool write_index(writer_t *w) {
     }
     ((uint32_t *)section(w, NI_GROUPS))[j->name_count] = j->symbol_count;
     ni_header_t *head = (ni_header_t *)(void *)w->out.base;
-    head->body = ni_body_checksum(head, w->out.base);
+    head->body = w->out.in_memory ? 0 : ni_body_checksum(head, w->out.base);
     head->checksum = ni_checksum(head, w->out.base);
     return !j->failed;
 }
 
-bool cbm_name_builder_finish(cbm_name_builder_t *b, const char *path) {
+typedef struct {
+    bool in_memory;
+    uint64_t file, changed; /* see cbm_name_builder_finish_in_memory() */
+} goal_t;
+
+static bool finish(cbm_name_builder_t *b, const char *path, goal_t goal) {
     writer_t *w = b && path ? calloc(1, sizeof(*w)) : NULL;
     if (!w) {
         return false;
@@ -524,7 +530,8 @@ bool cbm_name_builder_finish(cbm_name_builder_t *b, const char *path) {
     ni_join_t *j = &w->join;
     bool done = ni_join_begin(j, b) && ni_join_files(j) && ni_join_names(j) && ni_join_scopes(j);
     w->fame = done ? calloc(j->name_count + 1ull, sizeof(*w->fame)) : NULL;
-    done = w->fame && lay_out(w, path) && write_index(w) && ni_output_publish(&w->out);
+    done = w->fame && lay_out(w, path, goal.in_memory) && write_index(w) &&
+           (goal.in_memory ? ni_output_publish_memory(&w->out, goal.file, goal.changed) : ni_output_publish(&w->out));
     ni_output_drop(&w->out);
     ni_join_end(j);
     free(w->fame);
@@ -533,4 +540,16 @@ bool cbm_name_builder_finish(cbm_name_builder_t *b, const char *path) {
     free(w->cursor);
     free(w);
     return done;
+}
+
+bool cbm_name_builder_finish(cbm_name_builder_t *b, const char *path) {
+    bool done = finish(b, path, (goal_t){0});
+    if (done) {
+        cbm_name_index_forget(path);
+    }
+    return done;
+}
+
+bool cbm_name_builder_finish_in_memory(cbm_name_builder_t *b, const char *path, uint64_t file, uint64_t changed) {
+    return finish(b, path, (goal_t){true, file, changed});
 }

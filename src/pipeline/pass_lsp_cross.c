@@ -14,6 +14,8 @@
  * multiple times if the pipeline gains a re-run path later.
  */
 #include "pipeline/pass_lsp_cross.h"
+#include "lsp/cs_world.h"
+#include "lsp/rust_names.h"
 
 #include "pipeline/lsp_surface.h"
 #include "foundation/mem_core.h"
@@ -236,6 +238,50 @@ static const char *pxc_qn_leaf(const char *name) {
 static void pxc_fold_fields(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef *defs, int start,
                             int end, CBMLanguage lang);
 
+/* Carry what a C# file declares, as one pseudo definition (lsp/cs_world.h). */
+static void pxc_build_cs_facts(const CBMFileResult *fr, const char *module_qn, CBMArena *arena,
+                               CBMLSPDef *dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->qualified_name = module_qn;
+    dst->short_name = pxc_qn_leaf(module_qn);
+    dst->label = CBM_CS_FACTS_LABEL;
+    dst->def_module_qn = module_qn;
+    dst->embedded_types = cbm_arena_strdup(arena, fr->cs_facts);
+    dst->lang = CBM_LANG_CSHARP;
+}
+
+/* Carry the `use` items of a Rust file, as one pseudo definition (lsp/rust_names.h). */
+static void pxc_build_rust_uses(const CBMFileResult *fr, const char *module_qn, CBMArena *arena,
+                                CBMLSPDef *dst) {
+    size_t len = 1;
+    for (int i = 0; i < fr->imports.count; i++) {
+        const CBMImport *im = &fr->imports.items[i];
+        if (im->local_name && im->module_path) {
+            len += strlen(im->local_name) + strlen(im->module_path) + 2;
+        }
+    }
+    char *text = cbm_arena_alloc(arena, len);
+    char *p = text;
+    for (int i = 0; text && i < fr->imports.count; i++) {
+        const CBMImport *im = &fr->imports.items[i];
+        if (im->local_name && im->module_path && !strpbrk(im->module_path, "|=") &&
+            !strpbrk(im->local_name, "|=")) {
+            p += snprintf(p, len - (size_t)(p - text), "%s%s=%s", p > text ? "|" : "", im->local_name,
+                          im->module_path);
+        }
+    }
+    if (text) {
+        *p = '\0';
+    }
+    memset(dst, 0, sizeof(*dst));
+    dst->qualified_name = module_qn;
+    dst->short_name = pxc_qn_leaf(module_qn);
+    dst->label = CBM_RUST_USES_LABEL;
+    dst->def_module_qn = module_qn;
+    dst->embedded_types = text;
+    dst->lang = CBM_LANG_RUST;
+}
+
 /* Carry one Rust type-level impl independently of any method definition.
  * `impl Trait for Type {}` is semantically meaningful even when the block is
  * empty (the trait may provide defaults), so attaching the relation only to
@@ -285,8 +331,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
         }
         total += file_defs;
         if (files[i].language == CBM_LANG_RUST) {
-            total += impls;
+            total += impls + 1;
         }
+        total += files[i].language == CBM_LANG_CSHARP;
     }
     if (total == 0) {
         *out_count = 0;
@@ -341,7 +388,11 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
         }
         /* The file's fields onto their owner types, as the engine row says. */
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language);
+        if (fr->cs_facts) {
+            pxc_build_cs_facts(fr, def_modules[fi], arena, &defs[idx++]);
+        }
         if (files[fi].language == CBM_LANG_RUST) {
+            pxc_build_rust_uses(fr, def_modules[fi], arena, &defs[idx++]);
             for (int ii = 0; ii < fr->impl_traits.count; ii++) {
                 if (pxc_build_rust_impl_relation(arena, &fr->impl_traits.items[ii], project_name,
                                                  files[fi].rel_path, def_modules[fi],
@@ -809,6 +860,7 @@ typedef struct {
  * result afterwards). */
 typedef struct {
     CBMTypeRegistry *reg;
+    const void *shared; /* what the engine's build_registry returned */
     CBMLSPDef *defs;
     int def_count;
     CBMArena *scratch;
@@ -826,11 +878,14 @@ struct pxc_engine {
     int lang_count;
     /* The shared registry over all defs: built once per run, finalized and
      * sealed before any walk reads it (NULL: the engine has none). */
-    CBMTypeRegistry *(*build_registry)(CBMArena *arena, CBMLSPDef *defs, int def_count);
+    void *(*build_registry)(CBMArena *arena, CBMLSPDef *defs, int def_count);
     /* build_registry is not built with the others: the parallel driver builds
      * it on the first file that needs it (rust_shared_get), and a walk then
      * reads it directly, with no per-file overlay. */
     bool registry_lazy;
+    /* What build_registry returns is no CBMTypeRegistry: a walk reads it
+     * directly, there is nothing to lay a per-file overlay over. */
+    bool registry_own;
     pxc_walk_fn run_with_registry; /* NULL: no walk against a registry */
     pxc_walk_fn run_one;           /* NULL: no per-file walk */
     /* The per-file def list is the whole project's, never the module filter's:
@@ -850,6 +905,10 @@ struct pxc_engine {
 };
 
 /* ── C, C++ ── */
+
+static void *pxc_c_build(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    return cbm_c_build_cross_registry(arena, defs, def_count);
+}
 
 static void pxc_c_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     bool cpp_mode = (f->lang != CBM_LANG_C);
@@ -875,17 +934,68 @@ static void pxc_c_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── C# ── */
 
+static void *pxc_cs_build(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    return cbm_cs_build_world(arena, defs, def_count);
+}
+
 static void pxc_cs_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
-    cbm_run_cs_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, w->reg,
-                                       f->imp_vals, f->imp_count, f->result->cached_tree, w->out);
+    cbm_run_cs_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, w->shared,
+                         f->result->cached_tree, &f->result->calls, &f->result->usages, w->out,
+                         w->synthetic);
 }
 
 /* ── Rust ── */
+
+static void *pxc_rust_build(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    return cbm_rust_build_cross_registry(arena, defs, def_count);
+}
+
+static size_t pxc_site_slot(uint32_t start, uint32_t end, size_t mask) {
+    uint32_t h = start * 2654435761u ^ end * 40503u;
+    return (h ^ (h >> 15)) & mask;
+}
+
+/* `impl Node` in a file that does not declare Node: the walk knows the declared
+ * type, the graph names the methods after the file. Rows are joined to calls by
+ * the caller's name, so each takes the name its call carries. */
+static void pxc_rows_take_callers(const pxc_file_t *f, CBMArena *scratch, CBMResolvedCallArray *rows) {
+    const CBMCallArray *calls = &f->result->calls;
+    size_t slots = 16;
+    while (slots < (size_t)calls->count * 2) {
+        slots *= 2;
+    }
+    const CBMCall **table = cbm_arena_calloc(scratch, slots * sizeof(*table));
+    if (!table || rows->count == 0) {
+        return;
+    }
+    for (int i = 0; i < calls->count; i++) {
+        const CBMCall *c = &calls->items[i];
+        if (c->site_end_byte > c->site_start_byte && c->enclosing_func_qn) {
+            size_t at = pxc_site_slot(c->site_start_byte, c->site_end_byte, slots - 1);
+            while (table[at]) {
+                at = (at + 1) & (slots - 1);
+            }
+            table[at] = c;
+        }
+    }
+    for (int i = 0; i < rows->count; i++) {
+        CBMResolvedCall *r = &rows->items[i];
+        for (size_t at = pxc_site_slot(r->site_start_byte, r->site_end_byte, slots - 1); table[at];
+             at = (at + 1) & (slots - 1)) {
+            if (table[at]->site_start_byte == r->site_start_byte &&
+                table[at]->site_end_byte == r->site_end_byte) {
+                r->caller_qn = table[at]->enclosing_func_qn;
+                break;
+            }
+        }
+    }
+}
 
 static void pxc_rust_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_rust_lsp_cross_with_registry(
         w->scratch, f->source, f->source_len, f->module_qn, w->reg, f->imp_keys, f->imp_vals,
         f->imp_count, f->result->cached_tree, cbm_pxc_get_rust_manifest(), w->out, w->synthetic);
+    pxc_rows_take_callers(f, w->scratch, w->out);
 }
 
 static void pxc_rust_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
@@ -908,7 +1018,7 @@ static const pxc_engine_t pxc_engines[] = {
     {.name = "c",
      .langs = {CBM_LANG_C, CBM_LANG_CPP},
      .lang_count = 2,
-     .build_registry = cbm_c_build_cross_registry,
+     .build_registry = pxc_c_build,
      .run_with_registry = pxc_c_run_registry,
      .run_one = pxc_c_run_defs,
      .field_owner_label = "Class"},
@@ -917,16 +1027,18 @@ static const pxc_engine_t pxc_engines[] = {
     {.name = "cs",
      .langs = {CBM_LANG_CSHARP},
      .lang_count = 1,
-     .build_registry = cbm_cs_build_cross_registry,
+     .build_registry = pxc_cs_build,
+     .registry_own = true,
      .run_with_registry = pxc_cs_run_registry},
     {.name = "rust",
      .langs = {CBM_LANG_RUST},
      .lang_count = 1,
-     .build_registry = cbm_rust_build_cross_registry,
+     .build_registry = pxc_rust_build,
      .registry_lazy = true,
      .run_with_registry = pxc_rust_run_registry,
      .run_one = pxc_rust_run_defs,
-     .unfiltered_defs = true},
+     .unfiltered_defs = true,
+     .field_owner_label = "Struct"},
 };
 
 enum { PXC_ENGINE_COUNT = (int)(sizeof(pxc_engines) / sizeof(pxc_engines[0])) };
@@ -981,7 +1093,16 @@ void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_co
     }
 }
 
-CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang) {
+void cbm_pxc_build_required_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,
+                                       CBMCrossLspRegistries *out) {
+    for (int e = 0; e < PXC_ENGINE_COUNT; e++) {
+        if (!pxc_engines[e].run_one) {
+            (void)cbm_pxc_build_engine_registry(e, arena, defs, def_count, out);
+        }
+    }
+}
+
+void *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang) {
     int e = r ? cbm_pxc_engine_of_lang(lang) : -1;
     return e >= 0 ? r->by_engine[e] : NULL;
 }
@@ -1098,7 +1219,7 @@ static void pxc_fold_fields(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef 
 }
 
 /* One walk in its own scratch arena; its output joins the file's result. */
-static void pxc_walk_registry(const pxc_engine_t *e, const pxc_file_t *f, CBMTypeRegistry *shared,
+static void pxc_walk_registry(const pxc_engine_t *e, const pxc_file_t *f, void *shared,
                               bool overlay) {
     CBMArena scratch;
     pxc_scratch_take(PXC_SCRATCH_DISPATCH, &scratch);
@@ -1117,7 +1238,11 @@ static void pxc_walk_registry(const pxc_engine_t *e, const pxc_file_t *f, CBMTyp
     }
     CBMResolvedCallArray out = {0};
     CBMCallArray synthetic_calls = {0};
-    pxc_walk_t walk = {.reg = reg, .scratch = &scratch, .out = &out, .synthetic = &synthetic_calls};
+    pxc_walk_t walk = {.reg = reg,
+                       .shared = shared,
+                       .scratch = &scratch,
+                       .out = &out,
+                       .synthetic = &synthetic_calls};
     e->run_with_registry(f, &walk);
     pxc_append_results(&f->result->arena, &f->result->resolved_calls, &out);
     pxc_append_synthetic_calls(&f->result->arena, &f->result->calls, &synthetic_calls);
@@ -1214,9 +1339,9 @@ void cbm_pxc_dispatch_file(CBMLanguage lang, CBMFileResult *result, const char *
                     .imp_keys = imp_keys,
                     .imp_vals = imp_vals,
                     .imp_count = imp_count};
-    CBMTypeRegistry *prebuilt = cbm_pxc_registry_for_lang(cross_registries, lang);
+    void *prebuilt = cbm_pxc_registry_for_lang(cross_registries, lang);
     if (prebuilt && e && e->run_with_registry) {
-        pxc_walk_registry(e, &f, prebuilt, true);
+        pxc_walk_registry(e, &f, prebuilt, !e->registry_own);
         return;
     }
     /* Fallback: gopls per-file filter + per-file registry build. An engine

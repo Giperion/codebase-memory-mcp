@@ -2,8 +2,12 @@
  *
  * The first question about a project lists its files once (UE: 0.6 s); if the server knows the project from its start,
  * that has happened already. From then on Windows reports changes (folder_watch.h), so that a question without changes
- * costs nothing, and one after a change waits for the update (UE: about 1.5 s). An answer is therefore as new as the
- * question. Where Windows cannot watch, the files are listed again after a few seconds. */
+ * costs nothing, and one after a change waits for the update (UE: about 1 s). An answer is therefore as new as the
+ * question. Where Windows cannot watch, the files are listed again after a few seconds.
+ *
+ * An update after a few changes stays in the memory of this process, see cbm_name_stage_opts_t.in_memory; after many
+ * the index file is written. If another process has replaced it, the files are looked at again. What could not be read
+ * is named in every answer, and every question tries again. */
 #ifndef CBM_MCP_UPDATE_H
 #define CBM_MCP_UPDATE_H
 

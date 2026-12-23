@@ -256,8 +256,7 @@ Use Resolver::resolve_keyword(uint32_t file, uint32_t token, uint32_t wanted) {
 // there is none, the nearest.
 uint32_t Resolver::macro_definition(uint32_t name, uint32_t file, bool *ambiguous) {
     Range all = group(0, name);
-    uint64_t h = (uint64_t(all.first - ix.index->by_scope) << 32 | file) * 0x9E3779B97F4A7C15ull;
-    CachedChoice &c = choices[h >> 48];
+    CachedChoice &c = choice(all, file, WANT_MACRO);
     if (c.first == all.first && c.file == file && c.want == WANT_MACRO) {
         if (ambiguous) {
             *ambiguous = c.ambiguous;
@@ -276,15 +275,16 @@ uint32_t Resolver::macro_definition(uint32_t name, uint32_t file, bool *ambiguou
             continue;
         }
         bool general = is_default(s); // the special ones come first: "Clang/...", "Windows/..."
+        bool core = is_core(ix.path(sym.file)) && gets_core(file);
         int score = common_folders(ix.path(sym.file), ix.path(file)) * 4 - (general ? 300 : 0) -
                     (marks & FILE_ASIDE && !(own & FILE_ASIDE) ? 500 : 0) -
                     (is_inactive(sym.file, sym.name_token) ? 8000 : 0);
         if (sym.file == file) {
             score += 4000;
         } else {
-            score += (sees(file, sym.file)         ? 2000 + !general
-                      : is_core(ix.path(sym.file)) ? 2000
-                                                   : 0) -
+            score += (sees(file, sym.file) ? 2000 + !general
+                      : core               ? 2000
+                                           : 0) -
                      (marks & FILE_OTHER_PLATFORM ? 6000 : 0);
         }
         tie = score == best_score ? tie || ix.decls[best].file != sym.file : tie && score < best_score;
@@ -304,9 +304,87 @@ bool Resolver::takes_arguments(uint32_t macro) const {
     return file_view(ix.decls[macro].file).at(ix.decls[macro].name_token + 1) == TK_MACRO_PARAMETERS;
 }
 
+uint32_t Resolver::member_parameters(uint32_t macro) {
+    enum { MOST = 32 };
+    if (const uint32_t *known = shared.member_parameters.find(macro)) {
+        return *known;
+    }
+    const ni_decl_t &def = ix.decls[macro];
+    View v = file_view(def.file);
+    uint32_t i = def.name_token + 1, found = 0;
+    if (!takes_arguments(macro)) {
+        return 0;
+    }
+    if (std::find(macros.begin(), macros.end(), macro) != macros.end()) { // of two files, each names the other one
+        macro_circle = true;
+        return 0;
+    }
+    macros.push_back(macro);
+    std::vector<uint32_t> parameters;
+    for (i += 2; i < v.count && v.t[i] != ')' && v.t[i] != TK_LINE_END; i++) {
+        if (v.is_name(i) || (v.t[i] == TK_ELLIPSIS && !v.is_name(i - 1))) {
+            parameters.push_back(v.is_name(i) ? v.name(i) : shared.n_va_args);
+        }
+    }
+    struct Call { // of another macro
+        uint32_t argument, members;
+    };
+    std::vector<Call> calls;
+    for (i++; i < v.count && v.t[i] != TK_LINE_END; i++) {
+        uint16_t t = v.t[i], before = v.t[i - 1];
+        if (t == '(' || t == '[') {
+            bool other = t == '(' && v.name(i - 1) != def.name && shared.is_macro(v.name(i - 1));
+            uint32_t called = other ? macro_definition(v.name(i - 1), def.file) : uint32_t(NONE);
+            calls.push_back({0, called == NONE ? 0 : member_parameters(called)});
+        } else if ((t == ')' || t == ']') && !calls.empty()) {
+            calls.pop_back();
+        } else if (t == ',' && !calls.empty()) {
+            calls.back().argument++;
+        }
+        size_t k = size_t(std::find(parameters.begin(), parameters.end(), v.name(i)) - parameters.begin());
+        if (!v.is_name(i) || k >= std::min<size_t>(parameters.size(), MOST)) {
+            continue;
+        }
+        bool passed = (before == '(' || before == ',') && !calls.empty() && calls.back().argument < MOST;
+        if (before == '.' || before == TK_ARROW || before == TK_SCOPE ||
+            (passed && (calls.back().members >> calls.back().argument & 1))) {
+            found |= 1u << k;
+        }
+    }
+    macros.pop_back();
+    bool sound = !macro_circle;
+    macro_circle &= !macros.empty();
+    return sound ? *shared.member_parameters.store(macro, found) : found;
+}
+
+// Is the name at i the start of an argument that ends up behind "." or "->"?
+bool Resolver::is_member_argument(Body &b, uint32_t i) {
+    enum { MOST = 32 };
+    const View &v = b.view;
+    uint32_t number = 0, k = i - 1;
+    for (; k && v.t[k] != '('; k--) {
+        uint16_t t = v.t[k];
+        if (t == ';' || t == '{' || t == '[') {
+            return false;
+        }
+        number += t == ',';
+        if (t == ')' || t == ']' || t == '}') {
+            if (v.match[k] == NONE || !v.match[k]) {
+                return false;
+            }
+            k = v.match[k];
+        }
+    }
+    if (!k || !v.is_name(k - 1) || number >= MOST || !macro_here(v.name(k - 1), b.file)) {
+        return false;
+    }
+    return member_parameters(macro_definition(v.name(k - 1), b.file)) >> number & 1;
+}
+
 bool Resolver::reaches_macro(uint32_t macro, uint32_t file) {
     uint32_t there = ix.decls[macro].file;
-    return is_core(ix.path(there)) || sees(file, there);
+    return !is_inactive(there, ix.decls[macro].name_token) &&
+           ((is_core(ix.path(there)) && gets_core(file)) || sees(file, there));
 }
 
 bool Resolver::is_core(std::string_view path) {
@@ -318,7 +396,8 @@ bool Resolver::macro_here(uint32_t name, uint32_t file, bool sure) {
         return false;
     }
     uint32_t s = macro_definition(name, file);
-    return s != NONE && ((!sure && is_caps(ix.name(name))) || reaches_macro(s, file));
+    return s != NONE && (reaches_macro(s, file) ||
+                         (!sure && is_caps(ix.name(name)) && !is_inactive(ix.decls[s].file, ix.decls[s].name_token)));
 }
 
 // Appends what the macro at token i of `in` becomes. Returns the index behind the call, or i if nothing was done.
@@ -518,7 +597,7 @@ static uint32_t find_declaration(const View &v, uint32_t name, bool function, ui
 Type Resolver::made_type(uint32_t file, uint32_t open, uint32_t name, bool function, const Context &c) {
     Type t;
     t.why = WHY_NO_RESULT;
-    std::unique_ptr<Expansion> e = depth < 24 ? made_by(file, open) : nullptr;
+    std::unique_ptr<Expansion> e = !too_deep(MOST_DEPTH) ? made_by(file, open) : nullptr;
     if (!e) {
         return t;
     }

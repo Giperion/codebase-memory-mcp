@@ -27,6 +27,10 @@ bool cbm_name_builder_set_project(cbm_name_builder_t *b, const char *folder);
 bool cbm_name_builder_is_same(const cbm_name_builder_t *b, const cbm_name_index_t *old);
 /* Writes a temporary file next to `path` and renames it over `path`; readers of the old file are not disturbed. */
 bool cbm_name_builder_finish(cbm_name_builder_t *b, const char *path);
+/* Writes nothing: from now on cbm_name_index_open(path) in this process gives the new version, until
+ * cbm_name_index_forget(). `file`: cbm_name_index_file_version() before the builder got its first file; if it is another
+ * one later, somebody has replaced the file. `changed`: see cbm_name_index_changed(). */
+bool cbm_name_builder_finish_in_memory(cbm_name_builder_t *b, const char *path, uint64_t file, uint64_t changed);
 void cbm_name_builder_free(cbm_name_builder_t *b);
 /* An index can be read as soon as it is finished; it gets to the disk in the background. Waits for that. Happens by
  * itself when the program ends. */
@@ -34,12 +38,24 @@ void cbm_name_index_settle(void);
 
 /* ---- reading ---- */
 cbm_name_index_t *cbm_name_index_open(const char *path); /* NULL if missing, damaged or of another version */
+/* The next cbm_name_index_open() of this thread opens this one once more, whatever stands at the path by now. For what
+ * has to fit together: the references are opened by their path, too. NULL = no longer. */
+void cbm_name_index_pin(const cbm_name_index_t *ix);
 /* Reads the whole file and compares its checksum. Opening does not, for the sake of the searches, which can live with
  * damage; so check an index before its data goes on into a new one or is used for references. */
 bool cbm_name_index_verify(const cbm_name_index_t *ix);
 void cbm_name_index_close(cbm_name_index_t *ix);
 /* Deletes the file even while other processes have it open; they keep what they see. True if there is none. */
 bool cbm_name_index_delete(const char *path);
+/* Other numbers mean another version. The first is that of what cbm_name_index_open() would give, the second that of the
+ * file; 0 if there is none. */
+uint64_t cbm_name_index_version(const char *path);
+uint64_t cbm_name_index_file_version(const char *path);
+/* How many bytes of sources differ from what the file has seen, at most; 0 if this is the file itself. */
+uint64_t cbm_name_index_changed(const cbm_name_index_t *ix);
+void cbm_name_index_forget(const char *path); /* the version in memory: the file counts again */
+uint64_t cbm_name_index_memory(void);         /* bytes that all versions in memory take */
+const char *cbm_name_index_root(const cbm_name_index_t *ix); /* the folder that was indexed */
 size_t cbm_name_index_symbol_count(const cbm_name_index_t *ix);
 size_t cbm_name_index_file_count(const cbm_name_index_t *ix);
 /* True if the index has the file with the same size and times. */

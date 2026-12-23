@@ -9,12 +9,26 @@
 
 #include <stdatomic.h>
 
+/* Which symbol a name was taken for that several have: the next pages of an answer keep to it, whatever has changed. */
+enum { CBM_REFS_CHOICES = 16 };
+typedef struct {
+    char *question, *full_name, *path;
+    char *place; /* that was shown for it */
+} cbm_refs_choice_t;
+typedef struct {
+    cbm_refs_choice_t items[CBM_REFS_CHOICES];
+    int next;
+} cbm_refs_choices_t;
+void cbm_refs_choices_free(cbm_refs_choices_t *choices);
+
 typedef struct {
     cbm_name_cache_t *cache;
     const char *project;
     const char *args;   /* JSON */
     const char *notice; /* why the index may be behind the files; NULL if it is not. Every answer shows it */
     const atomic_int *cancelled;
+    uint64_t deadline;           /* GetTickCount64(), for the whole call of the tool; 0 = a minute from now */
+    cbm_refs_choices_t *choices; /* or NULL */
 } cbm_code_request_t;
 
 /* ---- symbols by their exact name or place ---- */

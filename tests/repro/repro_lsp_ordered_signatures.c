@@ -252,9 +252,8 @@ static int run_typed_language_contract(const OrderedSignatureLanguage *language)
      * Keep feeding valid source spellings (`int`, `string`) while checking the
      * canonical leaf names, rather than weakening production parsing to satisfy
      * a spelling-only assertion. */
-    const bool csharp_canonical = strcmp(language->tag, "csharp") == 0;
-    const char *integer_expected = csharp_canonical ? "Int32" : language->integer_text;
-    const char *string_expected = csharp_canonical ? "String" : language->string_text;
+    const char *integer_expected = language->integer_text;
+    const char *string_expected = language->string_text;
     const char *nonpal_expected[] = {integer_expected, "?", string_expected};
     const char *duplicate_expected[] = {integer_expected, integer_expected};
     const char *trailing_expected[] = {integer_expected, string_expected, "?"};
@@ -276,33 +275,8 @@ static const OrderedSignatureLanguage C_LANGUAGE = {
 static const OrderedSignatureLanguage CPP_LANGUAGE = {
     "cpp", CBM_LANG_CPP, cbm_c_build_cross_registry, "int", "string", "std::optional<Thing>",
     "void"};
-static const OrderedSignatureLanguage CSHARP_LANGUAGE = {
-    "csharp", CBM_LANG_CSHARP, cbm_cs_build_cross_registry, "int", "string", "Thing?", "void"};
 static const OrderedSignatureLanguage RUST_LANGUAGE = {
     "rust", CBM_LANG_RUST, cbm_rust_build_cross_registry, "i32", "String", "Option<Thing>", "()"};
-
-static void add_fixture_type(CBMTypeRegistry *registry, const char *qualified_name,
-                             const char *short_name) {
-    CBMRegisteredType type = {0};
-    type.qualified_name = qualified_name;
-    type.short_name = short_name;
-    cbm_registry_add_type(registry, type);
-}
-
-static void add_csharp_seeded_method(CBMArena *arena, CBMTypeRegistry *registry,
-                                     const char *qualified_name, const char *short_name,
-                                     const char *receiver_type, const char *thing_qn) {
-    const CBMType *param_types[] = {cbm_type_builtin(arena, "int"), cbm_type_named(arena, thing_qn),
-                                    cbm_type_builtin(arena, "int"), NULL};
-    const CBMType *return_types[] = {cbm_type_unknown(), NULL};
-    CBMRegisteredFunc function = {0};
-    function.qualified_name = qualified_name;
-    function.short_name = short_name;
-    function.receiver_type = receiver_type;
-    function.min_params = 3;
-    function.signature = cbm_type_func(arena, NULL, param_types, return_types);
-    cbm_registry_add_func(registry, function);
-}
 
 typedef struct {
     int call_count;
@@ -514,72 +488,8 @@ TEST(repro_lsp_ordered_signatures_cpp_control) {
     PASS();
 }
 
-TEST(repro_lsp_ordered_signatures_csharp) {
-    ASSERT_EQ(run_typed_language_contract(&CSHARP_LANGUAGE), 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_csharp_cross_return) {
-    CBMArena arena;
-    cbm_arena_init(&arena);
-
-    CBMLSPDef def;
-    init_function_def(&def, &arena, &CSHARP_LANGUAGE, "cross_return", NULL, 0);
-    def.return_types = "System.String";
-    CBMTypeRegistry *registry = cbm_cs_build_cross_registry(&arena, &def, 1);
-    int failures = registry ? check_single_return(registry, def.qualified_name,
-                                                  "csharp-cross-return", "String")
-                            : 1;
-
-    cbm_arena_destroy(&arena);
-    ASSERT_EQ(failures, 0);
-    PASS();
-}
-
 TEST(repro_lsp_ordered_signatures_rust) {
     ASSERT_EQ(run_typed_language_contract(&RUST_LANGUAGE), 0);
-    PASS();
-}
-
-TEST(repro_lsp_ordered_signatures_csharp_ast_return_refinement) {
-    const char *module_qn = "cbm.ordered.csharp.local";
-    const char *subject_qn = "cbm.ordered.csharp.local.Subject";
-    const char *thing_qn = "cbm.ordered.csharp.local.Thing";
-    const char *result_qn = "cbm.ordered.csharp.local.Result";
-    const char *method_qn = "cbm.ordered.csharp.local.Subject.method";
-    const char *source =
-        "class Thing {}\n"
-        "class Result {}\n"
-        "class Subject {\n"
-        "  Result method(int first, Thing middle, int last) { return new Result(); }\n"
-        "}\n";
-    TSTree *tree = parse_lsp_fixture(CBM_LANG_CSHARP, source);
-    ASSERT_NOT_NULL(tree);
-    TSNode root = ts_tree_root_node(tree);
-    ASSERT_FALSE(ts_node_has_error(root));
-
-    CBMArena arena;
-    cbm_arena_init(&arena);
-    CBMTypeRegistry registry;
-    cbm_registry_init(&registry, &arena);
-    add_fixture_type(&registry, thing_qn, "Thing");
-    add_fixture_type(&registry, result_qn, "Result");
-    add_fixture_type(&registry, subject_qn, "Subject");
-    add_csharp_seeded_method(&arena, &registry, method_qn, "method", subject_qn, thing_qn);
-
-    CBMResolvedCallArray out = {0};
-    CSLSPContext ctx;
-    cs_lsp_init(&ctx, &arena, source, (int)strlen(source), &registry, module_qn, &out);
-    cbm_cs_refine_ast_return_types(&ctx, &registry, root);
-
-    const char *expected[] = {"int", "Thing", "int"};
-    int failures =
-        check_signature(&registry, method_qn, "csharp-ast-return-refinement", expected, 3);
-    failures += check_single_return(&registry, method_qn, "csharp-ast-return-refinement", "Result");
-
-    ts_tree_delete(tree);
-    cbm_arena_destroy(&arena);
-    ASSERT_EQ(failures, 0);
     PASS();
 }
 
@@ -658,9 +568,6 @@ SUITE(repro_lsp_ordered_signatures) {
     RUN_TEST(repro_lsp_c_qualified_explicit_template_value_preserves_signature);
     RUN_TEST(repro_lsp_ordered_signatures_c_control);
     RUN_TEST(repro_lsp_ordered_signatures_cpp_control);
-    RUN_TEST(repro_lsp_ordered_signatures_csharp);
-    RUN_TEST(repro_lsp_ordered_signatures_csharp_cross_return);
     RUN_TEST(repro_lsp_ordered_signatures_rust);
-    RUN_TEST(repro_lsp_ordered_signatures_csharp_ast_return_refinement);
     RUN_TEST(repro_lsp_ordered_signatures_rust_ast_return_refinement);
 }

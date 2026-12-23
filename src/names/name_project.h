@@ -29,8 +29,11 @@ typedef struct {
     char *warnings;
     int64_t files, symbols;
     int64_t unused_plugin_files, unused_third_party_files;
-    char **failed_files;
+    char **failed_files; /* "path: reason" */
     size_t failed_file_count;
+    char **unread; /* those of them that could not be read, which may be over in a moment: only the paths, folders with
+                    * a slash at the end */
+    size_t unread_count;
     cbm_graph_skip_t *graph_skips;
     size_t graph_skip_count;
 } cbm_name_project_t;
@@ -40,7 +43,17 @@ bool cbm_name_project_index_path(const char *project, char *out, size_t cap);
 bool cbm_name_project_info_path(const char *project, char *out, size_t cap);
 
 bool cbm_name_project_load(const char *project, cbm_name_project_t *out);
+/* What the file says, whatever is in memory: the options may have been changed by another process. */
+bool cbm_name_project_load_file(const char *project, cbm_name_project_t *out);
 bool cbm_name_project_save(const cbm_name_project_t *project); /* replaces the file at once */
+/* The same, but not if only `indexed_at` is another: a new file makes other servers look for changes. */
+bool cbm_name_project_save_changes(const cbm_name_project_t *project);
+/* Keeps it with the version of the index that only this process has: as long as there is that, cbm_name_project_load()
+ * gives this description. False if there is no such version. */
+bool cbm_name_project_save_in_memory(const cbm_name_project_t *project);
+/* Other numbers mean that cbm_name_project_load() may give something else; 0 if there is no description. */
+uint64_t cbm_name_project_version(const char *project);
+uint64_t cbm_name_project_file_version(const char *project); /* the same for cbm_name_project_load_file() */
 bool cbm_name_project_exists(const char *project);
 /* Deletes both files. False if one is still there afterwards. */
 bool cbm_name_project_delete(const char *project);

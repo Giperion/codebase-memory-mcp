@@ -530,6 +530,7 @@ CBMIncludeScope cbm_pipeline_include_scope(const cbm_pipeline_ctx_t *ctx) {
         .root = ctx ? ctx->repo_path : NULL,
         .is_indexed = pipeline_file_is_indexed,
         .userdata = ctx ? ctx->indexed_files : NULL,
+        .resolve_later = true,
     };
     return scope;
 }
@@ -2424,6 +2425,20 @@ static bool pipeline_unresolved_capture_complete(const cbm_pipeline_t *p,
 }
 
 /* Dump graph to SQLite and persist file hashes for incremental indexing. */
+typedef struct {
+    cbm_pipeline_t *p;
+    cbm_file_hash_t *manifest;
+    int count;
+    int rc;
+} fresh_check_t;
+
+static void *fresh_check_run(void *context) {
+    fresh_check_t *check = context;
+    check->rc = cbm_pipeline_build_fresh_semantic_manifest(check->p, check->p->project_name, &check->manifest,
+                                                           &check->count);
+    return NULL;
+}
+
 static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_hash_t *baseline_manifest,
                                    int baseline_count, struct timespec *t) {
     cbm_clock_gettime(CLOCK_MONOTONIC, t);
@@ -2446,30 +2461,13 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_hash_t *bas
         cbm_mkdir_p(db_dir, CBM_DIR_PERMS);
     }
 
-    cbm_file_hash_t *manifest = NULL;
-    int manifest_count = 0;
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     cbm_pipeline_persist_test_run_before_final_manifest();
 #endif
-    int manifest_rc =
-        cbm_pipeline_build_fresh_semantic_manifest(p, p->project_name, &manifest, &manifest_count);
-    if (manifest_rc != 0) {
-        cbm_log_error("pipeline.err", "phase", "semantic_manifest");
-        /* db_path and db_dir are this function's strdups; the success tail and
-         * the publish-failure return release them, and these two aborts must
-         * too -- LSan caught exactly these paths leaking both strings. */
-        free(db_dir);
-        free(db_path);
-        return CBM_PIPELINE_ABORT_PRESERVE_DB;
-    }
-    if (!cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count, manifest,
-                                               manifest_count)) {
-        cbm_log_warn("pipeline.abort", "reason", "semantic_inputs_changed");
-        cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
-        free(db_dir);
-        free(db_path);
-        return CBM_PIPELINE_ABORT_PRESERVE_DB;
-    }
+    /* The sources are read once more while the stage is written; it is published only if they are the same. */
+    fresh_check_t check = {.p = p};
+    cbm_thread_t check_thread;
+    bool checking = cbm_thread_create(&check_thread, CBM_WORKER_STACK_SIZE, fresh_check_run, &check) == 0;
 
     int cov_total =
         p->file_errors_count + p->excluded_count + p->ignored_count + p->unresolved_count;
@@ -2505,8 +2503,8 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_hash_t *bas
         .final_db_path = db_path,
         .project = p->project_name,
         .cancelled = p->cancelled,
-        .manifest = manifest,
-        .manifest_count = manifest_count,
+        .manifest = baseline_manifest,
+        .manifest_count = baseline_count,
         .coverage = cov,
         .coverage_count = cov_count,
         .coverage_meta =
@@ -2540,7 +2538,23 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_hash_t *bas
     p->committed_edges = cbm_gbuf_edge_count(p->gbuf);
     int rc = cbm_pipeline_publish_generation(&generation);
     free(cov);
-    cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
+    if (checking) {
+        cbm_thread_join(&check_thread);
+    } else {
+        fresh_check_run(&check);
+    }
+    bool same = check.rc == 0 && cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count,
+                                                                       check.manifest, check.count);
+    cbm_pipeline_free_semantic_manifest(check.manifest, check.count);
+    if (rc == 0 && !same) {
+        if (check.rc != 0) {
+            cbm_log_error("pipeline.err", "phase", "semantic_manifest");
+        } else {
+            cbm_log_warn("pipeline.abort", "reason", "semantic_inputs_changed");
+        }
+        free(db_path);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
     if (rc != 0) {
         /* db_path is this function's strdup (resolve_db_path); every return
          * must release it. LSan on the Linux leg caught exactly this pair of
@@ -2549,7 +2563,7 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_hash_t *bas
         return rc;
     }
     cbm_log_info("pass.timing", "pass", "dump_and_persist", "elapsed_ms",
-                 itoa_buf((int)elapsed_ms(*t)), "files", itoa_buf(manifest_count));
+                 itoa_buf((int)elapsed_ms(*t)), "files", itoa_buf(baseline_count));
     pipeline_phase_mark("dump_and_persist");
     if (p->ignored_total > p->ignored_count) {
         cbm_log_warn("index.ignored_capped", "stored", itoa_buf(p->ignored_count), "total",

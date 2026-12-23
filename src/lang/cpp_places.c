@@ -70,7 +70,9 @@ static void place_symbol(const cbm_symbol_t *symbol, cbm_token_sink_t *out, cbm_
     uint32_t written = token(out, name);
     const cbm_token_name_t *there = written >= CBM_FIRST_NAME ? &out->names[written - CBM_FIRST_NAME] : NULL;
     bool same = there && there->len == symbol->name_len && memcmp(there->text, symbol->name, there->len) == 0;
-    place->marks = (uint8_t)((symbol->qualifier_len ? CBM_PLACE_QUALIFIED : 0) | (same ? 0 : CBM_PLACE_MADE));
+    bool in_function = symbol->qualifier_len && same && name && token(out, name - 1) != TK_SCOPE; /* see cpp_local.h */
+    bool qualified = symbol->qualifier_len && !in_function;
+    place->marks = (uint8_t)((qualified ? CBM_PLACE_QUALIFIED : 0) | (same ? 0 : CBM_PLACE_MADE));
     place->marks |= symbol->kind == CBM_SYM_ENUM && is_plain_enum(out, place) ? CBM_PLACE_OPEN : 0;
 }
 

@@ -48,6 +48,12 @@ arguments, for example `claude mcp add codebase-memory -- K:\path\to\codebase-me
 | `trace_path` | answered by `find_references` | yes | callers, callees and data flow |
 | `list_projects`, `delete_project` | yes | yes | manage the indexes |
 
+`project` can be left out in `find_symbol`, `find_references`, `get_code_snippet`, `get_file_outline`, `search_graph` and
+`trace_path` when the server runs in the folder of the project or there is only one.
+
+For C# and Rust `trace_path` names under `callers_uncertain` and `callees_uncertain` what was only guessed by its name, and
+says under `callers_incomplete` and `callees_incomplete` that calls exist whose target could not be found out.
+
 ### find_symbol
 
 It takes any part of a name (`TaskGr`), an abbreviation (`gtwrld`), a scope (`UWorld::Tick`, `UWorld::` for all members) or
@@ -74,7 +80,7 @@ Engine/Plugins/AI/VersePerception/Source/VersePerception/Private/SightProxyRegis
 
 | Option | Meaning |
 |---|---|
-| `name` | `UWorld::Tick`, `Tick`, `::Tick` (only at file level) or `World.cpp:8177`: the symbol at this line, else the one around it. If several symbols have the name and nearly all places mean one of them, that one is answered and `same_name` names others; else they are listed with their number of places instead of an answer. An operator can be asked for with a type of its parameters: `FArchive::operator<<(FName)`. |
+| `name` | `UWorld::Tick`, `Tick`, `::Tick` (only at file level) or `World.cpp:8177`: the symbol at this line, else the one around it. If several symbols have the name, see below. An operator is asked for with its class, `FGuid::operator==`, or with a type of its parameters: `FArchive::operator<<(FName)`. |
 | `relation` | `uses` (default): all places. `writes`: only those that assign the field or variable. `callers`: only calls. `callees`: what a function calls. `overrides`: functions of derived classes that override it, that is, what may run behind a virtual call. `overridden`: those of base classes. |
 | `depth` | 1 to 3 levels of `callers` or `callees`. |
 | `kind`, `path` | only symbols of this kind; only places below this folder |
@@ -82,8 +88,26 @@ Engine/Plugins/AI/VersePerception/Source/VersePerception/Private/SightProxyRegis
 | `unresolved` | lists the places whose meaning is not certain, with the reason. Otherwise they are only counted. |
 | `limit`, `offset` | 100 places at a time |
 
+**Several symbols with one name.** The places of all of them are counted. If 90 % mean one symbol, or half of them the one
+at file level, that one is answered, and `same_name` names the largest others with their numbers. Else nothing is
+answered: `ambiguous` and `places` give the totals, `candidates` the largest symbols, at most ten, and `others` the rest as
+a sum. The clock plays no part in that, and the following pages (`offset`) keep to the symbol of the first one. If C# or
+Rust has the name, too, `csharp_rust` says where; `trace_path` and `get_code_snippet` do the same the other way round.
+
+Classes inside of a function are in the index, with their members, as `Function::FLocal`; enumerations, aliases and
+classes without a name in there are not. A pure word of the language (`nullptr`, `bool`) that some library defines as a
+macro is only found as that macro.
+
+**Time.** One call takes a minute at most, all its parts and an update of the index before it included (only an update that
+takes longer is not cut off); what is missing then is said under `incomplete`, and if nothing was found by then, that is an
+error and not "none". The same holds for memory: a question stops when it has taken 2 GB. A cancelled call ends at once and
+gets no answer, also one that still waits for its turn. When the client closes the input, answers that are not ready
+within a second are dropped, and the server ends within a few seconds. Questions about operators are the slow ones,
+1 to 7 seconds in the whole engine, because the sign has to be looked at in every file.
+
 `224,230(write),241x2`: the lines in one function; line 230 writes the value, line 241 has two places. Places are `exact` or `through a base class` (a virtual call that names the function of a base class and may arrive in the
-one asked for). `~` in front of a line: there were several candidates and the nearest was taken. An answer always says how
+one asked for). `~` in front of a line: there were several candidates and the nearest was taken;
+`of_these_only_likely` counts them. An answer always says how
 many places there are, what was cut off and what it may lack (`incomplete`). Never visible: Blueprints and other assets,
 calls by name through reflection, code that the build generates.
 
@@ -95,8 +119,16 @@ the changed files are scanned first, about one second in a tree of the size of U
 of the server, and every call of the command line, lists the files once (0.5 seconds) because nobody knows what happened
 before. If the index cannot be brought up to date, the answer says so (`outdated`) and since when.
 
-- Every such update writes the whole index again, 1.1 GB for Unreal Engine. It happens only when somebody asks after a change,
-  never on each save. `config set auto_update false` turns it off; then only `index_repository` updates.
+- After a few changes the new version of the index stays in the memory of the server and nothing is written, because the
+  whole file would have to be: 1.1 to 1.4 GB for Unreal Engine. It is written when more than 1/64 of the sources (in bytes,
+  an edited file counts every time) has changed since, and by `index_repository`. Until then every server and every call of
+  the command line scans the files that differ again, which takes a few hundredths of a second, and puts the index
+  together, about half a second. A server with changes needs about 2 GB more memory for that in the whole engine, 3.5 GB in
+  all, and 5.6 GB for a moment. `config set auto_update false` turns updates off; then only `index_repository` updates.
+- A file or folder that cannot be read, for example because another program keeps it for itself, stays in the index as it
+  was. Every answer names it under `outdated`, and every question tries again.
+- Several servers can work on one project, each with its own version in memory. If one of them, or `index_repository` with
+  other options, writes the index, the others compare it with the files before their next answer.
 - A file counts as changed if its size, time of writing or time of change is another (NTFS keeps the latter even if a program
   sets the time of writing back). One kind of change stays unseen: a file with several hard links that was written through
   another link, because the folder entry keeps the old values. `index_repository --rescan true` scans everything.
@@ -115,7 +147,8 @@ before. If the index cannot be brought up to date, the answer says so (`outdated
 
 In a session it returns when C and C++ are ready; `index_status` tells when the graph is done. On the command line it waits
 for both. `uproject` and `third_party` are remembered per project and hold for both. A file that crashes or hangs one of the
-stages, or that is no text, is left out and named by `index_status`.
+stages, or that is no text, is left out and named by `index_status`. Symbolic links and junctions are not followed: what is
+only reachable through one is not indexed, and `warnings` counts them.
 
 `codebase-memory-mcp symbols <files or @list>` prints what the scanner finds in single files, as TSV, without an index.
 

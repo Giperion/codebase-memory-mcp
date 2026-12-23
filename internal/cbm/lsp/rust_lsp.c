@@ -24,6 +24,7 @@
  */
 
 #include "rust_lsp.h"
+#include "rust_names.h"
 #include "lsp_work.h"
 #include "rust_cargo.h"
 #include "../../../src/foundation/arena.h"
@@ -693,6 +694,13 @@ static const char *rust_resolve_path_expr(RustLSPContext *ctx, const char *path)
      * segment of `module_qn` after the project prefix. The pipeline
      * forms `module_qn` as `<project>.<crate>.<rel-path-segments>`, so
      * the first two segments are project + crate root. */
+    size_t crate_root = rust_crate_root_len(ctx->module_qn);
+    if (strncmp(path, "crate::", 7) == 0 && crate_root > 0) {
+        const char *qn = cbm_arena_sprintf(ctx->arena, "%.*s.src.%s", (int)crate_root, ctx->module_qn,
+                                           convert_path_to_qn(ctx->arena, path + 7));
+        const CBMRegisteredType *type = qn ? cbm_registry_lookup_type(ctx->registry, qn) : NULL;
+        return type && type->alias_of ? type->alias_of : qn;
+    }
     if (strncmp(path, "crate::", 7) == 0 && ctx->module_qn) {
         const char *p = ctx->module_qn;
         int dots = 0;
@@ -4601,8 +4609,12 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
                 }
                 return;
             }
+            /* `Type::new` is the inherent one when a trait impl has one, too. */
             const CBMRegisteredFunc *m =
-                cbm_registry_lookup_method_aliased(ctx->registry, head, short_name);
+                rust_registry_lookup_inherent_method_aliased(ctx->registry, head, short_name);
+            if (!m) {
+                m = cbm_registry_lookup_method_aliased(ctx->registry, head, short_name);
+            }
             if (!m && ctx->module_qn) {
                 /* Fall back to module-qualified head: `Logger.new` →
                  * `<module>.Logger.new`. */
@@ -6642,6 +6654,71 @@ void cbm_run_rust_lsp(CBMArena *arena, CBMFileResult *result, const char *source
 
 extern const TSLanguage *tree_sitter_rust(void);
 
+typedef struct {
+    CBMArena *arena;
+    CBMArena *scratch;
+    CBMTypeRegistry *reg;
+    CBMIdxMemo *type_idx;
+} RustAliasTarget;
+
+/* `use crate::Node as Dom` in module m: the type m.Dom is another name of the declared one. */
+static void rust_register_alias(void *ctx, const char *other, const char *declared) {
+    RustAliasTarget *t = ctx;
+    if (!other || cbm_idxmemo_get(t->type_idx, other) >= 0) {
+        return;
+    }
+    const char *dot = strrchr(other, '.');
+    CBMRegisteredType alias = {.qualified_name = other,
+                               .short_name = dot ? dot + 1 : other,
+                               .alias_of = cbm_arena_strdup(t->arena, declared)};
+    cbm_registry_add_type(t->reg, alias);
+    cbm_idxmemo_put_if_absent(t->type_idx, t->scratch, other, t->reg->type_count - 1);
+}
+
+static const char *rust_declared_type(RustNames *names, const char *qn, const char *module_qn) {
+    const char *found = rust_names_find(names, qn, module_qn);
+    return found ? found : qn;
+}
+
+/* The fields of a struct, field_defs "name:type|name:type". */
+static void rust_register_fields(RustNames *names, CBMArena *arena, CBMTypeRegistry *reg,
+                                 CBMIdxMemo *type_idx, const CBMRustLSPDef *d,
+                                 const char *module_qn) {
+    int row = d->field_defs && d->field_defs[0] && d->qualified_name
+                  ? cbm_idxmemo_get(type_idx, d->qualified_name)
+                  : -1;
+    if (row < 0 || reg->types[row].field_names) {
+        return;
+    }
+    int count = 1;
+    for (const char *p = d->field_defs; *p; p++) {
+        count += *p == '|';
+    }
+    const char **field_names = cbm_arena_calloc(arena, (size_t)(count + 1) * sizeof(*field_names));
+    const CBMType **types = cbm_arena_calloc(arena, (size_t)(count + 1) * sizeof(*types));
+    char *text = cbm_arena_strdup(arena, d->field_defs);
+    if (!field_names || !types || !text) {
+        return;
+    }
+    int n = 0;
+    for (char *p = text; p;) {
+        char *end = strchr(p, '|');
+        if (end) {
+            *end = '\0';
+        }
+        char *colon = strchr(p, ':');
+        if (colon) {
+            *colon = '\0';
+            field_names[n] = p;
+            types[n++] = rust_names_in_type(
+                names, arena, rust_parse_return_type_text(arena, colon + 1, module_qn), module_qn);
+        }
+        p = end ? end + 1 : NULL;
+    }
+    reg->types[row].field_names = field_names;
+    reg->types[row].field_types = types;
+}
+
 /* Populate + finalize a Rust cross-file type registry from `defs`. Shared by the
  * per-file resolver (cbm_run_rust_lsp_cross_with_manifest) and the build-once shared
  * registry (cbm_rust_build_cross_registry) so both produce a byte-identical registry.
@@ -6697,6 +6774,16 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
                                   reg->type_count - 1);
     }
 
+    RustNames *names = rust_names_build(&build_scratch, defs, def_count);
+    if (names) {
+        RustAliasTarget target = {arena, &build_scratch, reg, &type_idx};
+        rust_names_each_alias(names, arena, rust_register_alias, &target);
+        for (int i = 0; i < def_count; i++) {
+            rust_register_fields(names, arena, reg, &type_idx, &defs[i],
+                                 defs[i].def_module_qn ? defs[i].def_module_qn : module_qn);
+        }
+    }
+
     RustTraitNameIndex trait_names;
     rust_trait_name_index_build(&trait_names, &build_scratch, reg);
 
@@ -6713,7 +6800,8 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
             continue;
         }
         CBMRegisteredType *rt =
-            rust_ensure_mutable_type(arena, &build_scratch, reg, &type_idx, d->receiver_type, true);
+            rust_ensure_mutable_type(arena, &build_scratch, reg, &type_idx,
+                                     rust_declared_type(names, d->receiver_type, def_mod), true);
         if (rt) {
             rust_registered_type_add_embedded(arena, rt, trait_qn);
         }
@@ -6761,8 +6849,9 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
                             char save = *p;
                             *p = '\0';
                             if (start[0]) {
-                                ret_types[idx++] =
-                                    rust_parse_return_type_text(arena, start, def_mod);
+                                ret_types[idx++] = rust_names_in_type(
+                                    names, arena, rust_parse_return_type_text(arena, start, def_mod),
+                                    def_mod);
                             }
                             if (save == '\0')
                                 break;
@@ -6779,14 +6868,15 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
             rf.signature = cbm_type_func(arena, NULL, param_types, ret_types);
 
             if (strcmp(d->label, "Method") == 0 && d->receiver_type && d->receiver_type[0]) {
-                rf.receiver_type = cbm_arena_strdup(arena, d->receiver_type);
+                rf.receiver_type =
+                    cbm_arena_strdup(arena, rust_declared_type(names, d->receiver_type, def_mod));
                 if (rf.receiver_type && cbm_idxmemo_get(&type_idx, rf.receiver_type) < 0 &&
                     (!reg->fallback ||
                      !cbm_registry_lookup_type(reg->fallback, rf.receiver_type))) {
                     CBMRegisteredType auto_t;
                     memset(&auto_t, 0, sizeof(auto_t));
                     auto_t.qualified_name = rf.receiver_type;
-                    const char *dot = strrchr(d->receiver_type, '.');
+                    const char *dot = strrchr(rf.receiver_type, '.');
                     auto_t.short_name = dot ? cbm_arena_strdup(arena, dot + 1) : rf.receiver_type;
                     cbm_registry_add_type(reg, auto_t);
                     cbm_idxmemo_put_if_absent(&type_idx, &build_scratch, auto_t.qualified_name,
@@ -6868,6 +6958,14 @@ static void rust_resolve_against_registry(CBMArena *arena, const char *source, i
     for (int i = 0; i < import_count; i++) {
         if (import_names[i] && import_qns[i]) {
             rust_lsp_bind_import(&ctx, import_names[i], import_qns[i]);
+        }
+    }
+    /* A path through a re-export names no file; the registry knows the declaration behind it. */
+    for (int i = 0; i < ctx.use_count; i++) {
+        const char *local = cbm_arena_sprintf(arena, "%s.%s", module_qn, ctx.use_local_names[i]);
+        const CBMRegisteredType *type = local ? cbm_registry_lookup_type(reg, local) : NULL;
+        if (type && type->alias_of) {
+            ctx.use_module_paths[i] = type->alias_of;
         }
     }
     rust_lsp_process_file(&ctx, root);

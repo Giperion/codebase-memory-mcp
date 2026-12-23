@@ -281,9 +281,9 @@ static bool calls_emit_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     cbm_json_escape(esc_callee, sizeof(esc_callee), call->callee_name);
     char props[CBM_SZ_512];
     snprintf(props, sizeof(props),
-             "{\"callee\":\"%s\",\"confidence\":%.2f,\"strategy\":\"%s\",\"candidates\":%d}",
+             "{\"callee\":\"%s\",\"confidence\":%.2f,\"strategy\":\"%s\",\"candidates\":%d%s}",
              esc_callee, res->confidence, res->strategy ? res->strategy : "unknown",
-             res->candidate_count);
+             res->candidate_count, cbm_pipeline_call_mark(res->confidence));
     if (call->start_line > 0) {
         size_t len = strlen(props);
         if (len >= SKIP_ONE && props[len - SKIP_ONE] == '}' && len + CBM_SZ_32 < sizeof(props)) {
@@ -428,7 +428,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * invocation target. Textual registry fallbacks would bind an
      * unresolved primitive expression such as `int + int` to an unrelated
      * project `operator+`, fabricating a CALLS edge. */
-    if (call->requires_lsp_resolution) {
+    if (call->requires_lsp_resolution || cbm_pipeline_engine_decides_calls(lang)) {
         return 0;
     }
 
@@ -470,6 +470,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     /* #725: suffix_match is language-agnostic and will attach a call to a
      * same-named symbol of another language. Drop that weak edge. */
     if (cbm_suppress_cross_language_suffix_match(lang, target_node->file_path, res.strategy)) {
+        return 0;
+    }
+    if (!cbm_pipeline_rust_guess_stands(lang, call->callee_name, target_node->qualified_name,
+                                        target_node->label, &res)) {
         return 0;
     }
     evidence->candidate_qn = target_node->qualified_name;

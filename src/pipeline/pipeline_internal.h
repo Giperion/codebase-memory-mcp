@@ -508,8 +508,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *  29: the C / C++ / C# / Rust symbol and call-graph core. Indexes of earlier
  *      versions hold nodes, edges and tables this build neither writes nor
  *      reads, so they rebuild once on upgrade.
+ *  30: C# and Rust calls resolved over declarations stored per file, which
+ *      earlier indexes lack: an update of one would see the changed files only.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 29 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 30 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

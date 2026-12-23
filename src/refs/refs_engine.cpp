@@ -11,8 +11,10 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <exception>
+#include <iterator>
 #include <malloc.h>
 #include <mutex>
+#include <psapi.h>
 #include <stdexcept>
 
 namespace refs {
@@ -76,11 +78,49 @@ void Engine::parallel(size_t count, size_t step, const std::function<void(size_t
     }
 }
 
-Engine::Engine(const RefIndex &ix, int threads) : ix(ix), shared(ix) {
+static size_t process_memory() {
+    PROCESS_MEMORY_COUNTERS_EX now = {};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&now), sizeof now);
+    return now.PrivateUsage;
+}
+
+Engine::Engine(const RefIndex &ix, int threads) : ix(ix), facts(std::make_unique<Shared>(ix)) {
     enum { MOST = 32 };
     int count = threads > 0 ? threads : cbm_default_worker_count(true);
     workers = std::vector<Worker>(size_t(std::clamp<int>(count, 1, MOST)));
     read_operators();
+}
+
+void Engine::forget() {
+    for (Worker &w : workers) {
+        w = Worker(); // its facts point into its memory
+    }
+    facts = std::make_unique<Shared>(ix);
+    aliases.clear();
+    foreign_done.clear();
+    foreign_aliases.clear();
+    unknown_aliases.clear();
+    aliases_known = false;
+    read_operators();
+}
+
+void Engine::begin_question() {
+    if (crowded) {
+        forget();
+    }
+    crowded = false;
+    memory_before = process_memory();
+}
+
+bool Engine::is_over(const Limits &limits, Worker &w, Answer &part) {
+    enum { STEP = 64 }; // some templates multiply without end
+    if (++w.places % STEP == 0 && !crowded &&
+        (!limits.most_memory || process_memory() > memory_before + limits.most_memory)) {
+        crowded = true;
+    }
+    part.crowded |= crowded;
+    part.stopped |= limits.is_over();
+    return part.crowded || part.stopped;
 }
 
 // Sorts the free functions for operators by their parameters. Nothing else may be asked before: what follows from them
@@ -88,7 +128,7 @@ Engine::Engine(const RefIndex &ix, int threads) : ix(ix), shared(ix) {
 void Engine::read_operators() {
     enum { STEP = 64 };
     std::vector<uint32_t> found;
-    for (const std::vector<Sign> &same : shared.signs) {
+    for (const std::vector<Sign> &same : facts->signs) {
         for (const Sign &sign : same) {
             for (uint32_t s : ix.symbols_named(sign.name)) {
                 const ni_decl_t &d = ix.decls[s];
@@ -116,13 +156,13 @@ void Engine::read_operators() {
             same.by_first[keys[i].first].push_back(found[i]);
         }
     }
-    shared.operators = std::move(all);
+    facts->operators = std::move(all);
 }
 
 Resolver &Engine::resolver(int thread) {
     Worker &w = workers[size_t(thread)];
     if (!w.resolver) {
-        w.resolver = std::make_unique<Resolver>(ix, shared);
+        w.resolver = std::make_unique<Resolver>(ix, *facts);
     }
     return *w.resolver;
 }
@@ -154,12 +194,14 @@ struct Engine::Asked {
     const RefIndex &ix;
     const std::vector<Target> &targets;
     std::vector<uint32_t> names; // to look for in the sources; the first is that of the targets
-    int macro = -1;
     bool functions = false, destructors = false, operators = false;
-    bool objects = false;                          // also constructors that nothing calls by name
-    bool foreign = false;                          // some of it is third-party code
-    std::unordered_map<uint64_t, int> by_scope;    // sort_key() -> target
-    std::unordered_map<uint32_t, int> above, made; // scope -> target; `made`: inner scope of the class
+    bool objects = false; // also constructors that nothing calls by name
+    bool foreign = false; // some of it is third-party code
+    bool macros = false;
+    std::unordered_multimap<uint32_t, int> by_symbol; // several classes can share the text of a member
+    std::unordered_map<uint64_t, int> by_scope;       // sort_key() -> the first target; for what has no symbol
+    std::unordered_map<uint32_t, int> above;          // scope of a base class -> target
+    std::unordered_map<uint32_t, int> made;           // class -> target
     Asked(const RefIndex &ix, const std::vector<Target> &targets, const Limits &limits, const Resolver &r)
         : ix(ix), targets(targets), names{targets[0].name} {
         bool constructs = limits.uses >> CBM_REF_CONSTRUCT & 1;
@@ -169,15 +211,21 @@ struct Engine::Asked {
             functions |= t.is_function;
             destructors |= t.is_destructor;
             operators |= t.is_operator;
+            if (!t.generated) {
+                for (uint32_t s : t.symbols) {
+                    by_symbol.emplace(s, i);
+                }
+            }
             if (t.is_macro) {
-                macro = i;
+                macros = true;
                 continue;
             }
             objects |= constructs && t.is_constructor;
             if (!t.generated && is_class_kind(ix.decls[t.symbols[0]].kind)) {
                 objects |= constructs && limits.calls_only;
                 for (uint32_t s : t.symbols) {
-                    made.emplace(ix.decls[r.real_class(s)].inner, i);
+                    made.emplace(s, i);
+                    made.emplace(r.real_class(s), i);
                 }
             }
             by_scope.emplace(sort_key(t.scope, t.sort), i);
@@ -199,24 +247,23 @@ struct Engine::Asked {
             t.is_destructor != Resolver::is_destructor(ix.name(ix.decls[use.symbol].name))) {
             return false; // it is looked for by the name of the class
         }
-        if (use.symbol == NONE || (t.only_near && t.is_virtual)) {
-            return true;
+        return true;
+    }
+    // A target that has this symbol, or -1.
+    int with_symbol(const Use &use, Resolver &r) const {
+        auto found = by_symbol.equal_range(use.symbol);
+        for (auto it = found.first; it != found.second; ++it) {
+            if (belongs(targets[size_t(it->second)], use, r)) {
+                return it->second;
+            }
         }
-        if (t.only_these) {
-            return std::find(t.symbols.begin(), t.symbols.end(), use.symbol) != t.symbols.end();
-        }
-        // Two declarations of one name and scope are the same thing, if one of the files can know the other one.
-        uint32_t file = ix.decls[use.symbol].file;
-        return !t.only_near || std::any_of(t.symbols.begin(), t.symbols.end(), [&](uint32_t s) {
-            uint32_t other = ix.decls[s].file;
-            return other == file || (!t.is_macro && (r.sees(file, other) || r.sees(other, file)));
-        });
+        return -1;
     }
     // Which target is meant, or -1.
     int find(const Use &use, Resolver &r, cbm_ref_certainty_t &certainty) const {
         certainty = CBM_REF_EXACT;
-        if (use.kind == USE_MACRO) {
-            return macro >= 0 && belongs(targets[size_t(macro)], use, r) ? macro : -1;
+        if (int target = use.symbol == NONE ? -1 : with_symbol(use, r); target >= 0 || use.kind == USE_MACRO) {
+            return target;
         }
         uint32_t scope = use.owner != NONE    ? ix.decls[r.real_class(use.owner)].inner
                          : use.symbol != NONE ? ix.decls[use.symbol].scope
@@ -230,13 +277,19 @@ struct Engine::Asked {
             same = by_scope.find(sort_key(ix.decls[use.symbol].scope, sort));
         }
         if (same != by_scope.end()) {
-            return belongs(targets[size_t(same->second)], use, r) ? same->second : -1;
+            // A declaration that is not in the target: another symbol, or one that near_target() has left out.
+            const Target &t = targets[size_t(same->second)];
+            bool fits = use.symbol == NONE || ix.decls[use.symbol].name != t.name || (t.only_near && t.is_virtual);
+            return fits && belongs(t, use, r) ? same->second : -1;
         }
         std::unordered_map<uint32_t, int>::const_iterator it;
         if (use.symbol != NONE &&
             (use.kind == USE_CONSTRUCT || Resolver::is_destructor(ix.name(ix.decls[use.symbol].name)))) {
             // asked for the class
-            it = made.find(ix.decls[use.symbol].scope);
+            const ni_decl_t &d = ix.decls[use.symbol];
+            it = made.find(use.owner != NONE  ? use.owner
+                           : d.parent != NONE ? d.parent
+                                              : r.class_of_scope(d.scope, d.file));
             return it == made.end() ? -1 : it->second;
         }
         certainty = CBM_REF_THROUGH_BASE;
@@ -252,8 +305,7 @@ void Engine::look_at_name(uint32_t file, uint32_t token, bool wrapper, const Ask
     r.load(file, token, around, w.body);
     Use use = r.resolve(w.body, token);
     uint32_t i = w.body.index_of(token);
-    bool called = use.kind == USE_UNKNOWN ? i != NONE && w.body.view.at(i + 1) == '(' : use.called;
-    bool wanted = (limits.uses >> use_of(use) & 1) && (called || !limits.calls_only);
+    bool wanted = (limits.uses >> use_of(use) & 1) && (use.called || !limits.calls_only);
     cbm_ref_certainty_t certainty = CBM_REF_UNRESOLVED;
     int target = -1;
     if (use.kind == USE_VALUE && use.symbol != NONE && ix.decls[use.symbol].name_token == token &&
@@ -262,13 +314,15 @@ void Engine::look_at_name(uint32_t file, uint32_t token, bool wrapper, const Ask
         use.kind = USE_NONE;
     }
     if (use.kind == USE_NONE) {
+        out.limited += use.limited;
         out.other++;
         return;
     }
     if (use.kind == USE_UNKNOWN) {
         out.limited += use.limited;
         // Execute_Foo(Object, ...) has one more than Foo(...).
-        if (called && asked.functions && !asked.takes(int(r.arguments(w.body.view, i + 1)) - wrapper)) {
+        uint32_t open = use.called && asked.functions && i != NONE ? r.call_open(w.body.view, i) : uint32_t(NONE);
+        if (open != NONE && !asked.takes(int(r.arguments(w.body.view, open)) - wrapper)) {
             out.unlikely++;
             return;
         }
@@ -283,10 +337,10 @@ void Engine::look_at_name(uint32_t file, uint32_t token, bool wrapper, const Ask
         out.left_out++;
         return;
     }
-    out.by_certainty[certainty]++;
+    const Place place = {file, token, around, target, certainty, use};
+    out.count(place);
     if (certainty != CBM_REF_UNRESOLVED || limits.keep_unresolved) {
-        use.called = called;
-        out.places.push_back({file, token, around, target, certainty, use});
+        out.places.push_back(place);
     }
 }
 
@@ -346,8 +400,8 @@ bool Engine::look_at_object(uint32_t file, uint32_t token, const Asked &asked, W
     if (target < 0) {
         return false;
     }
-    out.by_certainty[CBM_REF_EXACT]++;
     out.places.push_back({file, token, around, target, CBM_REF_EXACT, use});
+    out.count(out.places.back());
     return true;
 }
 
@@ -366,6 +420,9 @@ void Engine::look_at_file(uint32_t file, const Asked &asked, const Limits &limit
         w.tokens.clear();
         find_tokens(ix.tokens + f.tokens, f.token_count, wanted, wanted, w.tokens);
         for (uint32_t token : w.tokens) {
+            if (is_over(limits, w, out)) {
+                return;
+            }
             size_t before = out.places.size();
             uint64_t other = out.other;
             if (!other_name) {
@@ -378,62 +435,141 @@ void Engine::look_at_file(uint32_t file, const Asked &asked, const Limits &limit
     }
 }
 
+void Engine::look_at_token(uint32_t file, uint32_t token, bool sign, const Asked &asked, const Limits &limits,
+                           Worker &w, Answer &out) {
+    Resolver &r = *w.resolver;
+    uint32_t around = r.enclosing(file, token);
+    Use use;
+    if (sign) {
+        r.load(file, token, around, w.body);
+        use = r.resolve_sign(w.body, token, asked.names[0]);
+    } else {
+        use = r.resolve_keyword(file, token, asked.names[0]);
+    }
+    if (use.kind == USE_UNKNOWN) {
+        (use.why == WHY_SOURCE ? out.changed : out.signs)++;
+        return;
+    }
+    out.limited += use.limited;
+    cbm_ref_certainty_t certainty;
+    int target = use.kind == USE_NONE ? -1 : asked.find(use, r, certainty);
+    if (target < 0) {
+        out.other += use.kind != USE_NONE;
+    } else if ((use.called || !limits.calls_only) && (limits.uses >> use_of(use) & 1)) {
+        out.places.push_back({file, token, around, target, certainty, use});
+        out.count(out.places.back());
+    } else {
+        out.left_out++;
+    }
+}
+
+bool Engine::knows(uint32_t file, const std::vector<uint32_t> &classes, const std::vector<uint32_t> &names,
+                   Resolver &r) {
+    return std::any_of(names.begin(), names.end(),
+                       [&](uint32_t name) {
+                           Range with = ix.files_with(name);
+                           return std::binary_search(with.first, with.last, file);
+                       }) ||
+           std::any_of(classes.begin(), classes.end(), [&](uint32_t cls) { return r.sees(file, ix.decls[cls].file); });
+}
+
 // For what is no name to the scanner: "==", "FORCEINLINE". No list says which files have it.
-void Engine::look_for_token(const Asked &asked, const Limits &limits, std::vector<Answer> &parts) {
+void Engine::look_for_token(const Asked &asked, const Limits &limits, bool any_overload, std::vector<Answer> &parts) {
     enum { FILES = 2 };
-    uint16_t sign = asked.operators ? shared.sign_token(asked.names[0]) : uint16_t(0);
-    uint16_t wanted = sign ? sign : shared.keyword_token(asked.names[0]);
+    uint16_t sign = asked.operators ? facts->sign_token(asked.names[0]) : uint16_t(0);
+    uint16_t wanted = sign ? sign : facts->macro_token(asked.names[0]);
     uint32_t end = std::min(limits.end_file, ix.head->files);
     if (!wanted || end <= limits.first_file) {
         return;
     }
-    parallel(end - limits.first_file, FILES, [&](size_t from, size_t to, int thread) {
+    // Of an operator of a class: first the files that know the class. If the time is up before the end, the others are
+    // missing, where hardly anything is to be found.
+    std::vector<uint32_t> classes, names;
+    for (const Target &t : asked.targets) {
+        uint32_t cls = sign ? resolver().class_of_scope(t.scope, NONE) : uint32_t(NONE);
+        if (cls == NONE) {
+            classes.clear();
+            break;
+        }
+        uint64_t ignored = 0;
+        const std::vector<uint32_t> &more = aliases_of(cls, false, ignored);
+        classes.push_back(cls);
+        names.push_back(ix.decls[cls].name);
+        names.insert(names.end(), more.begin(), more.end());
+    }
+    enum { MANY = 128, PIECE = 32 }; // so many places of one file are for several threads
+    struct Part {
+        uint32_t file;
+        std::vector<uint32_t> tokens;
+    };
+    std::vector<std::vector<uint32_t>> later(workers.size());
+    std::vector<std::vector<Part>> large(workers.size());
+    auto look_at = [&](uint32_t file, const std::vector<uint32_t> &tokens, int thread) {
+        for (uint32_t token : tokens) {
+            if (is_over(limits, workers[size_t(thread)], parts[size_t(thread)])) {
+                return;
+            }
+            look_at_token(file, token, sign, asked, limits, workers[size_t(thread)], parts[size_t(thread)]);
+        }
+    };
+    auto look = [&](uint32_t file, bool first, int thread) {
         Answer &part = parts[size_t(thread)];
         Resolver &r = resolver(thread);
         Worker &w = workers[size_t(thread)];
+        r.any_overload = any_overload;
+        const ni_file_t &f = ix.files[file];
+        if (!(ix.file_marks[file] & FILE_CPP) || is_over(limits, w, part)) {
+            return;
+        }
+        w.tokens.clear();
+        find_tokens(ix.tokens + f.tokens, f.token_count, wanted, wanted, w.tokens);
+        if (w.tokens.empty() || (sign && !asked.foreign && r.is_stranger(file))) {
+            return;
+        }
+        if (first && !classes.empty() && !knows(file, classes, names, r)) {
+            later[size_t(thread)].push_back(file);
+            return;
+        }
+        part.files++;
+        if (w.tokens.size() <= MANY) {
+            look_at(file, w.tokens, thread);
+            return;
+        }
+        for (size_t i = 0; i < w.tokens.size(); i += PIECE) {
+            auto from = w.tokens.begin() + ptrdiff_t(i);
+            size_t count = std::min<size_t>(PIECE, w.tokens.size() - i);
+            large[size_t(thread)].push_back({file, {from, from + ptrdiff_t(count)}});
+        }
+    };
+    parallel(end - limits.first_file, FILES, [&](size_t from, size_t to, int thread) {
         for (size_t i = from; i < to; i++) {
-            uint32_t file = limits.first_file + uint32_t(i);
-            const ni_file_t &f = ix.files[file];
-            if (!(ix.file_marks[file] & FILE_CPP) || (part.stopped |= limits.is_over())) {
-                continue;
-            }
-            w.tokens.clear();
-            find_tokens(ix.tokens + f.tokens, f.token_count, wanted, wanted, w.tokens);
-            if (w.tokens.empty() || (sign && !asked.foreign && w.resolver->is_stranger(file))) {
-                continue;
-            }
-            part.files++;
-            for (uint32_t token : w.tokens) {
-                uint32_t around = r.enclosing(file, token);
-                Use use;
-                if (sign) {
-                    r.load(file, token, around, w.body);
-                    use = r.resolve_sign(w.body, token, asked.names[0]);
-                } else {
-                    use = r.resolve_keyword(file, token, asked.names[0]);
-                }
-                if (use.kind == USE_UNKNOWN) {
-                    (use.why == WHY_SOURCE ? part.changed : part.signs)++;
-                    continue;
-                }
-                cbm_ref_certainty_t certainty;
-                int target = use.kind == USE_NONE ? -1 : asked.find(use, r, certainty);
-                if (target < 0) {
-                    part.other += use.kind != USE_NONE;
-                } else if ((use.called || !limits.calls_only) && (limits.uses >> use_of(use) & 1)) {
-                    part.by_certainty[certainty]++;
-                    part.places.push_back({file, token, around, target, certainty, use});
-                } else {
-                    part.left_out++;
-                }
-            }
+            look(limits.first_file + uint32_t(i), true, thread);
+        }
+    });
+    std::vector<uint32_t> rest;
+    for (const std::vector<uint32_t> &some : later) {
+        rest.insert(rest.end(), some.begin(), some.end());
+    }
+    parallel(rest.size(), FILES, [&](size_t from, size_t to, int thread) {
+        for (size_t i = from; i < to; i++) {
+            look(rest[i], false, thread);
+        }
+    });
+    std::vector<Part> pieces;
+    for (std::vector<Part> &some : large) {
+        std::move(some.begin(), some.end(), std::back_inserter(pieces));
+    }
+    parallel(pieces.size(), 1, [&](size_t from, size_t to, int thread) {
+        for (size_t i = from; i < to; i++) {
+            resolver(thread).any_overload = any_overload;
+            look_at(pieces[i].file, pieces[i].tokens, thread);
         }
     });
 }
 
 // "A::A() : Field(1)": the name of the field's class does not stand there, so look_at_object() has collected the
 // fields.
-void Engine::look_at_members(const Asked &asked, const Limits &limits, std::vector<Answer> &parts) {
+void Engine::look_at_members(const Asked &asked, const Limits &limits, bool any_overload, std::vector<Answer> &parts) {
     enum { STEP = 16 };
     std::vector<Member> all;
     for (Worker &w : workers) {
@@ -446,7 +582,8 @@ void Engine::look_at_members(const Asked &asked, const Limits &limits, std::vect
         Answer &part = parts[size_t(thread)];
         Resolver &r = resolver(thread);
         Worker &w = workers[size_t(thread)];
-        for (size_t i = from; i < to && !(part.stopped |= limits.is_over()); i++) {
+        r.any_overload = any_overload;
+        for (size_t i = from; i < to && !is_over(limits, w, part); i++) {
             for (uint32_t s : ix.symbols_in(all[i].first, ix.scopes[all[i].first].name)) { // the constructors
                 const ni_decl_t &d = ix.decls[s];
                 if (!is_function_kind(d.kind) || d.body_token == NONE || d.file < limits.first_file ||
@@ -458,7 +595,7 @@ void Engine::look_at_members(const Asked &asked, const Limits &limits, std::vect
                 const uint32_t *names = ix.local_names + ix.files[d.file].names;
                 for (uint32_t k = f.close + 1; f.known && k < d.body_token; k++) {
                     if (tokens[k] >= CBM_FIRST_NAME && names[tokens[k] - CBM_FIRST_NAME] == all[i].second &&
-                        (tokens[k + 1] == '(' || tokens[k + 1] == '{')) {
+                        (tokens[k + 1] == '(' || tokens[k + 1] == '{') && !is_over(limits, w, part)) {
                         look_at_object(d.file, k, asked, w, part);
                     }
                 }
@@ -490,7 +627,7 @@ void Engine::add_generated(const std::vector<Target> &targets, const Limits &lim
             p.use.kind = USE_CALL;
             p.use.symbol = t.symbols[0];
             p.use.decided = p.use.called = p.use.generated = true;
-            all.by_certainty[certainty]++;
+            all.count(p);
             all.places.push_back(p);
         };
         add(t.generated_caller, CBM_REF_EXACT);
@@ -502,11 +639,21 @@ void Engine::add_generated(const std::vector<Target> &targets, const Limits &lim
     }
 }
 
+void Answer::count(const Place &p) {
+    by_certainty[p.certainty]++;
+    likely += p.certainty != CBM_REF_UNRESOLVED && p.use.likely;
+    why[p.use.why] += p.certainty == CBM_REF_UNRESOLVED;
+}
+
 void Answer::add(const Answer &part) {
     places.insert(places.end(), part.places.begin(), part.places.end());
     for (int i = 0; i < CBM_REF_CERTAINTY_COUNT; i++) {
         by_certainty[i] += part.by_certainty[i];
     }
+    for (int i = 0; i < WHY_COUNT; i++) {
+        why[i] += part.why[i];
+    }
+    likely += part.likely;
     left_out += part.left_out;
     unlikely += part.unlikely;
     other += part.other;
@@ -515,6 +662,7 @@ void Answer::add(const Answer &part) {
     signs += part.signs;
     changed += part.changed;
     stopped |= part.stopped;
+    crowded |= part.crowded;
 }
 
 Answer Engine::uses(const std::vector<Target> &targets, const Limits &limits) {
@@ -563,21 +711,18 @@ Answer Engine::uses(const std::vector<Target> &targets, const Limits &limits) {
     bool any = std::none_of(targets.begin(), targets.end(), [](const Target &t) { return t.only_these; });
     parallel(files.size(), FILES, [&](size_t from, size_t to, int thread) {
         Answer &part = parts[size_t(thread)];
-        if ((part.stopped |= limits.is_over())) {
-            return;
-        }
         resolver(thread).any_overload = any;
         for (size_t i = from; i < to; i++) {
-            if (ix.file_marks[files[i]] & FILE_CPP) {
+            if ((ix.file_marks[files[i]] & FILE_CPP) && !is_over(limits, workers[size_t(thread)], part)) {
                 look_at_file(files[i], asked, limits, workers[size_t(thread)], part);
             }
         }
     });
-    if ((asked.operators && limits.signs) || asked.macro >= 0) {
-        look_for_token(asked, limits, parts);
+    if ((asked.operators && limits.signs) || asked.macros) {
+        look_for_token(asked, limits, any, parts);
     }
     if (asked.objects) {
-        look_at_members(asked, limits, parts);
+        look_at_members(asked, limits, any, parts);
     }
     for (const Answer &part : parts) {
         all.add(part);
@@ -593,6 +738,7 @@ Answer Engine::uses(const std::vector<Target> &targets, const Limits &limits) {
             return a.file == b.file && a.token == b.token && a.certainty == b.certainty;
         });
         all.by_certainty[CBM_REF_EXACT] -= uint64_t(all.places.end() - end);
+        all.likely -= uint64_t(std::count_if(end, all.places.end(), [](const Place &p) { return p.use.likely; }));
         all.places.erase(end, all.places.end());
     }
     return all;
@@ -646,7 +792,8 @@ std::vector<Place> Engine::uses_in(uint32_t function, const Limits &limits) {
         cbm_ref_certainty_t certainty = use.kind == USE_UNKNOWN ? CBM_REF_UNRESOLVED : CBM_REF_EXACT;
         out.push_back({s.file, token, function, -1, certainty, use});
     };
-    for (uint32_t i = 0; i < body.view.count && !limits.is_over(); i++) {
+    Answer part;
+    for (uint32_t i = 0; i < body.view.count && !is_over(limits, workers[0], part); i++) {
         uint32_t token = body.origin[i];
         if (!body.view.is_name(i)) {
             if (limits.signs && Resolver::is_sign(body.view.t[i])) {
@@ -667,7 +814,7 @@ std::vector<Place> Engine::uses_in(uint32_t function, const Limits &limits) {
             add(token, object, true);
         }
         if (!constructs || !limits.calls_only) {
-            add(token, use, use.kind == USE_UNKNOWN ? body.view.at(i + 1) == '(' : use.called);
+            add(token, use, use.called);
         }
     }
     return out;
@@ -718,13 +865,15 @@ bool Engine::overriders(const Target &t, std::vector<std::pair<uint32_t, uint32_
     std::vector<uint32_t> classes(candidates.size(), NONE); // of those that override it
     parallel(candidates.size(), FUNCTIONS, [&](size_t from, size_t to, int thread) {
         Resolver &r = resolver(thread);
+        Answer ignored;
+        r.any_overload = false;
         for (size_t i = from; i < to; i++) {
-            if (limits.is_over()) {
+            if (is_over(limits, workers[size_t(thread)], ignored)) {
                 complete = false;
                 return;
             }
             const ni_decl_t &d = ix.decls[candidates[i]];
-            bool in_class = d.parent != NONE && is_class_kind(ix.decls[d.parent].kind); // several may share the scope
+            bool in_class = d.parent != NONE && ix.is_class(ix.decls[d.parent]); // several may share the scope
             uint32_t below = in_class ? d.parent : r.class_of_scope(d.scope, d.file);
             bool overrides = false;
             if (below == NONE) {

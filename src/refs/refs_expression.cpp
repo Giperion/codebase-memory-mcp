@@ -167,6 +167,9 @@ Type Resolver::expression(const View &v, uint32_t i, uint32_t end, const Context
         uint32_t operand = sign + length;
         Type right = expression(v, operand, end, c, after, level == LEVEL_ASSIGN ? level : level + 1);
         next = std::max(after, operand);
+        if (is_kept(v, c)) {
+            body->operands[sign] = {left, right};
+        }
         if (level != LEVEL_ASSIGN) {
             left = operated(v, sign, left, right, c);
         }
@@ -231,8 +234,8 @@ Type Resolver::unary(const View &v, uint32_t i, uint32_t end, const Context &c, 
     case '(': { // a cast?
         uint32_t close = skip_group(v, i), behind;
         uint16_t after = v.at(close + 1), first = v.at(i + 1);
-        bool operand = after >= CBM_FIRST_NAME || after == '(' || after == K_THIS || after == TK_NUMBER ||
-                       after == TK_FLOAT || after == '&' || after == '*' || after == TK_STRING || after == K_NEW ||
+        bool operand = after >= CBM_FIRST_NAME || after == '(' || after == K_THIS || after == K_NULLPTR ||
+                       (after >= TK_NUMBER && after <= TK_ONE) || after == '&' || after == '*' || after == K_NEW ||
                        after == TK_SCOPE;
         bool type_like = (first >= K_VOID && first <= K_CONST) || first == TK_SCOPE || first == K_STRUCT ||
                          (v.is_name(i + 1) && !find_local(v.name(i + 1), i));
@@ -240,7 +243,7 @@ Type Resolver::unary(const View &v, uint32_t i, uint32_t end, const Context &c, 
             uint16_t last = v.t[close - 1];
             Type cast = parse_type(v, i + 1, close, c, behind);
             if (behind == close && (known(cast) || last == '*') &&
-                (cast.kind == T_BUILTIN || cast.pointers || after == '(' || after >= CBM_FIRST_NAME)) {
+                (cast.kind == T_BUILTIN || cast.pointers || after == '(' || after >= CBM_FIRST_NAME)) { // no "(A) * b"
                 uint32_t ignored;
                 unary(v, close + 1, end, c, ignored);
                 next = ignored;
@@ -362,7 +365,7 @@ Type Resolver::postfix(const View &v, uint32_t i, uint32_t end, const Context &c
     bool before = limited;
     limited = false;
     Type t = postfix_uncached(v, i, end, c, next);
-    if (!limited && depth < 20) {
+    if (is_kept(v, c)) {
         body->known[key] = {t, next};
         learnt++;
     }
@@ -374,6 +377,9 @@ Type Resolver::postfix_uncached(const View &v, uint32_t i, uint32_t end, const C
     Type t = primary(v, i, end, c, next);
     while (next < end && next > i) {
         uint16_t op = v.t[next];
+        if (is_kept(v, c)) { // who asks for "a.f()" in "a.f().g()" need not begin anew
+            body->known.emplace(uint64_t(i) << 32 | next, Body::Known{t, next});
+        }
         if (op == '.' || op == TK_ARROW) {
             Type object = op == TK_ARROW ? pointee(t) : t;
             object.pointers = 0;
@@ -394,7 +400,7 @@ Type Resolver::postfix_uncached(const View &v, uint32_t i, uint32_t end, const C
                 t = lambda_result(t, c);
             } else if (t.kind == T_CLASS && !t.pointers) {
                 bool wrapper = t.arg_count && t.args[0].kind == T_FUNCTION && t.args[0].args;
-                t = wrapper ? *t.args[0].args : call_operator(t, "()", n_call);
+                t = wrapper ? *t.args[0].args : call_operator(t, n_call);
             } else {
                 t = unknown(t.why ? t.why : WHY_NO_RESULT);
             }
@@ -410,8 +416,7 @@ Type Resolver::postfix_uncached(const View &v, uint32_t i, uint32_t end, const C
 
 // Of the first "return" in its body.
 Type Resolver::lambda_result(const Type &lambda, const Context &c) {
-    enum { DEEPEST = 20 };
-    if (!body || lambda.symbol >= body->view.count || depth > DEEPEST) {
+    if (!body || lambda.symbol >= body->view.count || too_deep(MOST_DEPTH)) {
         return unknown(WHY_NO_RESULT);
     }
     const View &v = body->view;
@@ -564,7 +569,7 @@ Type Resolver::named(const View &v, uint32_t i, uint32_t end, const Context &c, 
                 return expression(v, open + 1, next - 1, c, inner);
             }
             uint32_t behind = open;
-            std::unique_ptr<Expansion> e = depth < 20 ? expansion(v, i, c.file, &behind) : nullptr;
+            std::unique_ptr<Expansion> e = !too_deep(MOST_DEPTH) ? expansion(v, i, c.file, &behind) : nullptr;
             if (e && e->view.count && !(e->view.count == 1 && e->view.name(0) == name)) {
                 next = behind;
                 const View &w = e->view;
@@ -682,9 +687,7 @@ Type Resolver::member_type(const Type &t, const View &v, uint32_t i, const Conte
             r.likely |= t.likely;
             if (call) {
                 bool wrapper = r.kind == T_CLASS && r.arg_count && r.args[0].kind == T_FUNCTION && r.args[0].args;
-                r = wrapper                          ? *r.args[0].args
-                    : r.kind == T_FUNCTION && r.args ? *r.args
-                                                     : call_operator(r, "()", n_call);
+                r = wrapper ? *r.args[0].args : r.kind == T_FUNCTION && r.args ? *r.args : call_operator(r, n_call);
             }
             return r;
         }
@@ -785,12 +788,39 @@ static bool is_access(uint16_t t) {
     return t == '.' || t == TK_ARROW || t == TK_SCOPE || t == K_TEMPLATE;
 }
 
+uint32_t Resolver::call_open(const View &v, uint32_t i) const {
+    if (v.at(i + 1) == '<') {
+        Path p;
+        parse_path(v, i, true, p);
+        return p.count == 1 && v.at(p.next) == '(' ? p.next : uint32_t(NONE);
+    }
+    if (v.at(i + 1) == '(') {
+        return i + 1;
+    }
+    uint32_t open = v.at(i + 1) == ')' && v.at(i + 2) == '(' && v.match ? v.match[i + 1] : uint32_t(NONE);
+    if (open == NONE) {
+        return NONE;
+    }
+    uint16_t before = open ? v.t[open - 1] : uint16_t(0); // (std::min)(a, b): so that it is no macro
+    bool operand = !before || before == ';' || before == '{' || before == '}' || before == '(' || before == ',' ||
+                   before == '=' || before == K_RETURN || before == '+' || before == '-' || before == '*' ||
+                   before == '/' || before == '?' || before == ':' || before == '<' || before == '>' || before == '!' ||
+                   (before >= TK_AND && before <= TK_ASSIGN_OP);
+    for (uint32_t k = open + 1; k < i; k++) {
+        operand &= v.is_name(k) || v.t[k] == TK_SCOPE;
+    }
+    return operand ? i + 2 : uint32_t(NONE);
+}
+
 void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Context &c) {
     uint32_t behind = i + 1;
     if (v.at(behind) == '<') {
         Path p;
         parse_path(v, i, true, p);
         behind = p.count == 1 ? p.next : behind;
+    } else if (v.at(behind) == ')' && any_wanted(f.group, WANT_FUNCTION, c.file)) { // else "(f)(x)" is a cast
+        uint32_t open = call_open(v, i);
+        behind = open != NONE ? open : behind;
     }
     bool call = v.at(behind) == '(';
     use.decided = true;
@@ -809,7 +839,7 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
         use.owner = NONE;
         use.kind = USE_TYPE;
         if (call) {
-            Candidate chosen = choose_overload(f, v, behind, c, &use.overloads);
+            Candidate chosen = choose_overload(f, v, behind, c, &use.overloads, any_overload);
             use.kind = USE_CONSTRUCT;
             use.called = true;
             use.owner = f.owner.symbol;
@@ -825,7 +855,7 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
         if (Type &object = f.owner; object.kind == T_CLASS && (!i || !is_access(v.t[i - 1]))) { // this->f()
             object.constant = c.constant;
         }
-        Candidate chosen = choose_overload(f, v, call ? behind : uint32_t(NONE), c, &use.overloads);
+        Candidate chosen = choose_overload(f, v, call ? behind : uint32_t(NONE), c, &use.overloads, any_overload);
         use.symbol = chosen.symbol;
         use.owner = chosen.owner.kind == T_CLASS ? chosen.owner.symbol : uint32_t(NONE);
         use.kind = call ? USE_CALL : USE_FUNCTION;
@@ -840,13 +870,17 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
         if ((call || v.at(behind) == '{') && is_class_kind(ix.decls[type].kind)) {
             use.kind = USE_CONSTRUCT;
             use.called = true;
-            Found inner;
-            inner.owner.kind = T_CLASS;
-            inner.owner.symbol = type;
-            inner.group = group(ix.decls[type].inner, ix.decls[type].name);
-            if (any_wanted(inner.group, WANT_FUNCTION, c.file)) {
-                use.owner = type;
-                use.symbol = choose_overload(inner, v, call ? behind : uint32_t(NONE), c, &use.overloads).symbol;
+            uint32_t ignored; // a specialization has its own; and where those of FString are, see real_class()
+            Type cls = named_class(v, i, c, ignored);
+            if (!is_object(cls) || !is_class_kind(ix.decls[cls.symbol].kind)) {
+                cls = Type();
+                cls.kind = T_CLASS;
+                cls.symbol = type;
+            }
+            uint32_t s = choose_constructor(cls, argument_types(v, behind, c), !call, c, use.likely);
+            if (s != NONE && is_function_kind(ix.decls[s].kind)) {
+                use.owner = cls.symbol;
+                use.symbol = s;
             }
         }
         return;
@@ -871,12 +905,24 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
     use.why = WHY_NOT_FOUND;
 }
 
+// The types of a very long function: begins anew before they fill the memory.
+void Resolver::reload_large(Body &b, uint32_t token) {
+    enum { MANY = 64 };
+    if (scratch.chunk > MANY) {
+        uint32_t file = b.file;
+        b.file = NONE;
+        load(file, token, b.symbol, b);
+    }
+}
+
 Use Resolver::resolve_sign(Body &b, uint32_t token, uint32_t wanted) {
+    reload_large(b, token);
     uint32_t i = b.index_of(token);
     return i == NONE ? Use() : resolve_with(b, [&] { return resolve_sign_once(b, i, wanted); });
 }
 
 Use Resolver::resolve(Body &b, uint32_t token) {
+    reload_large(b, token);
     uint32_t i = b.index_of(token);
     if (i == NONE) {
         Use use;
@@ -895,13 +941,25 @@ Use Resolver::resolve(Body &b, uint32_t token) {
         }
         use.kind = USE_UNKNOWN;
         use.why = WHY_BRANCH;
+        use.called = file.at(token + 1) == '(';
         return use;
     }
-    return resolve_with(b, [&] { return resolve_once(b, i); });
+    Use use = resolve_with(b, [&] { return resolve_once(b, i); });
+    if (use.kind == USE_UNKNOWN) {
+        use.called = b.view.at(i + 1) != ')' && call_open(b.view, i) != NONE; // "(HANDLE)(x)" is mostly a cast
+    }
+    return use;
 }
 
 Use Resolver::resolve_once(Body &b, uint32_t i) {
     uint16_t left = i ? b.view.t[i - 1] : uint16_t(0), right = b.view.at(i + 1);
+    if ((left == '(' || left == ',') && is_member_argument(b, i)) { // ASSERT_THAT(IsTrue(x)) is Assert.IsTrue(x)
+        Use member = resolve_expanded(b, i, true);
+        if (member.kind != USE_NONE) {
+            return member;
+        }
+        start_place();
+    }
     if ((left == '(' || left == ',') &&
         (right == ')' || right == ',')) {   // UE_LOG(LogTemp, Warning, ...): Warning is a part
         Use other = resolve_expanded(b, i); // of something else
@@ -920,10 +978,11 @@ Use Resolver::resolve_once(Body &b, uint32_t i) {
     return use;
 }
 
-Use Resolver::resolve_expanded(Body &b, uint32_t i) {
+Use Resolver::resolve_expanded(Body &b, uint32_t i, bool member) {
     enum { FAR_AWAY = 3000 };
     const View &v = b.view;
-    Use none;
+    Use none; // or with `member` the reason why the last one is unknown
+    bool plain = false;
     int levels = 0;
     for (uint32_t k = i; k-- > 1 && i - k < FAR_AWAY && levels < 4;) {
         uint16_t t = v.t[k];
@@ -942,17 +1001,26 @@ Use Resolver::resolve_expanded(Body &b, uint32_t i) {
         if (!e) {
             continue;
         }
-        auto it = std::find(e->origin.begin(), e->origin.end(), i);
-        if (it == e->origin.end()) {
-            continue;
-        }
-        depth = 0;
-        Use use = resolve_in(b, e->view, uint32_t(it - e->origin.begin()));
-        if (use.decided && !use.likely) {
-            return use;
+        for (uint32_t there = 0; there < e->view.count; there++) { // it may be there more than once
+            if (e->origin[there] != i) {
+                continue;
+            }
+            if (member && !(there && is_access(e->view.t[there - 1]))) {
+                plain = true;
+                continue;
+            }
+            depth = 0;
+            Use use = resolve_in(b, e->view, there);
+            if (use.decided && (member || !use.likely)) {
+                return use;
+            }
+            if (!member) {
+                break;
+            }
+            none = use;
         }
     }
-    return none;
+    return plain ? Use() : none; // it stands there without an object, too: then the usual way may find it
 }
 
 // "~A();" and "p->~A();". False: the '~' at i - 1 is an operator.
@@ -1132,7 +1200,16 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
         return use;
     }
     if (before != TK_SCOPE) {
-        if (find_local(name, place_in_body(v, i))) {
+        if (Local *local = find_local(name, place_in_body(v, i))) {
+            uint32_t cls = local_class(*local);
+            Range g = cls == NONE ? Range() : group(ix.decls[cls].scope, name);
+            const uint32_t *own = std::find(g.begin(), g.end(), cls);
+            if (own != g.end()) {
+                Found f;
+                f.group = {own, own + 1};
+                f.scope = ix.decls[cls].scope;
+                decide(use, f, v, i, c);
+            }
             return use;
         }
     }
@@ -1179,9 +1256,18 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
             return use;
         }
         Reason why = f.why;
-        bool call = v.at(i + 1) == '(';
-        if (why == WHY_NOT_FOUND || !call) {
-            f = lookup_anywhere(name, WANT_ANY, c, call ? int(count_arguments(v, i + 1)) : -1);
+        uint32_t open = call_open(v, i);
+        if (why == WHY_NOT_FOUND || open == NONE) {
+            f = lookup_anywhere(name, WANT_ANY, c, open != NONE ? int(count_arguments(v, open)) : -1);
+        }
+        uint32_t macro =
+            !f && shared.is_macro(name) && is_caps(ix.name(name)) ? macro_definition(name, c.file) : uint32_t(NONE);
+        if (macro != NONE) { // "#if PLATFORM_MAC": where it is defined and where it is used
+            use.kind = USE_MACRO;
+            use.decided = use.likely = true;
+            use.called = v.at(i + 1) == '(';
+            use.symbol = macro;
+            return use;
         }
         if (!f) {
             return undecided(f.why == WHY_AMBIGUOUS ? WHY_AMBIGUOUS : why);

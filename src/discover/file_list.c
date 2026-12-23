@@ -78,6 +78,7 @@ typedef struct {
     ignore_t *ignores;
     strings_t skipped_dirs;
     strings_t left_out; /* path and reason in turn */
+    strings_t links, unreadable;
     char *problems;
     size_t problem_count, git_ignored_count;
     char *git_ignored;
@@ -333,6 +334,20 @@ static void leave_out(walker_t *w, const char *path, const char *reason) {
     w->failed |= !add_string(&w->left_out, path) || !add_string(&w->left_out, reason);
 }
 
+/* What is behind a link is not in the list: worth a word, unless nobody would look for sources there. */
+static void note_link(const tree_t *tree, walker_t *w, const dir_t *dir, const char *name, size_t len, bool is_dir) {
+    static const siblings_t none = {0};
+    if (is_dir ? is_tool_dir(name) || is_build_output(name, &none, dir->flags) : !is_wanted(tree, name, len)) {
+        return;
+    }
+    const char *path = join(&w->arena, dir, name, len);
+    if (!path) {
+        w->failed = true;
+    } else if (cbm_gitignore_match_result(tree->cbmignore, path, is_dir) <= 0) {
+        w->failed |= !add_string(&w->links, path);
+    }
+}
+
 static void take_item(const tree_t *tree, walker_t *w, const dir_t *dir, const FILE_FULL_DIR_INFO *item,
                       const wchar_t *wide_name, uint64_t id, siblings_t *beside) {
     enum { MAX_NAME_BYTES = 1024 }; /* 255 characters of up to 3 bytes */
@@ -346,7 +361,11 @@ static void take_item(const tree_t *tree, walker_t *w, const dir_t *dir, const F
     bool is_dir = (item->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     bool descriptor = !is_dir && is_descriptor(name, len);
     bool wanted = !is_dir && is_wanted(tree, name, len);
-    if (link || (!is_dir && !wanted && !descriptor)) {
+    if (!is_dir && !wanted && !descriptor) {
+        return;
+    }
+    if (link) {
+        note_link(tree, w, dir, name, len, is_dir);
         return;
     }
     const char *path = join(&w->arena, dir, name, len);
@@ -421,6 +440,10 @@ static HANDLE open_dir(tree_t *tree, walker_t *w, const dir_t *dir) {
 
 static void note_problem(walker_t *w, const dir_t *dir, DWORD error) {
     enum { SHOWN = 20 };
+    if (dir->path_len && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)) {
+        return; /* deleted since its parent was read */
+    }
+    w->failed |= !add_string(&w->unreadable, join(&w->arena, dir, "", 0));
     if (w->problem_count++ < SHOWN) {
         add_line(&w->problems, "Folder not readable (Windows error %lu): %s", (unsigned long)error,
                  dir->path_len ? dir->path : ".");
@@ -743,6 +766,8 @@ static void free_tree(tree_t *tree) {
         free(w->git_ignored);
         free((void *)w->skipped_dirs.items);
         free((void *)w->left_out.items);
+        free((void *)w->links.items);
+        free((void *)w->unreadable.items);
         cbm_arena_destroy(&w->arena);
     }
     free(tree->walkers);
@@ -932,7 +957,43 @@ static bool emit(const tree_t *tree, const dir_t *dir, uint32_t flags, bool no_t
     return ok;
 }
 
-static void report_walk(const tree_t *tree, cbm_file_list_t *out) {
+static int compare_strings(const void *left, const void *right) {
+    return strcmp(*(const char *const *)left, *(const char *const *)right);
+}
+
+/* The same in one sorted list. */
+static bool gather(const tree_t *tree, size_t offset, strings_t *out) {
+    bool ok = true;
+    for (int i = 0; ok && tree->walkers && i < tree->walker_count; i++) {
+        const strings_t *part = (const void *)((const char *)&tree->walkers[i] + offset);
+        for (size_t k = 0; ok && k < part->count; k++) {
+            ok = add_string(out, part->items[k]);
+        }
+    }
+    if (out->count) {
+        qsort((void *)out->items, out->count, sizeof(*out->items), compare_strings);
+    }
+    return ok;
+}
+
+static bool report_links(const tree_t *tree, cbm_file_list_t *out) {
+    enum { SHOWN = 5 };
+    strings_t links = {0};
+    bool ok = gather(tree, offsetof(walker_t, links), &links);
+    out->links = links.count;
+    if (ok && links.count) {
+        add_line(&out->warnings,
+                 "Links not followed (symbolic links, junctions), what is behind them is not indexed: %zu",
+                 links.count);
+        for (size_t i = 0; i < links.count && i < SHOWN; i++) {
+            add_line(&out->warnings, "  %s", links.items[i]);
+        }
+    }
+    free((void *)links.items);
+    return ok;
+}
+
+static bool report_walk(const tree_t *tree, cbm_file_list_t *out) {
     size_t problems = 0, git_ignored = 0;
     for (int i = 0; tree->walkers && i < tree->walker_count; i++) {
         const walker_t *w = &tree->walkers[i];
@@ -951,6 +1012,11 @@ static void report_walk(const tree_t *tree, cbm_file_list_t *out) {
     if (git_ignored) {
         add_line(&out->warnings, "Folders left out because of .gitignore: %zu", git_ignored);
     }
+    strings_t unreadable = {0};
+    bool ok = gather(tree, offsetof(walker_t, unreadable), &unreadable);
+    out->unreadable = unreadable.items;
+    out->unreadable_count = unreadable.count;
+    return report_links(tree, out) && ok;
 }
 
 static const char *absolute(CBMArena *arena, const char *base, const char *path) {
@@ -980,10 +1046,6 @@ static cbm_ue_project_t *open_project(CBMArena *arena, const char *root, const c
         add_line(&out->warnings, "The project file cannot be read: %s", uproject);
     }
     return project;
-}
-
-static int compare_strings(const void *left, const void *right) {
-    return strcmp(*(const char *const *)left, *(const char *const *)right);
 }
 
 static int compare_left_out(const void *left, const void *right) {
@@ -1072,7 +1134,7 @@ bool cbm_file_list_build(const cbm_file_list_opts_t *opts, cbm_file_list_t *out)
     cbm_gitignore_free(cbmignore);
     tree->cbmignore = NULL;
     tree->keep = NULL;
-    report_walk(tree, out);
+    ok = report_walk(tree, out) && ok;
 
     strings_t descriptors = {0}, dirs = {0};
     if (ok && (project || opts->find_uproject)) {
@@ -1102,6 +1164,7 @@ void cbm_file_list_free(cbm_file_list_t *list) {
     }
     free(list->files);
     free((void *)list->skipped_dir_paths);
+    free((void *)list->unreadable);
     free(list->left_out_files);
     free(list->warnings);
     memset(list, 0, sizeof(*list));

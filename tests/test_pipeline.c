@@ -9,6 +9,7 @@
 #include "test_framework.h"
 #include "test_helpers.h"
 #include "foundation/mem.h" // cbm_mem_init/budget (back-pressure futile-nap test)
+#include "lsp/cs_world.h"
 #include "pipeline/pipeline.h"
 #include "lsp/c_lsp.h"
 #include "pipeline/lsp_surface.h"
@@ -2773,8 +2774,10 @@ TEST(pipeline_registry_receiver_gate_full_and_incremental) {
         routes_ok = routes_ok && r.route[2] == CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL;
 #endif
         bool others_zero = r.other[0] == 0 && par_other == 0 && r.other[1] == 0 && r.other[2] == 0;
+        /* The legacy route has no declarations of the other files: C# is not guessed there. */
+        bool csharp = strstr(cases[i].caller_path, ".cs") != NULL;
         if (r.want[0] != want || par != want || !routes_ok || r.want[1] != want ||
-            r.want[2] != want || !others_zero) {
+            r.want[2] != (csharp ? 0 : want) || !others_zero) {
             char why[256];
             snprintf(why, sizeof(why),
                      "%s -> %s: want %d, got full %d parallel %d closure %d legacy %d, other "
@@ -3072,7 +3075,86 @@ TEST(pipeline_incremental_root_path_refreshed_across_directories) {
     PASS();
 }
 
-TEST(pipeline_closure_repair_added_name_declines_to_full) {
+/* A new C# name matters only to the files that write it. Early.cs calls a method that does not exist yet; adding it
+ * must bind that call, and the repaired graph must be the one a full index builds. */
+TEST(pipeline_closure_repair_added_csharp_name_reaches_its_mentions) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_closure_mention_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Lib.cs", "namespace N;\npublic static class Lib {\n    public static int Old() => 1;\n}\n");
+    write_temp_file(tmp, "Early.cs", "namespace N;\npublic class Early {\n    public int Run() => Lib.Fresh();\n}\n");
+    write_temp_file(tmp, "Other.cs", "namespace N;\npublic class Other {\n    public int Go() => 2;\n}\n");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/mention.db", tmp);
+    char full_db[512];
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_pipeline_free(p);
+
+    write_temp_file(tmp, "Lib.cs", "namespace N;\npublic static class Lib {\n    public static int Old() => 1;\n"
+                                   "    public static int Fresh() => 2;\n}\n");
+    const char *dbs[] = {db, full_db};
+    int calls[2] = {-1, -1};
+    int edges[2] = {-1, -2};
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_FORCED_FULL;
+    for (int i = 0; i < 2; i++) {
+        p = cbm_pipeline_new(tmp, dbs[i], CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+        if (i == 0) {
+            route = cbm_pipeline_incremental_test_last_route();
+        }
+        cbm_store_t *s = cbm_store_open_path(dbs[i]);
+        ASSERT_NOT_NULL(s);
+        calls[i] = named_edge_count(s, cbm_pipeline_project_name(p), "CALLS", "Run", "Fresh");
+        edges[i] = cbm_store_count_edges(s, cbm_pipeline_project_name(p));
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(calls[0], 1);
+    ASSERT_EQ(calls[1], 1);
+    ASSERT_EQ(edges[0], edges[1]);
+    PASS();
+}
+
+/* An edit of the derived class alone: its OVERRIDE edge needs the method of the base in an unchanged file. */
+TEST(pipeline_closure_repair_keeps_csharp_override) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_closure_override_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Base.cs", "namespace N;\npublic class Base {\n    public virtual int Step() => 1;\n}\n");
+    write_temp_file(tmp, "Child.cs", "namespace N;\npublic class Child : Base {\n"
+                                     "    public override int Step() => 2;\n}\n");
+    write_temp_file(tmp, "Other.cs", "namespace N;\npublic class Other {\n    public int Go() => 2;\n}\n");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/override.db", tmp);
+    int edges[2] = {-1, -1};
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_FORCED_FULL;
+    for (int i = 0; i < 2; i++) {
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+        route = cbm_pipeline_incremental_test_last_route();
+        cbm_store_t *s = cbm_store_open_path(db);
+        ASSERT_NOT_NULL(s);
+        edges[i] = named_edge_count(s, cbm_pipeline_project_name(p), "OVERRIDE", "Step", "Step");
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+        write_temp_file(tmp, "Child.cs", "namespace N;\npublic class Child : Base {\n"
+                                         "    public override int Step() => 2 + 3;\n}\n");
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(edges[0], 1);
+    ASSERT_EQ(edges[1], 1);
+    PASS();
+}
+
+TEST(pipeline_closure_repair_added_global_using_declines_to_full) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_closure_added_XXXXXX");
     ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
@@ -3084,9 +3166,9 @@ TEST(pipeline_closure_repair_added_name_declines_to_full) {
     ASSERT_EQ(cbm_pipeline_run(baseline), 0);
     cbm_pipeline_free(baseline);
 
-    /* A NEW name: yesterday's graph cannot know who would now resolve to
-     * it, so the planner must decline. */
-    write_temp_file(tmp, "Lib.cs", CLOSURE_LIB "public static class ClosureExtra {}\n");
+    /* A global `using` changes what names mean in every file, so the planner
+     * must decline. */
+    write_temp_file(tmp, "Lib.cs", "global using System.Text;\n" CLOSURE_LIB);
     cbm_pipeline_t *incr = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
     ASSERT_NOT_NULL(incr);
     ASSERT_EQ(cbm_pipeline_run(incr), 0);
@@ -9955,6 +10037,70 @@ TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964) {
     PASS();
 }
 
+/* What a graph of C# and Rust must and must not hold: an edge only where the target is in the tree, a mark on what
+ * is a guess by name. */
+TEST(pipeline_cs_rust_edges_only_into_the_tree) {
+    const char *files[] = {"App/Use.cs", "Lib/Store.cs", "Cargo.toml", "src/lib.rs", "src/node/mod.rs",
+                           "src/node/node.rs", "src/ops.rs", "src/app.rs"};
+    const char *contents[] = {
+        "using System.Collections.Generic;\nusing Lib;\nnamespace App {\n    public class Use {\n"
+        "        public void Lists(List<int> xs) { xs.Add(1); var ys = new List<int>(); ys.Clear(); }\n"
+        "        public void Missed(Missing.Thing thing) { thing.OnlyInStore(); }\n"
+        "        public void Guess(dynamic thing) { thing.OnlyInStore(); }\n"
+        "        public void Sure(Lib.Store s) { s.Add(1); }\n"
+        "    }\n}\n",
+        "namespace Lib {\n    public class Store {\n        public void Add(int v) { }\n"
+        "        public void Clear() { }\n        public void OnlyInStore() { }\n    }\n}\n",
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n",
+        "pub mod node;\npub mod ops;\npub mod app;\npub use node::Node;\n",
+        "mod node;\npub use node::Node;\n",
+        "pub struct Node { pub size: u32 }\nimpl Node {\n    pub fn make() -> Self { Node { size: 0 } }\n"
+        "    pub fn push(&mut self, v: u32) { self.size = v; }\n}\n",
+        "use crate::Node;\nimpl Node {\n    pub fn grow(&self) -> u32 { self.size }\n}\n",
+        "use crate::Node;\npub struct Holder { node: Node }\nimpl Holder {\n"
+        "    pub fn through_field(&self) -> u32 { self.node.grow() }\n}\n"
+        "pub fn aliased() -> u32 { let n = Node::make(); n.grow() }\n"
+        "pub fn std_only() { let mut v = Vec::new(); v.push(1u32); }\n"
+        "pub fn other_path() { other::Thing::make(); }\n"};
+    if (setup_lang_repo(files, contents, 8) != 0) {
+        FAIL("tmpdir");
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int lists = count_calls_with(s, project, ".Lists", "", NULL);
+    int missed = count_calls_with(s, project, ".Missed", "", NULL);
+    int guess = count_calls_with(s, project, ".Guess", ".OnlyInStore", "\"uncertain\":true");
+    int sure = count_calls_with(s, project, ".Sure", ".Add", NULL);
+    int sure_marked = count_calls_with(s, project, ".Sure", ".Add", "uncertain");
+    int field = count_calls_with(s, project, ".through_field", ".grow", NULL);
+    int made = count_calls_with(s, project, ".aliased", ".make", NULL);
+    int grown = count_calls_with(s, project, ".aliased", ".grow", NULL);
+    int grown_marked = count_calls_with(s, project, ".aliased", ".grow", "uncertain");
+    int std_only = count_calls_with(s, project, ".std_only", "", NULL);
+    int other_path = count_calls_with(s, project, ".other_path", "", NULL);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+    ASSERT_EQ(lists, 0);
+    ASSERT_EQ(missed, 0);
+    ASSERT_EQ(guess, 1);
+    ASSERT_EQ(sure, 1);
+    ASSERT_EQ(sure_marked, 0);
+    ASSERT_EQ(field, 1);
+    ASSERT_EQ(made, 1);
+    ASSERT_EQ(grown, 1);
+    ASSERT_EQ(grown_marked, 0);
+    ASSERT_EQ(std_only, 0);
+    ASSERT_EQ(other_path, 0);
+    PASS();
+}
+
 /* C# 14 extension block members parse as local functions, but the def side
  * lifts them onto the type as methods (#2071): calls in them stay attributed
  * to those methods, under #if too, and a local function nested in a member
@@ -13316,7 +13462,7 @@ static unsigned char *read_file_bytes(const char *path, size_t *len_out) {
     return buf;
 }
 
-/* Unrelated definitions must not size the C# registry's scratch copies. Keep
+/* Unrelated definitions must not size the C# world. Keep
  * the same matching defs and compare the real arena capacity, rather than
  * relying on RSS or a machine being short of memory. */
 TEST(pipeline_cross_registry_ignores_unrelated_allocation_size) {
@@ -13329,24 +13475,24 @@ TEST(pipeline_cross_registry_ignores_unrelated_allocation_size) {
                               .short_name = "entry",
                               .label = "Variable"};
     }
-    /* A method before its type also exercises the stable type-first split. */
-    defs[NOISE] = (CBMLSPDef){.lang = CBM_LANG_CSHARP,
-                              .label = "Method",
-                              .qualified_name = "example.Widget.run",
-                              .short_name = "run",
-                              .receiver_type = "example.Widget"};
-    defs[NOISE + 1] = (CBMLSPDef){.lang = CBM_LANG_CSHARP,
-                                  .label = "Class",
-                                  .qualified_name = "example.Widget",
-                                  .short_name = "Widget"};
+    static const char *const facts[MATCHES] = {"T\tc\t-1\texample\tWidget\t\t\t\nM\tm\t0\trun\tvoid\t()\t\t\n",
+                                               "T\tc\t-1\texample\tOther\t\t\t\n"};
+    static const char *const modules[MATCHES] = {"p.widget", "p.other"};
+    for (int i = 0; i < MATCHES; i++) {
+        defs[NOISE + i] = (CBMLSPDef){.lang = CBM_LANG_CSHARP,
+                                      .label = "CsFacts",
+                                      .qualified_name = modules[i],
+                                      .short_name = "file",
+                                      .embedded_types = facts[i]};
+    }
     size_t capacity[2] = {0};
     bool valid = true;
     for (int big = 0; big < 2; big++) {
         CBMArena arena;
         cbm_arena_init(&arena);
-        CBMTypeRegistry *reg = cbm_cs_build_cross_registry(&arena, big ? defs : defs + NOISE,
-                                                           big ? NOISE + MATCHES : MATCHES);
-        valid = valid && reg && cbm_registry_lookup_type(reg, "example.Widget");
+        CsWorld *world =
+            cbm_cs_build_world(&arena, big ? defs : defs + NOISE, big ? NOISE + MATCHES : MATCHES);
+        valid = valid && world && cs_decl_by_qn(world, "p.widget.Widget") >= 0;
         capacity[big] = cbm_arena_capacity(&arena);
         cbm_arena_destroy(&arena);
     }
@@ -13626,7 +13772,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":12,\"lang\":0,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":13,\"lang\":0,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -13715,10 +13861,10 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
         ASSERT_TRUE(row_a->surface_sha && row_a->surface_sha[0]);
         if (round == 0) {
             snprintf(sha_baseline, sizeof(sha_baseline), "%s", row_a->surface_sha);
-            /* The row is the versioned codec envelope (codec version 12) with
+            /* The row is the versioned codec envelope (codec version 13) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":12") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":13") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -15938,6 +16084,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964);
     RUN_TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964);
     RUN_TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964);
+    RUN_TEST(pipeline_cs_rust_edges_only_into_the_tree);
     RUN_TEST(pipeline_bom_stripping);
     /* Docstring integration (port of TestDocstringIntegration) */
     RUN_TEST(pipeline_docstring_cpp_function);
@@ -16050,7 +16197,9 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full);
     RUN_TEST(pipeline_incremental_root_path_refreshed_across_directories);
     RUN_TEST(pipeline_closure_repair_removed_def_drops_dependent_edge);
-    RUN_TEST(pipeline_closure_repair_added_name_declines_to_full);
+    RUN_TEST(pipeline_closure_repair_added_csharp_name_reaches_its_mentions);
+    RUN_TEST(pipeline_closure_repair_keeps_csharp_override);
+    RUN_TEST(pipeline_closure_repair_added_global_using_declines_to_full);
     RUN_TEST(pipeline_closure_repair_new_file_declines_to_full);
     RUN_TEST(pipeline_closure_repair_budget_declines_to_full);
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API

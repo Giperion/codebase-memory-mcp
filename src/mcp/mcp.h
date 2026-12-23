@@ -143,7 +143,9 @@ void cbm_mcp_watcher_unlock_project(void *slot, const char *project);
 int cbm_mcp_read_message(FILE *in, char **message, bool *content_length_framed);
 
 /* Run the MCP server event loop on the given streams (typically stdin/stdout).
- * Blocks until EOF on input. Returns 0 on success, -1 on error. */
+ * Another thread reads: notifications/cancelled ends the request it names, whether it runs or waits,
+ * and no answer follows. When a pipe is closed, what is not done a second later is cancelled; with a
+ * file as input everything is answered. Returns 0 at the end of the input, -1 on error. */
 int cbm_mcp_server_run(cbm_mcp_server_t *srv, FILE *in, FILE *out);
 
 /* Process a single JSON-RPC request line and return the response.

@@ -25,7 +25,7 @@ enum {
     /* ,"line":<int> -> comma + key (7) + colon + up to 10 digits + NUL. */
     PP_LINE_MARGIN = 24,
     PP_LOG_THRESH = 24,
-    PP_LOG_INTERVAL = 10,
+    PP_LOG_INTERVAL = 1000,
     PP_TIMER_THRESH = 1000,
     /* Extraction memory back-pressure: when the process is over its RSS budget,
      * a worker reclaims + naps before pulling another file so peers can finish
@@ -1085,6 +1085,9 @@ static void pp_charge_probe(extract_ctx_t *ec, bool over) {
     cbm_mem_class_log(first_over ? "charge.first_over" : "charge.step");
 }
 
+/* Pages go back to the system file by file once this part of the budget is in use. */
+enum { PP_COLLECT_DIV = 4 };
+
 static void extract_worker(int worker_id, void *ctx_ptr) {
     extract_ctx_t *ec = ctx_ptr;
     extract_worker_state_t *ws = &ec->workers[worker_id];
@@ -1231,17 +1234,11 @@ static void extract_worker(int worker_id, void *ctx_ptr) {
             continue;
         }
 
-        /* Per-file start log: shows which file each worker is processing.
-         * Critical for diagnosing stuck workers on large vendored files.
-         *
-         * Under a crash-durable log (i.e. a supervised worker) EVERY file gets
-         * its line, not just the first rounds. That log is the only evidence a
-         * contained crash or a kill leaves behind, and #1145/#1130 are
-         * unattributable precisely because it never named the file that was in
-         * flight — the run ends with the culprit still on the last lines. One
-         * line per file, never per node. */
-        if (sort_pos < PP_LOG_THRESH || /* first 2 rounds of workers = most interesting */
-            cbm_log_crash_durable()) {
+        /* The files in work are in the crash marker: what a crash or a kill leaves
+         * behind to name the culprit (#1145, #1130). A log line per file would do
+         * the same for 3 seconds of 8,000 files, for the log is unbuffered then. */
+        cbm_crash_marker_enter(fi->rel_path);
+        if (sort_pos < PP_LOG_THRESH) { /* the largest files */
             cbm_log_info("parallel.extract.file.start", "pos", itoa_log(sort_pos), "size_kb",
                          itoa_log(source_len / CBM_SZ_1K), "path", fi->rel_path);
         }
@@ -1382,7 +1379,7 @@ static void extract_worker(int worker_id, void *ctx_ptr) {
             }
         }
 
-        /* Progress logging: log every 10 files (atomic read, no contention) */
+        /* Progress logging (atomic read, no contention) */
         if ((sort_pos + SKIP_ONE) % PP_LOG_INTERVAL == 0 || sort_pos + SKIP_ONE == ec->file_count) {
             cbm_log_info("parallel.extract.progress", "done", itoa_log(sort_pos + SKIP_ONE),
                          "total", itoa_log(ec->file_count));
@@ -1401,9 +1398,14 @@ static void extract_worker(int worker_id, void *ctx_ptr) {
          * for parsing. This prevents unbounded memory accumulation. */
         cbm_destroy_thread_parser();
         cbm_slab_reclaim();
-        cbm_mem_collect();
+        /* Giving the pages back to the system after every file made the threads
+         * wait for each other; only a run short of memory needs them there. */
+        if (cbm_mem_budget() == 0 || cbm_mem_charged() > cbm_mem_budget() / PP_COLLECT_DIV) {
+            cbm_mem_collect();
+        }
     }
 
+    cbm_crash_marker_leave();
     /* Final cleanup (parser already destroyed in loop, just slab state) */
     cbm_work_arena_release(); /* the working arena kept between files */
     cbm_slab_destroy_thread();
@@ -2001,9 +2003,9 @@ static bool emit_calls_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
     cbm_json_escape(esc_c, sizeof(esc_c), call->callee_name);
     char props[CBM_SZ_2K];
     int n = snprintf(props, sizeof(props),
-                     "{\"callee\":\"%s\",\"confidence\":%.2f,\"strategy\":\"%s\",\"candidates\":%d",
+                     "{\"callee\":\"%s\",\"confidence\":%.2f,\"strategy\":\"%s\",\"candidates\":%d%s",
                      esc_c, res->confidence, res->strategy ? res->strategy : "unknown",
-                     res->candidate_count);
+                     res->candidate_count, cbm_pipeline_call_mark(res->confidence));
     close_call_props(props, n, call);
     return cbm_gbuf_insert_edge(gbuf, source->id, target->id, "CALLS", props) > 0;
 }
@@ -2088,8 +2090,16 @@ static bool fth_owner_segment_is(const char *candidate_qn, const char *type_name
     return seg_len > 0 && strncmp(seg_start, type_name, seg_len) == 0 && type_name[seg_len] == '\0';
 }
 
+static size_t fth_common_prefix(const char *a, const char *b) {
+    size_t n = 0;
+    while (a[n] && a[n] == b[n]) {
+        n++;
+    }
+    return n;
+}
+
 static void try_field_type_hint(resolve_ctx_t *rc, cbm_resolution_t *res, const char *callee_name,
-                                int64_t source_id) {
+                                const cbm_gbuf_node_t *source) {
     if (!res->qualified_name || res->candidate_count <= SKIP_ONE) {
         return;
     }
@@ -2126,17 +2136,25 @@ static void try_field_type_hint(resolve_ctx_t *rc, cbm_resolution_t *res, const 
     const char **cands = NULL;
     int cand_count = 0;
     cbm_registry_find_by_name(rc->registry, method, &cands, &cand_count);
+    /* Of several types of that name the nearest, whatever order the candidates come in. */
+    const char *best = NULL;
+    size_t best_shared = 0;
     for (int ci = 0; ci < cand_count; ci++) {
         if (fth_owner_segment_is(cands[ci], type_name) ||
             fth_owner_segment_is(cands[ci], iface_name)) {
             const cbm_gbuf_node_t *better = cbm_gbuf_find_by_qn(rc->main_gbuf, cands[ci]);
-            if (better && better->id != source_id) {
-                res->qualified_name = cands[ci];
-                res->confidence = PP_FIELD_HINT_CONF;
-                res->strategy = "field_type_hint";
-                return;
+            size_t shared = fth_common_prefix(cands[ci], source->qualified_name);
+            if (better && better->id != source->id &&
+                (!best || shared > best_shared || (shared == best_shared && strcmp(cands[ci], best) < 0))) {
+                best = cands[ci];
+                best_shared = shared;
             }
         }
+    }
+    if (best) {
+        res->qualified_name = best;
+        res->confidence = PP_FIELD_HINT_CONF;
+        res->strategy = "field_type_hint";
     }
 }
 
@@ -2384,7 +2402,7 @@ static const CBMResolvedCall *lsp_idx_lookup(const CBMHashTable *index, const CB
     }
     if (candidate->kind != CBM_RESOLVED_INVOCATION || !candidate->caller_qn ||
         strcmp(candidate->caller_qn, call->enclosing_func_qn) != 0 ||
-        candidate->confidence < CBM_LSP_CONFIDENCE_FLOOR) {
+        !cbm_pipeline_row_confident(candidate)) {
         if (key_built) {
             *key_built = false;
         }
@@ -2437,7 +2455,7 @@ void cbm_pipeline_lsp_index_build(cbm_pipeline_lsp_index_t *idx, const CBMResolv
     for (int i = 0; i < arr->count; i++) {
         CBMResolvedCall *rc_e = &arr->items[i];
         if (rc_e->kind != CBM_RESOLVED_INVOCATION || !rc_e->caller_qn || !rc_e->callee_qn ||
-            rc_e->confidence < CBM_LSP_CONFIDENCE_FLOOR) {
+            !cbm_pipeline_row_confident(rc_e)) {
             continue;
         }
         bool exact_site =
@@ -2654,7 +2672,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         bool rust_external = cbm_pipeline_rust_call_external(
             lang, lsp, rc->project_name, call->callee_name, imp_keys, imp_count);
         if ((!res.qualified_name || !res.qualified_name[0]) && !call->requires_lsp_resolution &&
-            !rust_external) {
+            !rust_external && !cbm_pipeline_engine_decides_calls(lang)) {
             res = cbm_registry_resolve_call_scoped(
                 rc->registry, call->callee_name, module_qn, imp_keys, imp_vals, imp_count, lang,
                 call->enclosing_func_qn, cbm_pipeline_caller_is_test(source_node, rel, lang));
@@ -2682,12 +2700,13 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         /* A synthetic semantic candidate is an invocation only when the LSP
          * resolved it to a concrete graph node. Never let registry or field-name
          * heuristics manufacture a target for it. */
-        if (call->requires_lsp_resolution && !lsp_target) {
+        if ((call->requires_lsp_resolution || cbm_pipeline_engine_decides_calls(lang)) &&
+            !lsp_target) {
             continue;
         }
 
         _rc_t0 = extract_now_ns();
-        try_field_type_hint(rc, &res, call->callee_name, source_node->id);
+        try_field_type_hint(rc, &res, call->callee_name, source_node);
         /* Cross-language veto — the same predicate as pass_calls.c, applied
          * AFTER the field-type hint so the hint may still re-pick a compatible
          * candidate first. */
@@ -2745,6 +2764,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             continue;
         }
         if (!target_node || source_node->id == target_node->id) {
+            continue;
+        }
+        if (!cbm_pipeline_rust_guess_stands(lang, call->callee_name, target_node->qualified_name,
+                                            target_node->label, &res)) {
             continue;
         }
         site_evidence->candidate_qn = target_node->qualified_name;
@@ -3325,7 +3348,8 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
          * sites present in that AST: invocations plus explicit callable
          * references. A file containing only a callable reference still needs
          * this pass. Skip when per-file LSP already
-         * produced at least as many qualifying typed resolutions as sites. */
+         * produced at least as many qualifying typed resolutions as sites.
+         * C# files are resolved here and nowhere else. */
         bool rust_workspace_cross_lsp =
             (lang == CBM_LANG_RUST && rc->rust_manifest && rc->rust_manifest->member_count > 0);
         int call_reference_sites = pp_call_reference_site_count(result);
@@ -3338,7 +3362,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
                                   (((semantic_sites > 0 || pending_lsp_site) &&
                                     (rust_workspace_cross_lsp || pending_lsp_site ||
                                      qualified_lsp_sites < semantic_sites)) ||
-                                   unowned_c_member) &&
+                                   unowned_c_member || result->cs_facts) &&
                                   !is_generated;
 
         /* Skip files with nothing else to resolve and no cross-LSP work. */

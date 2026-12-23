@@ -101,7 +101,7 @@ void Engine::finish(Target &t) {
         return;
     }
     t.is_destructor = Resolver::is_destructor(name);
-    t.is_operator = shared.sign_token(t.name) != 0;
+    t.is_operator = facts->sign_token(t.name) != 0;
     if (std::string_view written = without_tail(name); !written.empty()) {
         t.generated_caller = reflected(t.scope, written);
     }
@@ -183,7 +183,8 @@ std::vector<uint32_t> Engine::classes_named(const std::string &scope) {
 // Symbols of this name in the scope that is written, or in any if none is.
 std::vector<Target> Engine::find_here(const std::string &scope, uint32_t name, const Filter &filter) {
     std::vector<Target> out;
-    std::unordered_map<uint64_t, size_t> known; // by sort_key()
+    std::unordered_map<uint32_t, size_t> known; // by same_symbol()
+    std::vector<uint32_t> found;
     for (uint32_t s : ix.symbols_named(name)) {
         const ni_decl_t &d = ix.decls[s];
         bool macro = d.kind == CBM_SYM_MACRO;
@@ -196,16 +197,25 @@ std::vector<Target> Engine::find_here(const std::string &scope, uint32_t name, c
                 continue;
             }
         }
-        auto it = known.emplace(sort_key(d.scope, sort_of(d.kind)), out.size());
+        auto it = known.emplace(same_symbol(s), out.size());
         if (it.second) {
             out.emplace_back();
             out.back().name = name;
             out.back().scope = d.scope;
             out.back().is_macro = macro;
             out.back().sort = sort_of(d.kind);
-            out.back().only_near = filter.first_file || filter.end_file < ix.head->files;
         }
-        out[it.first->second].symbols.push_back(s);
+        found.push_back(s);
+    }
+    // Whoever names one file or kind means the whole symbol: its definition may be elsewhere.
+    for (uint32_t s : ix.symbols_named(name)) {
+        const ni_decl_t &d = ix.decls[s];
+        if (!(d.flags & CBM_SYMF_MIRROR) && (ix.file_marks[d.file] & FILE_CPP) && !known.empty()) {
+            auto it = known.find(same_symbol(s));
+            if (it != known.end()) {
+                out[it->second].symbols.push_back(s);
+            }
+        }
     }
     return out;
 }
@@ -251,7 +261,8 @@ std::vector<uint32_t> Engine::find_inherited(const std::string &scope, uint32_t 
         Target t = target_of(found);
         t.as_class = r.real_class(owner) != owner ? owner : uint32_t(NONE);
         if (std::none_of(out.begin(), out.end(), [&](const Target &o) {
-                return o.scope == t.scope && o.name == t.name && class_name(o) == class_name(t) && !o.is_macro;
+                return o.scope == t.scope && o.name == t.name && class_name(o) == class_name(t) && !o.is_macro &&
+                       same_symbol(o.symbols[0]) == same_symbol(t.symbols[0]);
             })) {
             out.push_back(std::move(t));
         }
@@ -332,7 +343,7 @@ std::vector<Target> Engine::find(const char *text, uint32_t kinds, uint32_t firs
     }
     if (!asked.scope.empty()) {
         std::vector<uint32_t> without = find_inherited(asked.scope, name, filter, out);
-        bool is_sign = name != NONE && shared.sign_token(name);
+        bool is_sign = name != NONE && facts->sign_token(name);
         if (!without.empty() && is_sign && asked.parameters.empty()) {
             find_friends(without, name, filter, out);
         }
@@ -368,7 +379,8 @@ Target Engine::target_of(uint32_t symbol) {
     t.is_macro = own.kind == CBM_SYM_MACRO;
     t.sort = sort_of(own.kind);
     for (uint32_t s : ix.symbols_in(own.scope, own.name)) {
-        if (sort_of(ix.decls[s].kind) == t.sort && !(ix.decls[s].flags & CBM_SYMF_MIRROR)) {
+        if (sort_of(ix.decls[s].kind) == t.sort && !(ix.decls[s].flags & CBM_SYMF_MIRROR) &&
+            same_symbol(s) == same_symbol(symbol)) {
             t.symbols.push_back(s);
         }
     }

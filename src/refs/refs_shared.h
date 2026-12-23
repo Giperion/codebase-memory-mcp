@@ -75,6 +75,7 @@ struct Shared {
     Facts<std::unordered_map<uint32_t, Made>> made_members;              // by name
     Facts<std::unordered_set<uint32_t>> imported;                        // names of using-declarations
     Facts<int8_t> macro_values;                                          // by name
+    Facts<uint32_t> member_parameters;                                   // by symbol, see Resolver
     // by file
     Facts<std::vector<Span>> inactive[2];           // see Resolver::macro_value
     Facts<std::vector<uint32_t>> includes;          // files, only those in branches that count
@@ -102,6 +103,8 @@ struct Shared {
     uint16_t sign_token(uint32_t name) const;
     // The token of a name that the scanner takes for a keyword, else 0.
     uint16_t keyword_token(uint32_t name) const;
+    // The same if it is a macro and no word of the language: "FORCEINLINE", not "nullptr", whoever defines that.
+    uint16_t macro_token(uint32_t name) const;
     bool is_macro(uint32_t name) const {
         return name != NONE && (ix.kinds_of(name) >> CBM_SYM_MACRO & 1);
     }

@@ -13,7 +13,8 @@ enum {
 
 /* NULL if the file system does not tell. The thread that opens or polls must not end before the next poll. */
 cbm_folder_watch_t *cbm_folder_watch_open(const char *root);
-/* What happened since the last call: CBM_CHANGED_*. If Windows lost notifications, all of it. */
+/* What happened since the last call: CBM_CHANGED_*. If Windows lost notifications, or while the folder is gone, all of
+ * it. */
 unsigned cbm_folder_watch_poll(cbm_folder_watch_t *watch);
 void cbm_folder_watch_close(cbm_folder_watch_t *watch);
 

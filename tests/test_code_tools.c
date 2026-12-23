@@ -14,7 +14,11 @@
 #include "mcp/folder_watch.h"
 #include "mcp/index_supervisor.h"
 #include "mcp/mcp.h"
+#include "mcp/mcp_code.h"
+#include "mcp/mcp_names.h"
 #include "names/name_index.h"
+#include "names/name_internal.h"
+#include "names/name_project.h"
 
 #include <yyjson/yyjson.h>
 
@@ -256,7 +260,7 @@ TEST(references_ask_back_when_the_name_is_ambiguous) {
     REFS("\"name\":\"Twin\"", "[exact]\nTwinUse.cpp\n  2 a\n");
     REFS("\"name\":\"::Twin\"", "[exact]\nTwinUse.cpp\n  2 a\n");
     REFS("\"name\":\"Twin\"", "\ntotal: 1\n");
-    REFS("\"name\":\"Twin\",\"relation\":\"callers\",\"depth\":2", "ask level by level");
+    REFS("\"name\":\"Twin\",\"relation\":\"callers\",\"depth\":2", "[level 1: 1 functions]\nTwinUse.cpp\n  2 a\n");
     REFS("\"name\":\"FTwins::Twin\"", "[exact]\nTwinUse.cpp\n  3 b\n");
     put(&fx, "TwinMacro.h", "#define Twin(a) (a)\n");
     REFS("\"name\":\"Twin\"", "[exact]\nTwinUse.cpp\n  2 a\n"); /* nobody uses the macro */
@@ -264,6 +268,105 @@ TEST(references_ask_back_when_the_name_is_ambiguous) {
     REFS("\"name\":\"Twin\"", "ambiguous: 3\n");
     REFS("\"name\":\"Twin\",\"kind\":\"macro\"", "target: \"Twin macro TwinMacro.h:1");
     REFS("\"name\":\"TwinMacro.h:1\"", "target: \"Twin macro TwinMacro.h:1");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* All questions behind one call share one deadline, and a cancelled call asks nothing more. */
+/* Two old libraries define a word of the language: nobody uses these macros, and the answer says why there are none. */
+TEST(references_of_a_word_of_the_language) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    put(&fx, "One/Old.h", "#define nullptr 0\n");
+    put(&fx, "Two/Old.h", "#define nullptr 0\n");
+    put(&fx, "Use.cpp", "int *P = nullptr;\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"nullptr\"", "ambiguous: 2\nplaces: 0\n");
+    REFS("\"name\":\"nullptr\"", "incomplete: \"the language has a word of this name");
+    close_fixture(&fx);
+    PASS();
+}
+
+TEST(references_of_a_place_show_that_place) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    put(&fx, "A/Own.h", "#include \"Z/Traits.h\"\nstruct FOwn {};\n\ntemplate <> struct TTraits<FOwn> {\n    int Own; };\n");
+    put(&fx, "Z/Traits.h", "#pragma once\n\n\n\n\n\ntemplate <typename T> struct TTraits {\n    int A; };\n");
+    put(&fx, "N/Other.h", "namespace Other {\ntemplate <typename T> struct TTraits {\n    int B; }; }\n");
+    put(&fx, "Use.cpp", "#include \"A/Own.h\"\nTTraits<int> X;\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"Z/Traits.h:7\"", "target: \"TTraits struct Z/Traits.h:7\"");
+    REFS("\"name\":\"A/Own.h:4\"", "target: \"TTraits struct A/Own.h:4\"");
+    REFS("\"name\":\"N/Other.h:2\"", "Other::TTraits");
+    close_fixture(&fx);
+    PASS();
+}
+
+TEST(references_end_with_the_deadline_of_the_call) {
+    fixture_t fx;
+    ASSERT_TRUE(open_fixture(&fx, SYMBOLS));
+    cbm_name_cache_t *cache = cbm_name_cache_new();
+    atomic_int cancelled = 0;
+    cbm_code_request_t request = {
+        .cache = cache, .project = "small", .args = "{\"name\":\"Free\"}", .cancelled = &cancelled, .deadline = 1};
+    for (int i = 0; i < 3; i++) {
+        bool unknown = false;
+        char *error = NULL, *text = cbm_code_references(&request, &unknown, &error);
+        const char *expected[] = {"the time for one call is over", "cancelled", "[exact]"};
+        ASSERT_NOT_NULL(strstr(i < 2 ? error : text, expected[i]));
+        ASSERT_EQ(text == NULL, i < 2);
+        free(text);
+        free(error);
+        request.deadline = GetTickCount64() + 60000;
+        atomic_store(&cancelled, i == 0);
+    }
+    cbm_name_cache_free(cache);
+    close_fixture(&fx);
+    PASS();
+}
+
+/* The places decide which symbol a bare name means, and the other pages of the answer keep to it. */
+TEST(references_take_the_most_used_symbol_on_every_page) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    /* A forward declaration in a library must not hide the class that everybody uses. */
+    put(&fx, "ThirdParty/Fwd.h", "class FBox;\nFBox *Dummy();\n");
+    put(&fx, "Math/Box.h", "namespace Math { struct FBox { FBox(int); int Size; }; }\nusing namespace Math;\n");
+    put(&fx, "BoxUse.cpp",
+        "#include \"Math/Box.h\"\n"
+        "void a(Math::FBox &b);\nvoid b(Math::FBox &b);\nvoid c(Math::FBox &b);\nvoid d(Math::FBox &b);\n"
+        "void e(Math::FBox &b);\nvoid f(Math::FBox &b);\nvoid g(Math::FBox &b);\nvoid h(Math::FBox &b);\n"
+        "void i(Math::FBox &b);\nvoid j(Math::FBox &b);\nMath::FBox *k() { return new Math::FBox(1); }\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"FBox\"", "target: \"Math::FBox struct Math/Box.h:1\"");
+    REFS("\"name\":\"FBox\"", "same_name: \"1 more symbols have this name and are not part of this answer: FBox");
+    REFS("\"name\":\"ThirdParty/Fwd.h:1\"", "target: \"FBox forward class ThirdParty/Fwd.h:1\"");
+    REFS("\"name\":\"::FBox\"", "target: \"FBox forward class ThirdParty/Fwd.h:1\"");
+
+    /* The first page is about the function at file level; then the methods get more calls. */
+    put(&fx, "Go.h", "void Go();\nstruct FCar { void Go(); };\n");
+    put(&fx, "GoUse.cpp",
+        "#include \"Go.h\"\nvoid a1() { Go(); }\nvoid a2() { Go(); }\nvoid a3() { Go(); }\n"
+        "void b1(FCar &c) { c.Go(); }\n");
+    REFS("\"name\":\"Go\",\"relation\":\"callers\",\"limit\":1", "shown: \"1-1 of 3\"\nnext_offset: 1\n");
+    put(&fx, "GoMore.cpp", "#include \"Go.h\"\nvoid c1(FCar &c) { c.Go(); c.Go(); c.Go(); c.Go(); c.Go(); c.Go(); }\n");
+    REFS("\"name\":\"Go\",\"relation\":\"callers\",\"limit\":1,\"offset\":1", "shown: \"2-2 of 3\"\n");
+    REFS("\"name\":\"Go\",\"relation\":\"callers\",\"limit\":1,\"offset\":1",
+         "target: \"Go declaration function Go.h:1");
+    REFS("\"name\":\"Go\",\"relation\":\"callers\"", "ambiguous: 2\nplaces: 10\n"); /* the largest first */
+    REFS("\"name\":\"Go\",\"relation\":\"callers\"", "\n  FCar::Go method Go.h:2 7\n  Go function Go.h:1 3\n");
+
+    /* Of many only the largest are listed, with the sum of the rest. */
+    char text[4096] = "", line[128];
+    for (int i = 0; i < 30; i++) {
+        snprintf(line, sizeof(line), "struct FKind%d { int Spin(); };\nint s%d(FKind%d &k) { return k.Spin(); }\n", i,
+                 i, i);
+        strcat_s(text, sizeof(text), line);
+    }
+    put(&fx, "Spin.cpp", text);
+    REFS("\"name\":\"Spin\",\"relation\":\"callers\"", "ambiguous: 30\nplaces: 30\n");
+    REFS("\"name\":\"Spin\",\"relation\":\"callers\"", "candidates: 10 ");
+    REFS("\"name\":\"Spin\",\"relation\":\"callers\"", "others: \"20 more symbols with together 20 places\"");
     close_fixture(&fx);
     PASS();
 }
@@ -452,6 +555,12 @@ TEST(code_tools_answer_for_cpp_without_a_graph) {
     ASK("index_status", "\"verbose\":false", "graph: none\n");
     ASK("index_status", "\"verbose\":false", "when: \"before every question about C and C++\"");
     ASSERT_TRUE(answers(&fx, "list_projects", "{\"detail\":\"stats\"}", "c_cpp_symbols"));
+    /* Without "project": there is only one. */
+    ASSERT_TRUE(answers(&fx, "trace_path", "{\"function_name\":\"Outer\"}", "relation: callees\n"));
+    ASSERT_TRUE(answers(&fx, "search_graph", "{\"label\":\"Macro\"}", "TWICE macro"));
+    ASSERT_TRUE(answers(&fx, "get_code_snippet", "{\"qualified_name\":\"AActor::Tick\"}", "source: |\n"));
+    ASSERT_TRUE(answers(&fx, "get_file_outline", "{\"file_path\":\"World.h\",\"labels\":[\"macro\"]}", "TWICE macro"));
+    ASSERT_TRUE(answers(&fx, "trace_path", "{}", "function_name is required"));
     ASK("delete_project", "\"format\":\"tree\"", "\"deleted\"");
     REFS("\"name\":\"Free\"", "not indexed");
     close_fixture(&fx);
@@ -491,6 +600,26 @@ TEST(graph_has_only_csharp_and_rust) {
     ASK("get_file_outline", "\"file_path\":\"Mill/Gear.cs\"", "Turn Method");
     ASK("check_index_coverage", "\"paths\":[\"Mill/Gear.cs\"]", "no_recorded_issue");
     ASK("index_status", "\"verbose\":false", "graph: ready\n");
+    /* One name in both halves: each answer names the other one. */
+    put(&fx, "Mill/Both.cs", "class Pair { public void Free() { } public void Tick() { } }\n");
+    ASSERT_TRUE(index_tree(&fx, ""));
+    ASK("find_references", "\"name\":\"Free\"",
+        "csharp_rust: \"C# or Rust has this name, too (1 declarations), not part of this answer: small.Mill.");
+    ASK("find_references", "\"name\":\"Free\",\"format\":\"json\"", "\"csharp_rust\":\"C# or Rust has");
+    ASK("find_references", "\"name\":\"AActor::Tick\"", "!csharp_rust"); /* another class */
+    ASK("find_references", "\"name\":\"Run\"", "!csharp_rust");
+    ASK("trace_path", "\"function_name\":\"Free\"", "c_cpp: \"C or C++ has this name, too (2 declarations)");
+    ASK("get_code_snippet", "\"qualified_name\":\"Free\"", "csharp_rust: \"C# or Rust has");
+    /* A target that only its name speaks for is marked, and an edge from the language is not. */
+    put(&fx, "Mill/Loose.cs",
+        "class Loose { public void Drop() { } }\n"
+        "class Hand { public void Guess(dynamic x) { x.Drop(); } public void Sure(Loose x) { x.Drop(); } }\n");
+    ASSERT_TRUE(index_tree(&fx, ""));
+    ASK("trace_path", "\"function_name\":\"Guess\",\"direction\":\"outbound\"", "\ncallees_uncertain: \"small.Mill.");
+    ASK("trace_path", "\"function_name\":\"Guess\",\"direction\":\"outbound\",\"format\":\"json\"",
+        "guessed by the name alone");
+    ASK("trace_path", "\"function_name\":\"Sure\",\"direction\":\"outbound\"", "!callees_uncertain");
+    ASK("trace_path", "\"function_name\":\"Sure\",\"direction\":\"outbound\"", "Drop");
     /* The graph follows when it is asked to. */
     put(&fx, "Mill/Wheel.cs", "class Wheel { public void Roll() { } }\n");
     ASSERT_TRUE(index_tree(&fx, ""));
@@ -540,6 +669,133 @@ TEST(changed_files_are_in_the_next_answer) {
     PASS();
 }
 
+static HANDLE keep_for_itself(const fixture_t *fx, const char *path) {
+    char full[CBM_SZ_2K];
+    snprintf(full, sizeof(full), "%s/%s", fx->root, path);
+    wchar_t *wide = cbm_path_to_wide(full);
+    HANDLE file = CreateFileW(wide, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wide);
+    return file;
+}
+
+/* A file or folder that somebody keeps for himself: every answer says so, and the first question after that is right,
+ * though nothing has changed any more. */
+TEST(unread_files_are_named_and_tried_again) {
+    fixture_t fx;
+    ASSERT_TRUE(open_fixture(&fx, SYMBOLS));
+    REFS("\"name\":\"Unused\"", "\ntotal: 0\n");
+    put(&fx, "World.cpp", "#include \"World.h\"\nint Unused() { return 0; }\nint Fresh() { return Unused(); }\n");
+    HANDLE file = keep_for_itself(&fx, "World.cpp");
+    ASSERT_NEQ(file, INVALID_HANDLE_VALUE);
+    for (int i = 0; i < 2; i++) {
+        REFS("\"name\":\"Unused\"", "outdated: \"changes in 1 files or folders are missing, they cannot be read at the "
+                                    "moment: World.cpp. The next");
+        ASK("find_symbol", "\"name\":\"Fresh\"", "outdated: ");
+        ASK("search_graph", "\"name_pattern\":\"Fresh\"", "outdated: ");
+        REFS("\"name\":\"Fresh\"", "not in the index of C and C++");
+        REFS("\"name\":\"Fresh\"", "\noutdated: changes in 1 files"); /* perhaps only therefore */
+        ASK("get_code_snippet", "\"qualified_name\":\"Fresh\"", "\noutdated: changes in 1 files");
+    }
+    CloseHandle(file);
+    REFS("\"name\":\"Unused\"", "[exact]\nWorld.cpp\n  3 Fresh\n");
+    REFS("\"name\":\"Unused\"", "!outdated");
+
+    put(&fx, "Part/Part.cpp", "#include \"../World.h\"\nint Part() { return Unused(); }\n");
+    REFS("\"name\":\"Unused\"", "Part/Part.cpp\n  2 Part\n");
+    HANDLE folder = keep_for_itself(&fx, "Part");
+    ASSERT_NEQ(folder, INVALID_HANDLE_VALUE);
+    put(&fx, "World.cpp", "#include \"World.h\"\nint Unused() { return 0; }\n");
+    REFS("\"name\":\"Unused\"", "Part/Part.cpp\n  2 Part\n"); /* its files are not lost */
+    REFS("\"name\":\"Unused\"", "they cannot be read at the moment: Part/. The next question tries again.");
+    CloseHandle(folder);
+    REFS("\"name\":\"Unused\"", "!outdated");
+    REFS("\"name\":\"Unused\"", "Part/Part.cpp\n  2 Part\n");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* Another process has changed the options, or has put the index of another folder in this place. */
+TEST(what_others_do_to_the_index_is_noticed) {
+    fixture_t fx;
+    ASSERT_TRUE(open_fixture(&fx, SYMBOLS));
+    REFS("\"name\":\"Free\"", "AActor::Tick");
+    cbm_name_project_t known;
+    ASSERT_TRUE(cbm_name_project_load("small", &known));
+    free(known.third_party);
+    known.third_party = _strdup("none");
+    put(&fx, "ThirdParty/zip.h", "int zip_open();\n");
+    ASSERT_TRUE(cbm_name_project_save(&known));
+    ASK("index_status", "\"verbose\":false", "third_party: none");
+    ASK("find_symbol", "\"name\":\"zip_open\"", "total: 0");
+
+    char index[CBM_SZ_2K], other[CBM_SZ_2K], args[CBM_SZ_4K];
+    snprintf(other, sizeof(other), "%s/other", fx.base);
+    cbm_normalize_path_sep(other);
+    ASSERT_EQ(th_write_file(TH_PATH(other, "Other.cpp"), "int Free(int a) { return a; }\n"), 0);
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"name\":\"other\",\"mode\":\"symbols\"}", other);
+    ASSERT_TRUE(answers(&fx, "index_repository", args, "\"status\":\"indexed\""));
+    size_t size = 0;
+    ASSERT_TRUE(cbm_name_project_index_path("other", index, sizeof(index)));
+    char *bytes = ni_read_file(index, &size);
+    ASSERT_NOT_NULL(bytes);
+    ASSERT_TRUE(cbm_name_project_index_path("small", index, sizeof(index)));
+    ASSERT_TRUE(ni_publish(index, bytes, size));
+    free(bytes);
+    REFS("\"name\":\"Free\"", "AActor::Tick"); /* built again */
+    /* Without updates it is refused. */
+    free(known.root);
+    known.root = _strdup("K:/elsewhere");
+    ASSERT_TRUE(cbm_name_project_save(&known));
+    cbm_name_cache_t *cache = cbm_name_cache_new();
+    ASSERT_NULL(cbm_name_cache_index(cache, "small"));
+    cbm_name_cache_free(cache);
+    cbm_name_project_free(&known);
+    close_fixture(&fx);
+    PASS();
+}
+
+/* A few changes in a large tree are kept in memory: the file stays, and every tool sees them. */
+TEST(few_changes_do_not_write_the_index) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    put(&fx, "World.h", world_h);
+    put(&fx, "World.cpp", world_cpp);
+    size_t cap = 400000, used = 0;
+    char *text = malloc(cap);
+    while (used < cap - 100) {
+        used += (size_t)snprintf(text + used, cap - used, "int Ballast%zu(int a) { return a; }\n", used);
+    }
+    put(&fx, "Ballast.cpp", text);
+    free(text);
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    char index[CBM_SZ_2K];
+    ASSERT_TRUE(cbm_name_project_index_path("small", index, sizeof(index)));
+    cbm_name_index_settle();
+    uint64_t file = cbm_name_index_file_version(index);
+    put(&fx, "New.cpp", "#include \"World.h\"\nint Brand() { return Unused(); }\n");
+    REFS("\"name\":\"Unused\"", "[exact]\nNew.cpp\n  2 Brand\n");
+    ASK("find_symbol", "\"name\":\"Brand\"", "New.cpp:2");
+    ASK("get_code_snippet", "\"qualified_name\":\"Brand\"", "int Brand()");
+    ASK("index_status", "\"verbose\":false", "files: 4\n");
+    ASK("index_status", "\"verbose\":false", "newest_version: \"in the memory of this server\"");
+    ASSERT_EQ(cbm_name_index_file_version(index), file);
+    /* A second server finds the change by itself. */
+    cbm_mcp_server_t *first = fx.srv;
+    fx.srv = cbm_mcp_server_new(NULL);
+    REFS("\"name\":\"Unused\"", "[exact]\nNew.cpp\n  2 Brand\n");
+    cbm_mcp_server_free(fx.srv);
+    fx.srv = first;
+    /* index_repository writes; the version in memory is gone then. */
+    put(&fx, "New.cpp", "#include \"World.h\"\n\nint Brand() { return Unused(); }\n");
+    REFS("\"name\":\"Unused\"", "[exact]\nNew.cpp\n  3 Brand\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    ASSERT_NEQ(cbm_name_index_file_version(index), file);
+    ASSERT_EQ(cbm_name_index_file_version(index), cbm_name_index_version(index));
+    REFS("\"name\":\"Unused\"", "[exact]\nNew.cpp\n  3 Brand\n");
+    close_fixture(&fx);
+    PASS();
+}
+
 /* An answer from an index that could not be brought up to date says so. */
 TEST(outdated_answers_say_so) {
     fixture_t fx;
@@ -554,6 +810,10 @@ TEST(outdated_answers_say_so) {
     ASK("find_symbol", "\"name\":\"Free\"", "outdated: ");
     ASK("search_graph", "\"name_pattern\":\"Free\"", "outdated: ");
     ASK("get_code_snippet", "\"qualified_name\":\"Free\"", "freshness: missing");
+    ASSERT_EQ(rename(away, fx.root), 0);
+    REFS("\"name\":\"Free\"", "!outdated");
+    ASSERT_EQ(rename(fx.root, away), 0); /* and also when nothing else has happened */
+    REFS("\"name\":\"Free\"", "outdated: \"changes since ");
     ASSERT_EQ(rename(away, fx.root), 0);
     REFS("\"name\":\"Free\"", "!outdated");
     close_fixture(&fx);
@@ -595,6 +855,18 @@ TEST(folder_watch_tells_what_changed) {
     }
     ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_ALL);
     ASSERT_EQ(cbm_folder_watch_poll(w), 0);
+
+    char away[CBM_SZ_1K]; /* another folder of the same name is not the one that was watched */
+    snprintf(away, sizeof(away), "%s.away", fx.root);
+    ASSERT_EQ(rename(fx.root, away), 0);
+    ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_ALL);
+    ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_ALL); /* still gone */
+    put(&fx, "a/one.cpp", "int y;");
+    ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_ALL);
+    ASSERT_EQ(cbm_folder_watch_poll(w), 0);
+    put(&fx, "a/one.cpp", "int z;");
+    ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_SYMBOLS);
+    th_rmtree(away);
     cbm_folder_watch_close(w);
     ASSERT_NULL(cbm_folder_watch_open(TH_PATH(fx.base, "nowhere")));
     close_fixture(&fx);
@@ -673,6 +945,10 @@ SUITE(code_tools) {
     RUN_TEST(references_uses_of_every_kind_of_symbol);
     RUN_TEST(references_callees_overrides_and_chains);
     RUN_TEST(references_ask_back_when_the_name_is_ambiguous);
+    RUN_TEST(references_of_a_word_of_the_language);
+    RUN_TEST(references_of_a_place_show_that_place);
+    RUN_TEST(references_end_with_the_deadline_of_the_call);
+    RUN_TEST(references_take_the_most_used_symbol_on_every_page);
     RUN_TEST(references_say_what_was_searched_and_cut_off);
     RUN_TEST(references_resolve_the_shapes_of_the_old_graph);
     RUN_TEST(references_survive_broken_code);
@@ -680,6 +956,9 @@ SUITE(code_tools) {
     RUN_TEST(code_snippet_offers_overloads);
     RUN_TEST(graph_has_only_csharp_and_rust);
     RUN_TEST(changed_files_are_in_the_next_answer);
+    RUN_TEST(few_changes_do_not_write_the_index);
+    RUN_TEST(unread_files_are_named_and_tried_again);
+    RUN_TEST(what_others_do_to_the_index_is_noticed);
     RUN_TEST(outdated_answers_say_so);
     RUN_TEST(folder_watch_tells_what_changed);
     RUN_TEST(graph_is_built_behind_the_answer);

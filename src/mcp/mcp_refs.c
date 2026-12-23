@@ -23,13 +23,12 @@ enum {
     DEFAULT_LIMIT = 100,
     MAX_LIMIT = 1000,
     MAX_DEPTH = 3,
-    MAX_CANDIDATES = 30,
-    COUNTED_CANDIDATES = 12,   /* with the number of their places */
-    COUNT_MS = 500,            /* for all of them */
-    COUNT_OPERATORS_MS = 4000, /* they are looked for in all files */
-    CLEAR_PERCENT = 95,        /* of the places: then this candidate is meant */
-    CLEAR_PERCENT_EXACT = 50,  /* the same, if it stands at file level: C++ writes others with their scope */
-    TIME_LIMIT_MS = 60000,
+    MAX_CANDIDATES = 10,      /* the largest; the others are only counted */
+    FEW_CANDIDATES = 5,       /* that many in any case */
+    ENOUGH_PERCENT = 95,      /* of the places: then the rest is not listed */
+    CLEAR_PERCENT = 90,       /* of the places: then this candidate is meant */
+    CLEAR_PERCENT_EXACT = 50, /* the same, if it stands at file level: C++ writes others with their scope */
+    TIME_LIMIT_MS = 60000,    /* without a deadline of the caller */
     WHOLE = 500,
     MOST_REASONS = 20000 /* unresolved places looked at for the reasons */
 };
@@ -64,57 +63,29 @@ static bool is_called(const cbm_ref_symbol_t *s, const char *full_name) {
     return same;
 }
 
-/* Keeps what belongs to the picked symbol. The query must ask for all hits; `page` is what is wanted of them. */
-static void pick(const ask_t *a, relation_t relation, const cbm_ref_query_t *page, cbm_ref_result_t *r) {
-    cbm_ref_target_t *targets = (cbm_ref_target_t *)r->targets;
-    cbm_ref_hit_t *hits = (cbm_ref_hit_t *)r->hits;
-    int wanted = 0, kept = 0, seen = 0;
-    while (wanted + 1 < r->target_count && !is_called(&targets[wanted].symbol, a->full_name)) {
-        wanted++;
-    }
-    memset(r->by_certainty, 0, sizeof(r->by_certainty));
-    r->total = 0;
-    for (int i = 0; i < r->count; i++) {
-        cbm_ref_hit_t hit = hits[i];
-        bool unresolved = hit.certainty == CBM_REF_UNRESOLVED;
-        if (relation == R_CALLEES ? !is_called(hit.around, a->full_name) : !unresolved && hit.target != wanted) {
-            continue;
-        }
-        r->by_certainty[hit.certainty]++;
-        r->total++;
-        if ((unresolved && page->no_unresolved) || seen++ < page->offset || kept >= page->limit) {
-            continue;
-        }
-        hit.target = unresolved ? -1 : 0;
-        hits[kept++] = hit;
-    }
-    r->count = kept;
-    targets[0] = targets[wanted];
-    r->target_count = 1;
+/* One deadline for all that a call of the tool asks: 0 = it is over. */
+static int time_left(const ask_t *a) {
+    ULONGLONG now = GetTickCount64();
+    return now < a->deadline ? (int)(a->deadline - now) : 0;
+}
+
+static bool is_cancelled(const ask_t *a) {
+    return a->request->cancelled && atomic_load(a->request->cancelled);
 }
 
 static bool call(ask_t *a, relation_t relation, int depth, const cbm_ref_query_t *query, cbm_ref_result_t *out) {
     static bool (*const functions[R_COUNT])(cbm_refs_t *, const cbm_ref_query_t *, cbm_ref_result_t *) = {
         cbm_refs_uses, cbm_refs_callers, cbm_refs_callees, cbm_refs_overriders, cbm_refs_overridden};
-    if (a->picked && depth > 1) {
-        return fail(a,
-                    "%s cannot be told apart from a symbol of this name in the same file here: ask level by level, "
-                    "with depth=1",
-                    a->full_name);
+    cbm_ref_query_t now = *query;
+    now.time_limit_ms = time_left(a);
+    if (is_cancelled(a) || !now.time_limit_ms) {
+        return fail(a, is_cancelled(a)
+                           ? "cancelled"
+                           : "the time for one call is over: the index had to be brought up to date first, or "
+                             "the question is too wide. Ask again, or with path=<folder> or a full name.");
     }
-    cbm_ref_query_t all = *query;
-    if (a->picked) {
-        all.offset = 0;
-        all.limit = INT32_MAX;
-        all.no_unresolved = false;
-        const cbm_ref_query_t *page = query;
-        if (a->refs && functions[relation](a->refs, &all, out)) {
-            pick(a, relation, page, out);
-            return true;
-        }
-    }
-    bool done = a->refs && (depth > 1 ? cbm_refs_chain(a->refs, query, depth, relation == R_CALLEES, out)
-                                      : functions[relation](a->refs, query, out));
+    bool done = a->refs && (depth > 1 ? cbm_refs_chain(a->refs, &now, depth, relation == R_CALLEES, out)
+                                      : functions[relation](a->refs, &now, out));
     if (!done) {
         cbm_name_cache_close_refs(a->request->cache);
         a->refs = NULL;
@@ -143,41 +114,69 @@ static uint32_t group_of(uint8_t kind) {
     return 1u << kind;
 }
 
-/* Points the query at this symbol alone: by its full name if that is enough, else also by its file. */
-static bool pin(ask_t *a, const cbm_ref_symbol_t *symbol) {
+static bool set_names(ask_t *a, const cbm_ref_symbol_t *symbol) {
     free(a->full_name);
     free(a->bare_name);
     free(a->declared_in);
     a->full_name = cbm_symbol_full_name(symbol);
     a->bare_name = _strdup(symbol->name);
     a->declared_in = _strdup(symbol->path);
-    if (!a->full_name || !a->bare_name || !a->declared_in) {
-        return fail(a, "out of memory");
+    return (a->full_name && a->bare_name && a->declared_in) || fail(a, "out of memory");
+}
+
+/* The number of the target with this full name; -1 if there is none or, with `only`, more than one. */
+static int find_called(const cbm_ref_result_t *found, const char *full_name, bool only) {
+    int at = -1;
+    for (int i = 0; i < found->target_count; i++) {
+        if (is_called(&found->targets[i].symbol, full_name)) {
+            if (at >= 0 && only) {
+                return -1;
+            }
+            at = at < 0 ? i : at;
+        }
+    }
+    return at;
+}
+
+/* Points the query at one symbol that stands at some place: by its full name if that is enough, else also by its
+ * file. */
+static bool pin(ask_t *a, const cbm_ref_symbol_t *symbol) {
+    if (!set_names(a, symbol)) {
+        return false;
     }
     a->query.kinds = group_of(symbol->kind);
-    a->picked = false;
     for (int attempt = 0; attempt < 3; attempt++) {
         /* The third: a member of a plain enum belongs to the scope around the enum, too, and is found there. */
         a->query.name = attempt < 2 ? a->full_name : a->bare_name;
         a->query.declared_in = attempt ? a->declared_in : NULL;
+        a->query.only_target = 0;
         cbm_ref_result_t found;
         if (!targets_of(a, &found)) {
             return false;
         }
-        int count = found.target_count, same = 0;
-        for (int i = 0; i < count; i++) {
-            same += is_called(&found.targets[i].symbol, a->full_name);
-        }
+        /* Swap() and FThing::Swap() in one header */
+        int at = attempt == 1 && found.target_count > 1 ? find_called(&found, a->full_name, true) : -1;
+        bool one = found.target_count == 1 || at >= 0;
+        a->query.only_target = at + 1;
         cbm_ref_result_free(&found);
-        if (count == 1) {
-            return true;
-        }
-        if (same == 1 && attempt == 1) { /* Swap() and FThing::Swap() in one header */
-            a->picked = true;
+        if (one) {
+            a->by_file = attempt > 0;
             return true;
         }
     }
-    return fail(a, "%s in %s cannot be told apart from another symbol of this name there", symbol->name, symbol->path);
+    return fail(a, "%s in %s cannot be told apart from another symbol of this name there: ask with the name alone",
+                symbol->name, symbol->path);
+}
+
+/* Points the query at one of the targets that it has now. */
+static bool take(ask_t *a, const cbm_ref_result_t *found, int target) {
+    const cbm_ref_symbol_t *symbol = &found->targets[target].symbol;
+    if (!set_names(a, symbol)) {
+        return false;
+    }
+    a->by_file = find_called(found, a->full_name, true) < 0; /* others have the same full name: the place tells */
+    a->query.only_target = found->target_count > 1 ? target + 1 : 0;
+    return true;
 }
 
 static void add_symbol(ask_t *a, yyjson_mut_val *row, const cbm_ref_symbol_t *s) {
@@ -210,87 +209,96 @@ static void find_best_place(ask_t *a, const cbm_ref_symbol_t *symbol, cbm_symbol
     free(name);
 }
 
-/* "264", "264+" if there was no time to count all, "?" if none at all. */
-static void count_places(ask_t *a, const cbm_ref_symbol_t *symbol, ULONGLONG end, char *number, size_t cap) {
-    snprintf(number, cap, "?");
-    ULONGLONG now = GetTickCount64();
-    cbm_ref_result_t found;
-    if (now < end && a->refs && pin(a, symbol)) {
-        cbm_ref_query_t query = a->query;
-        query.time_limit_ms = (int)(end - now);
-        if (call(a, a->relation, 1, &query, &found)) {
-            snprintf(number, cap, "%llu%s", found.total - found.by_certainty[CBM_REF_UNRESOLVED],
-                     GetTickCount64() >= end ? "+" : "");
-            cbm_ref_result_free(&found);
-        }
-    }
-    free(a->error); /* the list is of use without the number */
-    a->error = NULL;
-}
-
-/* Counts the places of all targets at once. Nobody calls a constant: if nothing is called, the uses count. False if
- * there was no time for all. */
-static bool count_targets(ask_t *a, cbm_ref_result_t *targets) {
-    bool (*const functions[])(cbm_refs_t *, const cbm_ref_query_t *, cbm_ref_result_t *) = {cbm_refs_callers,
-                                                                                            cbm_refs_uses};
+/* Counts the places of all targets at once. Nobody calls a constant: if nothing is called, the uses count; but operators
+ * are looked for in all files, and hardly used without a call. False if there was no time for all: no decision may come
+ * from such numbers. `*lack`: why nothing was found, perhaps; free() it. */
+static bool count_targets(ask_t *a, cbm_ref_result_t *targets, char **lack) {
     cbm_ref_query_t query = a->query;
     query.limit = 0;
     query.no_unresolved = true;
-    query.time_limit_ms = strstr(a->name, "operator") ? COUNT_OPERATORS_MS : COUNT_MS;
-    ULONGLONG end = GetTickCount64() + (ULONGLONG)query.time_limit_ms;
+    query.writes = false;
     uint64_t all = 0;
-    for (int i = a->relation == R_CALLERS ? 0 : 1; i < 2 && !all; i++) {
+    for (relation_t relation = a->relation == R_USES ? R_USES : R_CALLERS;; relation = R_USES) {
         cbm_ref_result_t found;
-        if (!functions[i](a->refs, &query, &found)) {
+        if (!call(a, relation, 1, &query, &found)) {
             return false;
         }
-        bool same = found.target_count == targets->target_count && GetTickCount64() < end;
+        bool same = found.target_count == targets->target_count && time_left(a) && !is_cancelled(a);
         for (int k = 0; same && k < found.target_count; k++) {
             ((cbm_ref_target_t *)targets->targets)[k].places = found.targets[k].places;
             all += found.targets[k].places;
         }
+        free(*lack);
+        *lack = !all && found.incomplete ? _strdup(found.incomplete_reason) : NULL;
         cbm_ref_result_free(&found);
-        if (!same) {
-            return false;
+        if (!same || all || relation == R_USES || strstr(query.name, "operator")) {
+            return same || fail(a,
+                                "counting what '%s' means took too long: ask with a full name, with kind, or with "
+                                "path=<folder>",
+                                a->name);
         }
     }
-    return true;
 }
 
-/* The candidates instead of an answer. With their numbers of places: the right one is often clear from these. */
-static void list_candidates(ask_t *a, const cbm_ref_symbol_t *const *symbols, const uint64_t *places, int count,
-                            int total) {
-    yyjson_mut_obj_add_int(a->doc, a->root, "ambiguous", total);
+typedef struct {
+    const cbm_ref_symbol_t *symbol;
+    uint64_t places;
+    int target; /* its number */
+    bool exact; /* just the name that was asked for, not one with a longer scope */
+} candidate_t;
+
+typedef struct {
+    candidate_t items[MAX_CANDIDATES];
+    int shown, exact, total;
+    uint64_t all; /* places */
+} candidates_t;
+
+/* The candidates instead of an answer. The largest with their numbers of places, the rest as one line: the right one is
+ * often clear from these. */
+static void list_candidates(ask_t *a, const candidates_t *c, bool counted) {
+    yyjson_mut_obj_add_int(a->doc, a->root, "ambiguous", c->total);
+    if (counted) {
+        yyjson_mut_obj_add_uint(a->doc, a->root, "places", c->all);
+    }
     yyjson_mut_obj_add_str(a->doc, a->root, "hint",
                            "Several symbols have this name, so nothing was answered. Ask again with a full name from "
                            "the list, with kind, or with file:line as the name; ::Name is the one at file level.");
-    bool counted = !places && count <= COUNTED_CANDIDATES && (a->relation == R_USES || a->relation == R_CALLERS);
-    ULONGLONG end = GetTickCount64() + COUNT_MS;
     yyjson_mut_val *rows = yyjson_mut_arr(a->doc);
-    for (int i = 0; i < count; i++) {
-        yyjson_mut_val *row = yyjson_mut_arr_add_obj(a->doc, rows);
-        cbm_symbol_list_t best;
-        find_best_place(a, symbols[i], &best);
-        add_symbol(a, row, best.count ? &best.items[0] : symbols[i]);
-        cbm_symbol_list_free(&best);
-        if (places) {
-            yyjson_mut_obj_add_uint(a->doc, row, "places", places[i]);
-        } else if (counted) {
-            char number[32];
-            count_places(a, symbols[i], end, number, sizeof(number));
-            char *end_of_number;
-            uint64_t places = strtoull(number, &end_of_number, 10);
-            if (*end_of_number) {
-                yyjson_mut_obj_add_strcpy(a->doc, row, "places", number);
-            } else {
-                yyjson_mut_obj_add_uint(a->doc, row, "places", places);
-            }
+    uint64_t listed = 0;
+    int rest = c->total;
+    for (int i = 0; i < c->shown; i++) {
+        if (counted && i >= FEW_CANDIDATES && listed * 100 >= c->all * ENOUGH_PERCENT) {
+            break;
         }
-    }
-    if (count < total) {
-        yyjson_mut_obj_add_int(a->doc, a->root, "shown", count);
+        yyjson_mut_val *row = yyjson_mut_arr_add_obj(a->doc, rows);
+        cbm_symbol_list_t best = {0};
+        bool twin = false; /* another candidate with the same full name: only the place tells them apart */
+        for (int k = 0; k < c->shown && !twin; k++) {
+            twin = k != i && strcmp(c->items[k].symbol->scope, c->items[i].symbol->scope) == 0;
+        }
+        if (!twin) {
+            find_best_place(a, c->items[i].symbol, &best);
+        }
+        add_symbol(a, row, best.count ? &best.items[0] : c->items[i].symbol);
+        cbm_symbol_list_free(&best);
+        if (counted) {
+            yyjson_mut_obj_add_uint(a->doc, row, "places", c->items[i].places);
+        }
+        listed += c->items[i].places;
+        rest--;
     }
     yyjson_mut_obj_add_val(a->doc, a->root, "candidates", rows);
+    if (rest) {
+        cbm_sb_t text;
+        cbm_sb_init(&text);
+        cbm_put(&text, "%d more symbols", rest);
+        if (counted) {
+            cbm_put(&text, " with together %llu places", c->all - listed);
+        }
+        char *line = cbm_sb_finish(&text);
+        yyjson_mut_obj_add_strcpy(a->doc, a->root, "others", line ? line : "");
+        free(line);
+    }
 }
 
 /* For a name that nothing has: names that are written alike. */
@@ -328,12 +336,20 @@ static bool find_by_place(ask_t *a) {
              a->name);
     } else if (list.total == 1) {
         pinned = pin(a, &list.items[0]);
-    } else {
-        const cbm_ref_symbol_t *symbols[MAX_CANDIDATES];
-        for (int i = 0; i < list.count; i++) {
-            symbols[i] = &list.items[i];
+        a->line = pinned && a->by_file ? list.items[0].line : 0;
+        if (a->line) { /* the symbol may have a better known declaration elsewhere, but this place was asked for */
+            cbm_sb_t place;
+            cbm_sb_init(&place);
+            cbm_sb_append(&place, list.items[0].path);
+            cbm_put(&place, ":%u", a->line);
+            a->place = cbm_sb_finish(&place);
         }
-        list_candidates(a, symbols, NULL, list.count, list.total);
+    } else {
+        candidates_t c = {.shown = list.count, .total = list.total};
+        for (int i = 0; i < list.count; i++) {
+            c.items[i].symbol = &list.items[i];
+        }
+        list_candidates(a, &c, false);
     }
     cbm_symbol_list_free(&list);
     return pinned;
@@ -369,85 +385,78 @@ static bool is_constructor_of(const cbm_ref_symbol_t *s, const cbm_ref_symbol_t 
     return same;
 }
 
-typedef struct {
-    const cbm_ref_symbol_t *symbols[MAX_CANDIDATES];
-    uint64_t places[MAX_CANDIDATES];
-    int shown, exact, total; /* exact: those with just the name that was asked for; they go first */
-    uint64_t all;            /* places */
-} candidates_t;
+enum { FOLDED = 0 }; /* cbm_ref_target_t.declarations: counted with its class, and no candidate */
 
-/* MoveTemp before TStringOverload::MoveTemp, and the most used first. */
-static void choose_candidates(const cbm_ref_result_t *found, const char *wanted, bool file_level, candidates_t *c) {
-    *c = (candidates_t){0};
-    for (int pass = 0; pass < (file_level ? 1 : 2); pass++) {
-        int first = c->shown;
-        for (int i = 0; i < found->target_count; i++) {
-            const cbm_ref_target_t *t = &found->targets[i];
-            char *full = cbm_symbol_full_name(&t->symbol);
-            bool same = full && (file_level ? strcmp(full, wanted) == 0 : !is_nested(full, wanted));
-            free(full);
-            if (same != (pass == 0)) {
-                continue;
+/* Constructors are no candidates beside their class. */
+static void fold_constructors(cbm_ref_result_t *found, bool add_places) {
+    static const uint32_t classes = /* one name can be a class here and an alias there */
+        1u << CBM_SYM_CLASS | 1u << CBM_SYM_STRUCT | 1u << CBM_SYM_UNION | 1u << CBM_SYM_ALIAS;
+    cbm_ref_target_t *targets = (cbm_ref_target_t *)found->targets;
+    for (int cls = 0; cls < found->target_count; cls++) {
+        for (int i = 0; classes >> targets[cls].symbol.kind & 1 && i < found->target_count; i++) {
+            if (is_function_kind(targets[i].symbol.kind) &&
+                is_constructor_of(&targets[i].symbol, &targets[cls].symbol)) {
+                targets[i].declarations = FOLDED;
+                targets[cls].places += add_places ? targets[i].places : 0;
             }
-            c->exact += same;
-            c->all += t->places;
-            int at = c->shown;
-            while (at > first && c->places[at - 1] < t->places) {
-                at--;
-            }
-            if (at == MAX_CANDIDATES) {
-                continue;
-            }
-            c->shown += c->shown < MAX_CANDIDATES;
-            for (int k = c->shown - 1; k > at; k--) {
-                c->places[k] = c->places[k - 1];
-                c->symbols[k] = c->symbols[k - 1];
-            }
-            c->places[at] = t->places;
-            c->symbols[at] = &t->symbol;
         }
     }
-    c->total = file_level ? c->exact : found->target_count;
 }
 
-/* The name alone tells which one is meant: the only one, or the type, or the one in the scope that was given. */
-static bool is_plain(const candidates_t *c, bool scoped) {
-    static const uint32_t types = 1u << CBM_SYM_CLASS | 1u << CBM_SYM_STRUCT | 1u << CBM_SYM_UNION |
-                                  1u << CBM_SYM_ENUM | 1u << CBM_SYM_INTERFACE | 1u << CBM_SYM_ALIAS |
-                                  1u << CBM_SYM_DELEGATE | 1u << CBM_SYM_NAMESPACE;
-    return c->total == 1 || (c->exact == 1 && (scoped || types >> c->symbols[0]->kind & 1));
-}
-
-/* The candidate that is meant, or -1. `counted`: their places are known. */
-static int clear_candidate(const ask_t *a, const candidates_t *c, bool counted) {
-    if (counted && c->all) { /* a helper of the same name in some test must not hide UWorld::SpawnActor */
-        int best = c->exact && c->exact < c->shown && c->places[c->exact] > c->places[0] ? c->exact : 0;
-        return c->places[best] * 100 >= c->all * (best < c->exact ? CLEAR_PERCENT_EXACT : CLEAR_PERCENT) ? best : -1;
+/* The most used first; without numbers MoveTemp before TStringOverload::MoveTemp. */
+static void choose_candidates(const cbm_ref_result_t *found, const char *wanted, bool file_level, candidates_t *c) {
+    *c = (candidates_t){0};
+    for (int i = 0; i < found->target_count; i++) {
+        const cbm_ref_target_t *t = &found->targets[i];
+        char *full = t->declarations == FOLDED ? NULL : cbm_symbol_full_name(&t->symbol);
+        bool exact = full && (file_level ? strcmp(full, wanted) == 0 : !is_nested(full, wanted));
+        bool counts = full && (exact || !file_level);
+        free(full);
+        if (!counts) {
+            continue;
+        }
+        c->total++;
+        c->exact += exact;
+        c->all += t->places;
+        int at = c->shown;
+        while (at > 0 && (c->items[at - 1].places < t->places ||
+                          (c->items[at - 1].places == t->places && exact && !c->items[at - 1].exact))) {
+            at--;
+        }
+        if (at == MAX_CANDIDATES) {
+            continue;
+        }
+        c->shown += c->shown < MAX_CANDIDATES;
+        memmove(&c->items[at + 1], &c->items[at], (size_t)(c->shown - 1 - at) * sizeof(c->items[0]));
+        c->items[at] = (candidate_t){&t->symbol, t->places, i, exact};
     }
-    return c->exact == 1 && a->relation != R_OVERRIDES && a->relation != R_OVERRIDDEN ? 0 : -1;
 }
 
-/* "2 more are not part of this answer: MoveTemp macro Foundation.h:6 (4 places), ..." */
-static void add_same_name(ask_t *a, const candidates_t *c, int taken, bool counted) {
+/* Is the first one meant? A helper of the same name in some test must not hide UWorld::SpawnActor, and a
+ * forward declaration in a library not the class that everybody uses: so the places decide. */
+static bool is_clear(const candidates_t *c) {
+    if (!c->all) {
+        return c->exact == 1; /* nobody uses any of them; the exact one is the first */
+    }
+    int percent = c->items[0].exact ? CLEAR_PERCENT_EXACT : CLEAR_PERCENT;
+    return c->items[0].places * 100 >= c->all * (uint64_t)percent;
+}
+
+/* The first one is taken: "2 more are not part of this answer: MoveTemp macro Foundation.h:6 (4 places), ..." */
+static void add_same_name(ask_t *a, const candidates_t *c, bool counted) {
     enum { NAMED = 3 };
     cbm_sb_t text;
     cbm_sb_init(&text);
     int named = 0, left = c->total - 1;
-    for (int i = 0; i < c->shown; i++) {
-        if (i == taken) {
-            continue;
-        }
-        if (is_constructor_of(c->symbols[i], c->symbols[taken])) {
-            left--;
-        } else if (named < NAMED) {
-            cbm_sb_append(&text, named++ ? ", " : "");
-            cbm_put_symbol(&text, c->symbols[i], "");
-            cbm_put(&text, " %s ", cbm_sym_kind_name((cbm_sym_kind_t)c->symbols[i]->kind));
-            cbm_sb_append(&text, c->symbols[i]->path);
-            cbm_put(&text, ":%u", c->symbols[i]->line);
-            if (counted) {
-                cbm_put(&text, " (%llu places)", c->places[i]);
-            }
+    for (int i = 1; i < c->shown && named < NAMED; i++) {
+        const cbm_ref_symbol_t *s = c->items[i].symbol;
+        cbm_sb_append(&text, named++ ? ", " : "");
+        cbm_put_symbol(&text, s, "");
+        cbm_put(&text, " %s ", cbm_sym_kind_name((cbm_sym_kind_t)s->kind));
+        cbm_sb_append(&text, s->path);
+        cbm_put(&text, ":%u", s->line);
+        if (counted) {
+            cbm_put(&text, " (%llu places)", c->items[i].places);
         }
     }
     char *list = cbm_sb_finish(&text);
@@ -463,6 +472,132 @@ static void add_same_name(ask_t *a, const candidates_t *c, int taken, bool count
     }
     free(note);
     free(list);
+}
+
+/* ---- the same symbol on every page ---- */
+
+static void free_choice(cbm_refs_choice_t *c) {
+    free(c->question);
+    free(c->full_name);
+    free(c->path);
+    free(c->place);
+    *c = (cbm_refs_choice_t){0};
+}
+
+void cbm_refs_choices_free(cbm_refs_choices_t *choices) {
+    for (int i = 0; i < CBM_REFS_CHOICES; i++) {
+        free_choice(&choices->items[i]);
+    }
+}
+
+/* What the choice depends on. */
+static char *question_key(const ask_t *a) {
+    cbm_sb_t key;
+    cbm_sb_init(&key);
+    const char *parts[] = {a->request->project, a->name, a->kind, a->path};
+    cbm_put(&key, "%d", (int)a->asked_relation);
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+        cbm_sb_append(&key, "\n");
+        cbm_sb_append(&key, parts[i] ? parts[i] : "");
+    }
+    return cbm_sb_finish(&key);
+}
+
+static cbm_refs_choice_t *find_choice(const ask_t *a, const char *key) {
+    cbm_refs_choices_t *all = a->request->choices;
+    for (int i = 0; all && key && i < CBM_REFS_CHOICES; i++) {
+        if (all->items[i].question && strcmp(all->items[i].question, key) == 0) {
+            return &all->items[i];
+        }
+    }
+    return NULL;
+}
+
+static void remember_choice(const ask_t *a) {
+    cbm_refs_choices_t *all = a->request->choices;
+    char *key = all ? question_key(a) : NULL;
+    if (!key) {
+        return;
+    }
+    cbm_refs_choice_t *c = find_choice(a, key);
+    if (!c) {
+        c = &all->items[all->next];
+        all->next = (all->next + 1) % CBM_REFS_CHOICES;
+    }
+    free_choice(c);
+    *c = (cbm_refs_choice_t){.question = key,
+                             .full_name = _strdup(a->full_name),
+                             .path = _strdup(a->declared_in),
+                             .place = a->place ? _strdup(a->place) : NULL};
+}
+
+/* The target that the first page was about; -1 if this server has not seen that page, or the symbol is gone. */
+static int chosen_before(ask_t *a, const cbm_ref_result_t *found) {
+    char *key = a->offset ? question_key(a) : NULL;
+    const cbm_refs_choice_t *c = find_choice(a, key);
+    int at = -1;
+    for (int i = 0; c && c->full_name && c->path && i < found->target_count; i++) {
+        const cbm_ref_symbol_t *s = &found->targets[i].symbol;
+        if (is_called(s, c->full_name) && (at < 0 || strcmp(s->path, c->path) == 0)) {
+            at = i;
+        }
+    }
+    a->place = at >= 0 && c->place ? _strdup(c->place) : NULL;
+    free(key);
+    return at;
+}
+
+/* "operator==", without a class. A sign is looked for in all files, so these are not counted. */
+static bool is_bare_operator(const char *name) {
+    return strstr(name, "operator") && !strstr(name, "::");
+}
+
+/* Which of the targets is meant? True if one was taken; else the candidates are in the answer. */
+static bool choose(ask_t *a, cbm_ref_result_t *found, const char *wanted, bool file_level) {
+    candidates_t c;
+    fold_constructors(found, false);
+    choose_candidates(found, wanted, file_level, &c);
+    int before = chosen_before(a, found);
+    if (before >= 0) {
+        return take(a, found, before);
+    }
+    /* The only one, or the one in the scope that was given. */
+    bool plain = c.total == 1 || (c.exact == 1 && strstr(wanted, "::"));
+    if (!plain && is_bare_operator(wanted)) {
+        if (c.total > MAX_CANDIDATES) {
+            return fail(a,
+                        "%d functions are called %s: ask with the class, FGuid::operator==, or with a type of its "
+                        "parameters, operator==(FGuid)",
+                        c.total, wanted);
+        }
+        list_candidates(a, &c, false);
+        return false;
+    }
+    if (!plain) {
+        char *lack = NULL;
+        bool counted = count_targets(a, found, &lack);
+        fold_constructors(found, true);
+        choose_candidates(found, wanted, file_level, &c);
+        bool clear = counted && is_clear(&c);
+        if (counted && !clear) {
+            list_candidates(a, &c, true);
+            if (lack) {
+                yyjson_mut_obj_add_strcpy(a->doc, a->root, "incomplete", lack);
+            }
+        }
+        free(lack);
+        if (!clear) {
+            return false;
+        }
+    }
+    if (!take(a, found, c.items[0].target)) {
+        return false;
+    }
+    if (c.total > 1) {
+        add_same_name(a, &c, !plain);
+        a->chosen = true;
+    }
+    return true;
 }
 
 /* True if the query points to exactly one symbol. Else there is an error, or the candidates are in the answer. */
@@ -486,32 +621,11 @@ static bool find_target(ask_t *a, bool *unknown) {
     }
     bool file_level = strncmp(clean, "::", 2) == 0;
     const char *wanted = clean + (file_level ? 2 : 0);
-    candidates_t c;
-    choose_candidates(&found, wanted, file_level, &c);
-    bool plain = is_plain(&c, strstr(wanted, "::") != NULL), pinned = false;
-    bool counted = !plain && c.total && (a->relation == R_USES || a->relation == R_CALLERS) && count_targets(a, &found);
-    if (counted) {
-        choose_candidates(&found, wanted, file_level, &c);
+    bool any = false;
+    for (int i = 0; i < found.target_count && !any; i++) {
+        any = !file_level || is_called(&found.targets[i].symbol, wanted);
     }
-    int clear = plain ? 0 : c.total ? clear_candidate(a, &c, counted) : -1;
-    if (found.target_count == 1 && clear == 0) {
-        pinned = true;
-    } else if (clear >= 0) {
-        if (strstr(clean, "operator")) { /* its overloads are chosen by the class: the name alone means others, too */
-            free(a->full_name);
-            a->full_name = cbm_symbol_full_name(c.symbols[clear]);
-            pinned = a->picked = a->full_name != NULL;
-        } else {
-            pinned = pin(a, c.symbols[clear]);
-        }
-        if (pinned && c.total > 1) {
-            add_same_name(a, &c, clear, counted);
-        }
-    } else if (c.total) {
-        list_candidates(a, c.symbols, counted ? c.places : NULL, c.shown, c.total);
-    } else {
-        pinned = find_by_shown_scope(a, unknown);
-    }
+    bool pinned = any ? choose(a, &found, wanted, file_level) : find_by_shown_scope(a, unknown);
     cbm_ref_result_free(&found);
     free(clean);
     return pinned;
@@ -535,22 +649,61 @@ static void add_built(ask_t *a, const char *key, cbm_sb_t *text) {
     free(line);
 }
 
+/* At file level one name can have unrelated declarations in a hundred files: then the one that most of these places
+ * mean is shown. NULL if that is not the question. */
+static const cbm_ref_symbol_t *most_meant(const ask_t *a, const cbm_ref_result_t *answer) {
+    enum { DIFFERENT = 64 };
+    const cbm_ref_symbol_t *symbols[DIFFERENT], *best = NULL;
+    int counts[DIFFERENT], used = 0, most = 0;
+    const cbm_ref_target_t *t = &answer->targets[0];
+    if (*t->symbol.scope || t->declarations < 2 || t->renamed || a->line || a->relation > R_CALLERS || a->depth > 1) {
+        return NULL;
+    }
+    for (int i = 0; i < answer->count; i++) {
+        const cbm_ref_symbol_t *to = answer->hits[i].to;
+        int at = 0;
+        while (at < used && symbols[at] != to) {
+            at++;
+        }
+        if (!to || at == DIFFERENT || strcmp(to->name, t->symbol.name) != 0 || *to->scope) {
+            continue;
+        }
+        symbols[at] = to;
+        counts[at] = at == used ? 1 : counts[at] + 1;
+        used += at == used;
+        best = counts[at] > most ? to : best;
+        most = counts[at] > most ? counts[at] : most;
+    }
+    /* One function and its body: the body is of more use. */
+    bool pair = best && is_function_kind(best->kind) && t->declarations == 2 && !(best->flags & CBM_SYMF_DEFINITION);
+    return pair ? NULL : best;
+}
+
 /* "UWorld::Tick virtual method World.cpp:120 (2 declarations)" */
-static void add_target(ask_t *a, const cbm_ref_target_t *t) {
+static void add_target(ask_t *a, const cbm_ref_result_t *answer) {
     char words[128];
     cbm_symbol_list_t best = {0};
-    if (!t->renamed) {
+    const cbm_ref_target_t *t = &answer->targets[0];
+    const cbm_ref_symbol_t *s = most_meant(a, answer);
+    if (!s && !t->renamed && !a->by_file) { /* else others have this name, and this very place is meant */
         find_best_place(a, &t->symbol, &best);
+        s = best.count ? &best.items[0] : NULL;
     }
-    const cbm_ref_symbol_t *s = best.count ? &best.items[0] : &t->symbol;
+    s = s ? s : &t->symbol;
     cbm_names_describe_flags(s->kind, s->flags & ~CBM_SYMF_VIRTUAL, words, sizeof(words));
     cbm_sb_t text;
     cbm_sb_init(&text);
     cbm_put_symbol(&text, &t->symbol, "");
     cbm_put(&text, " %s%s%s%s ", words, *words ? " " : "", t->is_virtual ? "virtual " : "",
             cbm_sym_kind_name((cbm_sym_kind_t)t->symbol.kind));
-    cbm_sb_append(&text, s->path);
-    cbm_put(&text, ":%u", s->line);
+    if (!a->place) {
+        cbm_sb_t place;
+        cbm_sb_init(&place);
+        cbm_sb_append(&place, s->path);
+        cbm_put(&place, ":%u", s->line);
+        a->place = cbm_sb_finish(&place);
+    }
+    cbm_sb_append(&text, a->place);
     if (t->declarations > 1 && (is_function_kind(s->kind) || s->kind == CBM_SYM_MACRO)) {
         cbm_put(&text, " (%d declarations)", t->declarations);
     }
@@ -561,6 +714,15 @@ static void add_target(ask_t *a, const cbm_ref_target_t *t) {
 /* "12 the class has no such member; 3 ...". `answer` has all hits, or they are asked for once more. */
 static void add_reasons(ask_t *a, const cbm_ref_result_t *answer) {
     enum { MOST = 16 };
+    if (answer->reasons) {
+        cbm_sb_t text;
+        cbm_sb_init(&text);
+        for (int i = 0; i < answer->reason_count; i++) {
+            cbm_put(&text, "%s%llu: %s", i ? "; " : "", answer->reasons[i].places, answer->reasons[i].text);
+        }
+        add_built(a, "why_unresolved", &text);
+        return;
+    }
     const char *reasons[MOST];
     int counts[MOST], used = 0, seen = 0;
     uint64_t unresolved = answer->by_certainty[CBM_REF_UNRESOLVED];
@@ -575,7 +737,7 @@ static void add_reasons(ask_t *a, const cbm_ref_result_t *answer) {
     bool here = answer->total == (uint64_t)answer->count;
     if (here) {
         found = *answer;
-    } else if (!call(a, a->relation, 1, &query, &found)) {
+    } else if (!time_left(a) || is_cancelled(a) || !call(a, a->relation, 1, &query, &found)) {
         return;
     }
     for (int i = 0; i < found.count; i++) {
@@ -627,6 +789,9 @@ static void add_totals(ask_t *a, const cbm_ref_result_t *answer) {
         return;
     }
     add_number(a, "exact", n[CBM_REF_EXACT]);
+    if (answer->likely) {
+        add_number(a, "of_these_only_likely", answer->likely); /* marked with ~ */
+    }
     if (n[CBM_REF_THROUGH_BASE] || (answer->targets[0].is_virtual && a->relation != R_CALLEES)) {
         add_number(a, "through_base", n[CBM_REF_THROUGH_BASE]);
     }
@@ -714,7 +879,7 @@ static bool check_relation(ask_t *a) {
     }
     uint8_t kind = 0;
     for (int i = 0; i < found.target_count; i++) {
-        if (found.target_count == 1 || is_called(&found.targets[i].symbol, a->full_name)) {
+        if (found.target_count == 1 || i + 1 == a->query.only_target) {
             kind = found.targets[i].symbol.kind;
         }
     }
@@ -793,7 +958,14 @@ static bool answer_target(ask_t *a) {
     if (!call(a, a->relation, a->depth, &query, &found)) {
         return false;
     }
-    add_target(a, &found.targets[0]);
+    if (!found.total && (!time_left(a) || is_cancelled(a))) { /* "none" would be taken for an answer */
+        cbm_ref_result_free(&found);
+        return fail(a, "the time for one call was over before anything was found: ask with path=<folder>");
+    }
+    add_target(a, &found);
+    if (!a->offset && (a->chosen || found.targets[0].declarations > 1)) {
+        remember_choice(a);
+    }
     yyjson_mut_obj_add_str(a->doc, a->root, "relation", a->writes ? "writes" : RELATIONS[a->relation][0]);
     add_text(a, "below", a->query.path_prefix);
     add_totals(a, &found);
@@ -835,6 +1007,7 @@ static bool ask_begin(ask_t *a, const cbm_code_request_t *request) {
     const char *why = NULL;
     const char *args = request->args;
     *a = (ask_t){.request = request};
+    a->deadline = request->deadline ? request->deadline : GetTickCount64() + TIME_LIMIT_MS;
     cbm_sb_init(&a->list);
     a->name = cbm_mcp_get_string_arg(args, "name");
     if (!a->name || !a->name[strspn(a->name, " \t")]) {
@@ -862,7 +1035,6 @@ static bool ask_begin(ask_t *a, const cbm_code_request_t *request) {
     free(format);
     a->query = (cbm_ref_query_t){.name = a->name,
                                  .path_prefix = a->path && a->path[0] ? a->path : NULL,
-                                 .time_limit_ms = TIME_LIMIT_MS,
                                  .cancelled = (const volatile long *)(const void *)request->cancelled};
     a->doc = yyjson_mut_doc_new(NULL);
     a->root = yyjson_mut_obj(a->doc);
@@ -872,6 +1044,7 @@ static bool ask_begin(ask_t *a, const cbm_code_request_t *request) {
     bool parsed = parse_relation(a, relation) && cbm_names_parse_kinds(a->kind, &a->query.kinds, &a->error);
     free(relation);
     bool chain = a->relation == R_CALLERS || a->relation == R_CALLEES;
+    a->asked_relation = a->relation;
     a->depth = !chain || a->depth < 1 ? 1 : a->depth > MAX_DEPTH ? MAX_DEPTH : a->depth;
     return parsed;
 }
@@ -918,6 +1091,7 @@ char *cbm_code_references(const cbm_code_request_t *request, bool *unknown, char
     free(a.full_name);
     free(a.bare_name);
     free(a.declared_in);
+    free(a.place);
     free(a.error);
     return text;
 }

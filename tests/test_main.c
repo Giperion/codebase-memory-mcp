@@ -243,10 +243,14 @@ static void report_suite(const suite_run_t *run, const cbm_proc_result_t *result
     const char *name = g_suites[run->suite].name;
     double seconds = (double)(GetTickCount64() - run->started) / 1000.0;
     char *text = read_text(run->log);
-    char *totals = NULL;
+    char *totals = NULL, *error = NULL; /* `error`: the last one that was logged, it may be the reason */
     for (char *line = text; line && *line; line += strcspn(line, "\n"), line += *line == '\n') {
         int length = (int)strcspn(line, "\r\n");
+        error = line_has(line, length, "level=error") ? line : line_has(line, length, " PASS") ? NULL : error;
         if (line_has(line, length, "FAIL") || line_has(line, length, "SKIP ")) {
+            if (error) {
+                printf("  %.*s\n", (int)strcspn(error, "\r\n"), error);
+            }
             printf("%.*s\n", length, line);
         }
         if (length > 0) {

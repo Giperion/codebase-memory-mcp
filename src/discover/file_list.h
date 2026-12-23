@@ -4,7 +4,8 @@
  * Never listed: generated files and folders (Intermediate, Binaries, Saved, DerivedDataCache, *.generated.h ...), the
  * folders of tools (.git, .vs, node_modules ...), what .cbmignore in the root names. In .cbmignore "!folder/" brings
  * back a folder that would be left out. A .gitignore counts only for folders, and only outside Unreal Engine trees:
- * the one of the engine hides game projects and downloaded third-party sources. Links are not followed. */
+ * the one of the engine hides game projects and downloaded third-party sources. Links (symbolic links, junctions) are
+ * not followed, but counted. */
 #ifndef CBM_FILE_LIST_H
 #define CBM_FILE_LIST_H
 
@@ -63,7 +64,10 @@ typedef struct {
     const char *project_dir; /* its folder, relative to root, "" for root itself; NULL if it is not below root */
     char **enabled_plugins;  /* names; NULL without a .uproject */
     size_t enabled_plugin_count;
-    char *warnings; /* text for the user, NULL if none: missing plugins, unreadable folders */
+    const char **unreadable; /* folders, relative to root, with a slash at the end; "" is root itself */
+    size_t unreadable_count;
+    size_t links; /* to folders and to wanted files */
+    char *warnings; /* text for the user, NULL if none: missing plugins, unreadable folders, links */
     void *memory;
 } cbm_file_list_t;
 

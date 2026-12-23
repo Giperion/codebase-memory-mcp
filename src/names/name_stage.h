@@ -21,11 +21,18 @@ typedef struct {
     int file_limit_ms;           /* time for one file, 0 = automatic; longer means that the scanner hangs. Negative: no
                                   * time at all, to test what happens to files that are given up */
     const atomic_int *cancelled; /* or NULL */
+    /* Do not write a file: the new version stays in the memory of this process (cbm_name_builder_finish_in_memory()).
+     * Only for a few changed files: if the one on disk has missed more than 1/CBM_NAME_MEMORY_PART of the sources, if
+     * there is none, or if nothing of it may be reused, nothing happens and the report has `too_much`. So every write is
+     * paid by many edits, and the next process has little to scan again. */
+    bool in_memory;
 } cbm_name_stage_opts_t;
+enum { CBM_NAME_MEMORY_PART = 64 };
 
 typedef struct {
     char *path;
     const char *reason;
+    bool unread; /* could not be opened or read: this may be over in a moment. A folder ends with a slash */
 } cbm_name_failure_t;
 
 typedef struct {
@@ -37,7 +44,9 @@ typedef struct {
     char *warnings;                 /* of the file listing, for the user; NULL if none */
     const char *error;              /* why the stage failed */
     bool cancelled;
-    cbm_name_failure_t *failures; /* files that could not be read or that broke the scanner */
+    bool replaced; /* there is a new version; else the old one says the same */
+    bool too_much;                /* see cbm_name_stage_opts_t.in_memory */
+    cbm_name_failure_t *failures; /* files and folders that could not be read, files that broke the scanner */
     size_t failure_count;
 } cbm_name_report_t;
 

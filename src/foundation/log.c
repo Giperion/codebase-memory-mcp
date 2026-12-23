@@ -243,7 +243,12 @@ static void emit_line(const char *line) {
             return;
         }
     }
-    (void)fprintf(stderr, "%s\n", line);
+    /* In one piece: stderr has no buffer, and fprintf would write every character by itself. */
+    char whole[CBM_SZ_4K + 1];
+    size_t len = strnlen(line, CBM_SZ_4K);
+    memcpy(whole, line, len);
+    whole[len] = '\n';
+    (void)fwrite(whole, 1, len + 1, stderr);
     if (atomic_load_explicit(&g_log_crash_durable, memory_order_relaxed)) {
         /* The line is complete here and the stream lock is released, so a
          * process that dies on the very next instruction still leaves this

@@ -623,7 +623,19 @@ int cbm_rename_replace(const char *src, const char *dst) {
     wchar_t *wdst = cbm_path_to_wide(dst);
     int ret = CBM_NOT_FOUND;
     if (wsrc && wdst) {
-        if (MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        /* A virus scanner looks at a new file, and at one that is replaced, for a moment. */
+        enum { TRIES = 20, WAIT_MS = 10 };
+        BOOL moved = FALSE;
+        for (int i = 0; !moved && i < TRIES; i++) {
+            if (i > 0) {
+                Sleep(WAIT_MS);
+            }
+            moved = MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            if (!moved && GetLastError() != ERROR_ACCESS_DENIED && GetLastError() != ERROR_SHARING_VIOLATION) {
+                break;
+            }
+        }
+        if (moved) {
             ret = 0;
         } else {
             /* Translate the Win32 error into errno so callers can report WHY.

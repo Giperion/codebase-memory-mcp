@@ -22,6 +22,11 @@ uint16_t Shared::keyword_token(uint32_t name) const {
     return tokens.size() == 1 && tokens[0] < CBM_FIRST_NAME ? tokens[0] : uint16_t(0);
 }
 
+uint16_t Shared::macro_token(uint32_t name) const {
+    uint16_t token = keyword_token(name);
+    return token == K_FORCEINLINE && !ix.name(name).starts_with("__") ? token : uint16_t(0);
+}
+
 std::vector<uint32_t> Shared::classes(const char *names) const {
     std::vector<uint32_t> out;
     each_word(names, [&](std::string_view word) {
@@ -57,6 +62,7 @@ Shared::Shared(const RefIndex &ix)
     : ix(ix), alias_types(ix.head->symbols), value_types(ix.head->symbols), functions(ix.head->symbols),
       class_bases(ix.head->symbols), parameters(ix.head->symbols), special_arguments(ix.head->symbols),
       made_members(ix.head->symbols), imported(ix.head->symbols), macro_values(ix.head->names),
+      member_parameters(ix.head->symbols),
       inactive{Facts<std::vector<Span>>(ix.head->files), Facts<std::vector<Span>>(ix.head->files)},
       includes(ix.head->files), strangers(ix.head->files), scope_class(ix.head->scopes),
       n_defined(ix.find_name("defined")), n_va_args(ix.find_name("__VA_ARGS__")), n_va_opt(ix.find_name("__VA_OPT__")),

@@ -158,12 +158,12 @@ Verdict References::target(const CallFile &r, const Symbol &s, const Row &t, boo
         std::string mine = index.parameters(s.decl.file, s.decl.line, last_name(s.name));
         return index.parameters(there->file, there->line, there->name) == mine ? RIGHT : OVERLOAD;
     }
-    if (there && is_type(s) && its_scope == plain_scope(s.name)) {
+    if (there && is_type(s) && its_scope == plain_scope(s.name) && !is_other_class(s, good, *there)) {
         return OVERLOAD; // the constructor instead of the type
     }
     if (s.kind == "constructor") { // the class instead of the constructor
         const NamedSymbol *type = index.locate(t.callee_file, t.callee_line, name);
-        if (type && same_scope(plain_scope(type->scope) + "::" + name, scope)) {
+        if (type && same_scope(plain_scope(type->scope) + "::" + name, scope) && !is_other_class(s, good, *type)) {
             return s.has('G') || any_overload ? RIGHT : OVERLOAD;
         }
     }
@@ -188,6 +188,16 @@ bool References::is_other_one(const Symbol &s, const std::vector<Place> &good, c
     }
     std::string type = last_name(scope_of(s.name));
     return s.kind != "function" && !type.empty() && index.defines_type(there.file, type);
+}
+
+// `there` is a class or its constructor, and so is `s`: both have the same name, but it may be a class of another
+// program.
+bool References::is_other_class(const Symbol &s, const std::vector<Place> &good, const NamedSymbol &there) {
+    bool here = std::any_of(good.begin(), good.end(), [&](const Place &p) { return same_file(p, {there.file, 0, 0}); });
+    bool defined = s.kind == "constructor" || s.def == s.decl ||
+                   std::any_of(good.begin(), good.end(), [&](const Place &p) { return !(p == s.decl); });
+    return !here && defined && !(there.flags & CBM_SYMF_FORWARD) &&
+           !(there.flags & CBM_SYMF_VIA_MACRO && has_macro_name(good));
 }
 
 // "class UE_STRING_CLASS" in a shared file: the name FString stands in the header that includes it.

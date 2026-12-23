@@ -15989,28 +15989,11 @@ TEST(clsp_tier2_shared_registry_readonly_cpp) {
     PASS();
 }
 
-/* The same Tier-2 shared-registry read-only invariant for C# and Rust, which build
+/* The same Tier-2 shared-registry read-only invariant for Rust, which builds
  * a shared cross-registry too. The registry-level seal (type_registry.c:
  * add_func/_type no-op when reg->read_only) guards all of them at one chokepoint.
  * Each test: build+finalize the shared registry, resolve a source, assert
  * func_count/type_count are unchanged. */
-
-TEST(seal_cs_shared_registry_readonly) {
-    CBMArena arena;
-    cbm_arena_init(&arena);
-    CBMTypeRegistry *reg = cbm_cs_build_cross_registry(&arena, NULL, 0);
-    ASSERT_NOT_NULL(reg);
-    int fb = reg->func_count, tb = reg->type_count;
-    const char *src = "namespace N { class Box { int Unwrap() { return 0; }\n"
-                      "  int Caller() { return Unwrap(); } } }\n";
-    CBMResolvedCallArray out = {0};
-    cbm_run_cs_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.mod", reg, NULL, 0,
-                                       NULL, &out);
-    ASSERT_EQ(reg->func_count, fb);
-    ASSERT_EQ(reg->type_count, tb);
-    cbm_arena_destroy(&arena);
-    PASS();
-}
 
 TEST(seal_rust_shared_registry_readonly) {
     CBMArena arena;
@@ -17200,7 +17183,6 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_tier2_shared_registry_readonly_cpp);
     RUN_TEST(registry_overlay_chain_iterates_and_copies_on_write);
     RUN_TEST(clsp_method_return_refinement_is_copy_on_write);
-    RUN_TEST(seal_cs_shared_registry_readonly);
     RUN_TEST(seal_rust_shared_registry_readonly);
     RUN_TEST(registry_short_name_indexes);
     RUN_TEST(clsp_simple_var_decl);

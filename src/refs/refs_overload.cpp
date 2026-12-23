@@ -226,7 +226,7 @@ int Resolver::judge(const Type &p, const Type &a) {
         bool plain = ix.decls[a.symbol].marks & CBM_PLACE_OPEN; // it counts as a number
         fit = plain && p.kind == T_BUILTIN && !p.pointers ? 3 : is_object(p) ? -3 : -6;
     }
-    if (fit == -2 && is_object(p) && depth < 12) {
+    if (fit == -2 && is_object(p) && !too_deep(MOST_DEPTH)) {
         fit = converts(a, p) ? -1 : -2;
     }
     enum { EXACT = 6, TEMPLATE = 5 };
@@ -357,7 +357,7 @@ bool Resolver::same_value(Type a, Type b) {
 }
 
 Resolver::Candidate Resolver::choose_overload(const Found &f, const View &v, uint32_t open, const Context &c,
-                                              uint16_t *fitting) {
+                                              uint16_t *fitting, bool any) {
     std::vector<Candidate> list;
     int args = -1;
     if (open != NONE) {
@@ -387,8 +387,9 @@ Resolver::Candidate Resolver::choose_overload(const Found &f, const View &v, uin
     bool elsewhere = f.owner.kind == T_CLASS ? !fit || imports(real_class(f.owner.symbol), name)
                                              : ix.symbols_named(name).size() > f.group.size();
     auto first_fit = std::find_if(list.begin(), list.end(), [](const Candidate &x) { return x.fits; });
-    if (open == NONE || depth > 12 || (any_overload && fit && !depth && f.owner.kind == T_CLASS && !elsewhere) ||
-        (fit == 1 && !elsewhere) || (!fit && !elsewhere)) {
+    bool alone = fit == 1 && !elsewhere, none = !fit && !elsewhere;
+    if (open == NONE || alone || none || too_deep(MOST_DEPTH) ||
+        (any && fit && f.owner.kind == T_CLASS && !elsewhere)) {
         return first_fit != list.end() ? *first_fit : list[0];
     }
     if (f.owner.kind != T_CLASS && fit > 1) { // declarations in headers that are not included do not count

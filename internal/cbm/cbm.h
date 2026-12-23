@@ -287,6 +287,7 @@ typedef struct CBMFileResult {
 
     const char *module_qn;      // module qualified name
     const char *namespace_name; // declared namespace (C#), NULL if none
+    const char *cs_facts;       // C#: what the file declares, for cbm_cs_build_world; else NULL
     /* C and C++: the repository files the preprocessed pass's #include
      * lookup read (repository-relative, sorted, NULL-terminated; NULL if none).
      * The file's graph depends on their bytes as well as its own, so an
@@ -559,6 +560,7 @@ typedef struct {
     const char *root;
     bool (*is_indexed)(const void *userdata, const char *rel_path);
     const void *userdata;
+    bool resolve_later; /* C#: the caller resolves the calls against the whole project */
 } CBMIncludeScope;
 
 /* cbm_extract_file with `include_scope`: where quoted #include names resolve

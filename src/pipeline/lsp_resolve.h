@@ -21,6 +21,7 @@
 #define CBM_PIPELINE_LSP_RESOLVE_H
 
 #include "cbm.h"
+#include "lsp/rust_names.h"
 #include "callable_sig.h"        /* cbm_qn_callable_base_len — leaf splitters skip the suffix */
 #include "foundation/mem_core.h" /* field-owner index storage */
 #include "graph_buffer/graph_buffer.h"
@@ -246,9 +247,80 @@ extern _Atomic uint64_t g_lsp_scan_rows; /* defined in pass_parallel.c */
 
 /* Can this row answer a call at all: an invocation row with both names, at or
  * above the confidence floor. */
+static inline bool cbm_pipeline_row_confident(const CBMResolvedCall *rc) {
+    /* What C# calls in a library has no node, whatever node has such a name. */
+    if (rc->strategy && strcmp(rc->strategy, "cs_external") == 0) {
+        return false;
+    }
+    /* An engine's own guess by name stands: it is an edge, marked uncertain. */
+    return !(rc->confidence < CBM_LSP_CONFIDENCE_FLOOR) ||
+           (rc->confidence > 0.0f && rc->strategy &&
+            (strcmp(rc->strategy, "unique_name") == 0 || strcmp(rc->strategy, "field_type_hint") == 0));
+}
+
 static inline bool cbm_pipeline_invocation_row(const CBMResolvedCall *rc) {
     return rc->kind == CBM_RESOLVED_INVOCATION && rc->caller_qn && rc->callee_qn &&
-           !(rc->confidence < CBM_LSP_CONFIDENCE_FLOOR);
+           cbm_pipeline_row_confident(rc);
+}
+
+/* The property a CALLS edge carries when only its name speaks for it. */
+#define CBM_CALL_SURE_CONFIDENCE 0.5
+static inline const char *cbm_pipeline_call_mark(double confidence) {
+    return confidence < CBM_CALL_SURE_CONFIDENCE ? ",\"uncertain\":true" : "";
+}
+
+/* Rust: does a target the registry found by its name stand? It never saw the
+ * types, so what it says is a fact only for a path that names the target's own
+ * type or module and for a function of the same file or an import. A method
+ * found by its name alone is a guess, marked by its confidence, and none at
+ * all when std has such a method or several types of the project do. */
+enum { CBM_RUST_GUESS_CANDIDATES = 2 };
+#define CBM_RUST_GUESS_CONFIDENCE 0.40
+static inline bool cbm_pipeline_rust_guess_stands(CBMLanguage lang, const char *callee,
+                                                  const char *target_qn, const char *target_label,
+                                                  cbm_resolution_t *res) {
+    if (lang != CBM_LANG_RUST || !callee || !res->strategy || strncmp(res->strategy, "lsp_", 4) == 0) {
+        return true;
+    }
+    const char *leaf = callee;
+    for (const char *p = callee; *p; p++) {
+        if (*p == '.' || *p == ':') {
+            leaf = p + 1;
+        }
+    }
+    bool path = leaf - callee >= 2 && leaf[-1] == ':';
+    bool exact = strcmp(res->strategy, "same_module") == 0 || strcmp(res->strategy, "import_map") == 0 ||
+                 strcmp(res->strategy, "qualified_suffix") == 0;
+    if (path) {
+        RustPathFit fit = rust_path_fits(callee, target_qn);
+        if (!exact && fit == RUST_PATH_NO) {
+            return false;
+        }
+        exact = exact || fit == RUST_PATH_NAMED || res->candidate_count <= 1;
+    } else if (leaf > callee) {
+        size_t len = strcspn(leaf, "<( ");
+        if (!target_label || strcmp(target_label, "Method") != 0 || rust_common_method(leaf, len) ||
+            (res->candidate_count > CBM_RUST_GUESS_CANDIDATES &&
+             strcmp(res->strategy, "field_type_hint") != 0)) {
+            return false; /* the hint: `node.f()` and a type Node with such a method */
+        }
+        exact = false;
+    } else if (!exact && res->candidate_count > 1) {
+        return false; /* a bare name reaches only what the file declares or imports */
+    }
+    if (!exact && !(res->confidence < CBM_RUST_GUESS_CONFIDENCE)) {
+        res->confidence = CBM_RUST_GUESS_CONFIDENCE;
+    } else if (exact && res->confidence < CBM_LSP_CONFIDENCE_FLOOR) {
+        res->confidence = CBM_LSP_CONFIDENCE_FLOOR;
+    }
+    return true;
+}
+
+/* C#: the engine judges every call by the rules of the language, so a call it
+ * gives no target has none in the project, or its own row says that nobody
+ * knows. The registry, which matches names, is not asked after it. */
+static inline bool cbm_pipeline_engine_decides_calls(CBMLanguage lang) {
+    return lang == CBM_LANG_CSHARP;
 }
 
 /* One more row of the same rank for a best-row choice: the first row stays

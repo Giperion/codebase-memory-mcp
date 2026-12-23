@@ -1,9 +1,10 @@
 /* The C/C++ scanner core. Included by cpp_avx2.c and cpp_sse2.c, which define CPP_SCAN and the instruction set.
  *
  * One pass over the source. At declaration level the text becomes tokens; ';', '{' and '}' end a declaration, which is
- * then taken apart (cpp_declare.h). Everything in brackets is skipped at vector speed and is one token; function
- * bodies are skipped entirely. In every state a '#' at the start of a line is a directive (cpp_directives.h) that may
- * save or replace the state, so the skipping loops keep all they know in state_t and return after a directive. */
+ * then taken apart (cpp_declare.h). Everything in brackets is skipped at vector speed and is one token; so are function
+ * bodies, which are only looked at for classes afterwards (cpp_local.h). In every state a '#' at the start of a line is
+ * a directive (cpp_directives.h) that may save or replace the state, so the skipping loops keep all they know in
+ * state_t and return after a directive. */
 
 #include "lang/cpp_simd.h"
 #include "lang/cpp_state.h"
@@ -1080,6 +1081,8 @@ static void read_all(scanner_t *s) {
     }
 }
 
+#include "lang/cpp_local.h"
+
 /* Drops the symbols of types that never got a name; their members move to the scope around. */
 static void remove_unnamed(cbm_sym_sink_t *sink, uint32_t first) {
     cbm_symbol_t *items = sink->items;
@@ -1181,6 +1184,9 @@ static bool scan_text(scanner_t *s, const char *path, const char *source, size_t
         sink->count = first;
         source = translate_digraphs(s);
         return !source || scan_text(s, path, source, len, sink, recover, true);
+    }
+    if (!s->broken || recover) { /* else it will be read again */
+        read_local_classes(s, first);
     }
     if (s->unnamed) {
         remove_unnamed(sink, first);

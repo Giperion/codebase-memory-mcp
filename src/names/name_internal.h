@@ -15,7 +15,7 @@
 enum {
     /* Raise it with every change of the layout, of the name order, of cbm_name_letters() or of what
      * the scanners report: unchanged files are never scanned again. */
-    NI_VERSION = 6,
+    NI_VERSION = 7,
     NI_MAX_NAME = 4096,
     NI_MAX_DEPTH = 200, /* deeper scopes are attached here: only broken code gets there */
     NI_ALIGN = 64,
@@ -147,6 +147,8 @@ struct cbm_name_index {
     const uint8_t *lines;
     const uint32_t *local_names;
     const ni_link_t *links;
+    struct ni_memory *memory; /* where the data is, if not in the file */
+    long volatile *users;     /* of this data: several of these structures can share it */
 };
 
 /* ---- flags, kind and one mark of a symbol ---- */
@@ -231,6 +233,7 @@ static inline uint32_t ni_name_of_symbol(const cbm_name_index_t *ix, uint32_t sy
     return low;
 }
 
+cbm_name_index_t *ni_open_file(const char *path); /* cbm_name_index_open() without what is in memory */
 uint32_t ni_find_name(const cbm_name_index_t *ix, const char *text, size_t len); /* or word; NI_NO_ID if none */
 int32_t ni_find_file(const cbm_name_index_t *ix, const char *path);
 const char *ni_file_path(const cbm_name_index_t *ix, uint32_t file);
@@ -252,14 +255,34 @@ typedef struct {
     uint64_t size;
     HANDLE file;
     wchar_t *target, *temporary;
+    bool in_memory;
 } ni_output_t;
 bool ni_output_open(ni_output_t *out, const char *path, uint64_t size);
+/* The same for a version that stays in the memory of this process. */
+bool ni_output_open_memory(ni_output_t *out, const char *path, uint64_t size);
 /* The file gets its name at once, and the header its NI_SETTLED later, when everything is on the disk. Closes it in any
  * case. */
 bool ni_output_publish(ni_output_t *out);
+bool ni_output_publish_memory(ni_output_t *out, uint64_t file, uint64_t changed); /* see ni_memory_publish() */
 uint64_t ni_system_start(void); /* for ni_header_t.settled */
 void ni_close_later(cbm_name_index_t *ix); /* a large index takes a while; only for one whose file has been replaced */
 void ni_output_drop(ni_output_t *out);    /* the old file stays; also after ni_output_publish() */
+void ni_run_later(void (*run)(void *context), void *context); /* cbm_name_index_settle() waits for it */
+wchar_t *ni_full_path(const char *path);                      /* free() it */
+
+/* ---- versions that only this process has, see name_memory.c. `path`: ni_full_path() ---- */
+typedef struct ni_memory ni_memory_t;
+uint64_t ni_file_version(const wchar_t *path); /* 0 if there is no file */
+/* Takes over `base` (VirtualAlloc) as the version that stands for the file `path`, which has the version `file`. */
+bool ni_memory_publish(const wchar_t *path, uint64_t file, uint64_t changed, char *base, uint64_t size);
+ni_memory_t *ni_memory_take(const wchar_t *path); /* NULL if there is none */
+const char *ni_memory_base(const ni_memory_t *memory);
+uint64_t ni_memory_file(const ni_memory_t *memory);
+void ni_memory_release(ni_memory_t *memory);
+/* The description of the project that belongs to it, see name_project.c. `path` as for cbm_name_index_open(). */
+bool ni_memory_describe(const char *path, const char *text); /* false if there is no such version */
+/* Returns its version, 0 if there is none. `text`: free() it, or NULL. */
+uint64_t ni_memory_description(const char *path, char **text);
 
 /* ---- the builder ---- */
 

@@ -140,7 +140,367 @@ static const char *gaps(const tree_t *t, ask_t what, cbm_ref_query_t query) {
     return text;
 }
 
+/* ---- expressions that look like declarations ---- */
+
+/* The line of each place where the text has the word. */
+static int find_lines(const char *text, const char *word, int *lines, int most) {
+    int count = 0, line = 1;
+    for (const char *p = text; *p; p++) {
+        line += *p == '\n';
+        if (strncmp(p, word, strlen(word)) == 0 && count < most) {
+            lines[count++] = line;
+        }
+    }
+    return count;
+}
+
+/* Every line with "Probe(" calls it: whatever stands around, the answer has to have it. Asked in the way of a search
+ * for text, because a call that is taken for something else is neither found nor counted as unresolved. */
+static const char probe_cpp[] = "bool Probe(int a = 0);\n"
+                                "extern bool Flag; extern int Mask; bool Check(bool a, bool b = false);\n"
+                                "#define VERIFY(x) if (!(x)) { return; }\n"
+                                "#define MAX_SIZE 4\n"
+                                "struct FTwo { bool A, B; }; struct FBox { explicit FBox(bool); bool Ok; };\n"
+                                "struct FHost { bool bOn; void Run(bool Go, int a, int b, int c); };\n"
+                                "void FHost::Run(bool Go, int a, int b, int c) {\n"
+                                "    if (Go && Probe(1)) { a++; }\n"
+                                "    if (bOn && Probe(1)) { Probe(2); }\n"
+                                "    if (Flag && Probe()) { a++; } else if (Go && Probe(2)) { b++; }\n"
+                                "    while (Go && Probe(1)) { b++; }\n"
+                                "    for (; bOn && Probe(1); Go && Probe(2)) { c++; }\n"
+                                "    for (int i = 0; i < a && Probe(i); i++) { c++; }\n"
+                                "    switch (Mask & Probe(1)) { case 1: Go && Probe(3); break; default: Probe(4); }\n"
+                                "    do { a--; } while (Unknown && Probe(a));\n"
+                                "    Go && Probe(1);\n"
+                                "    bOn && Probe(1);\n"
+                                "    a * Probe(1);\n"
+                                "    Mask & Probe(1);\n"
+                                "    MAX_SIZE && Probe(1);\n"
+                                "    Go = a < b && c > (Probe(1));\n"
+                                "    Check(a < b, c > (Probe(1)));\n"
+                                "    Check(Go && Probe(1), Go & Probe(2));\n"
+                                "    VERIFY(Go && Probe(1));\n"
+                                "    VERIFY(Mask * Probe(1));\n"
+                                "    FTwo Two = {Go && Probe(1), Mask & Probe(2)};\n"
+                                "    FBox Box{Go && Probe(1)};\n"
+                                "    auto Later = [&] { return Go && Probe(1); };\n"
+                                "    auto Now = [&](bool Own) { if (Own && Probe(1)) { Own && Probe(2); } };\n"
+                                "    Go = a ? Go && Probe(1) : Flag && Probe(2);\n"
+                                "    if (int d = a; d && Probe(d)) { d++; }\n"
+                                "    if (bool e = Probe(1)) { e && Probe(2); }\n"
+                                "    (Probe)(1);\n"
+                                "    Go = !Go && Probe(1) || (Go) && Probe(2);\n"
+                                "    if constexpr (sizeof(a) > 2 && Probe(1)) { a++; }\n"
+                                "    if (Go) Go && Probe(1); else Flag && Probe(2);\n"
+                                "Label: Go && Probe(1);\n"
+                                "    return void(Go && Probe(1));\n"
+                                "}\n";
+
+TEST(rules_every_line_with_the_name_is_in_the_answer) {
+    enum { MOST = 100 };
+    tree_t t;
+    int lines[MOST];
+    ASSERT_TRUE(open_source(&t, probe_cpp));
+    int count = find_lines(probe_cpp, "Probe(", lines, MOST);
+    count += find_lines(probe_cpp, "(Probe)(", lines + count, MOST - count);
+    cbm_ref_query_t query = {.name = "Probe", .limit = 1000};
+    cbm_ref_result_t r;
+    ASSERT_TRUE(cbm_refs_callers(t.refs, &query, &r));
+    ASSERT_EQ(r.by_certainty[CBM_REF_UNRESOLVED], 0);
+    ASSERT_EQ(r.total, count - 1);
+    for (int i = 1; i < count; i++) { /* the first one is the declaration */
+        bool found = false;
+        for (int k = 0; k < r.count; k++) {
+            found |= r.hits[k].line == (uint32_t)lines[i];
+        }
+        if (!found) {
+            printf("  line %d is not in the answer\n", lines[i]);
+        }
+        ASSERT_TRUE(found);
+    }
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_what_is_declared_still_counts) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FBox { FBox(int); FBox(FBox &&); operator bool(); int Size(); };\n"
+                                "struct FWide { int Size(); };\n"
+                                "FBox Make(int); int Size(); extern FBox Old;\n"
+                                "void Run(int a) {\n"
+                                "    FBox &&Box(Make(1)); Box.Size();\n"
+                                "    FBox &Ref(Old); Ref.Size();\n"
+                                "    FBox *Ptr(&Old), *More = 0; Ptr->Size(); More->Size();\n"
+                                "    if (FBox Got = Make(2)) { Got.Size(); }\n"
+                                "    if (FBox Two(3); Two) { Two.Size(); }\n"
+                                "    for (FBox It(1); It; ) { It.Size(); }\n"
+                                "    while (FBox Now{a}) { Now.Size(); }\n"
+                                "    switch (a) { case 1: { FBox In(1); In.Size(); } }\n"
+                                "    auto f = [](FWide &Box) { FBox Own(1); Own.Size(); Box.Size(); };\n"
+                                "    try { a++; } catch (FBox &Bad) { Bad.Size(); }\n"
+                                "}\n"));
+    ASSERT_STR_EQ(callers(&t, "FBox::Size"), "5>1, 6>1, 7>1, 7>1, 8>1, 9>1, 10>1, 11>1, 12>1, 13>1, 14>1");
+    ASSERT_STR_EQ(callers(&t, "FWide::Size"), "13>2");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_calls_with_template_arguments) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct UObject { template <class T> bool IsA() const; };\n"
+                                "struct UWorld : UObject {};\n"
+                                "void Run(UObject *o, FMissing *m) {\n"
+                                "    o->IsA<UWorld>();\n"
+                                "    m->IsA<UWorld>();\n"
+                                "    if (m->IsA<UWorld>() && m->IsA < 3) { m->IsA<UWorld>; }\n"
+                                "}\n"));
+    cbm_ref_query_t query = {.name = "UObject::IsA", .limit = 10};
+    cbm_ref_result_t r;
+    ASSERT_STR_EQ(callers(&t, "UObject::IsA"), "4>1, 5?, 6?");
+    ASSERT_TRUE(cbm_refs_callers(t.refs, &query, &r));
+    ASSERT_EQ(r.left_out, 2); /* named without a call */
+    ASSERT_EQ(r.reason_count, 1);
+    ASSERT_STR_EQ(r.reasons[0].text, "a type outside of the index");
+    ASSERT_EQ(r.reasons[0].places, 2);
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
 /* ---- macros ---- */
+
+/* The argument becomes a member of what the macro writes in front of it. */
+TEST(rules_an_argument_behind_a_dot) {
+    static const source_t sources[] = {
+        {"Main.cpp", "#include \"Check.h\"\n"
+                     "bool AreEqual(int, int); bool IsTrue(bool);\n"
+                     "TEST_CLASS(FMyTest) {\n"
+                     "    TEST_METHOD(One) {\n"
+                     "        ASSERT_THAT(AreEqual(1, 2));\n"
+                     "        THROUGH(AreEqual(1, 2));\n"
+                     "        Commands.Do(1).Do(2);\n"
+                     "        PLAIN(AreEqual(1, 2));\n"
+                     "        ASSERT_THAT(IsMissing(1));\n"
+                     "        ASSERT_THAT(IsTrue(AreEqual(1, 2)));\n"
+                     "    }\n"
+                     "};\n"
+                     "void Free() { UNKNOWN_OBJECT(IsTrue(1)); }\n"
+                     "void Name() { NAME_OF(FAsserter, Count); NAME_OF(FAsserter, More); }\n"},
+        {"Check.h", "struct FAsserter { bool AreEqual(int, int); int Count; };\n"
+                    "struct FCommands { FCommands &Do(int); };\n"
+                    "template <class T, class A> struct TTest { A Assert; FCommands Commands; };\n"
+                    "#define TEST_CLASS(Name) struct Name : public TTest<Name, FAsserter>\n"
+                    "#define TEST_METHOD(Name) void Name()\n"
+                    "#define ASSERT_THAT(_a) if (!this->Assert._a) { return; }\n"
+                    "#define THROUGH(_a) ASSERT_THAT(_a)\n"
+                    "#define PLAIN(_a) (void)(_a)\n"
+                    "#define UNKNOWN_OBJECT(_a) Nobody._a\n"
+                    "#define NAME_OF(C, M) ((void)sizeof(((C *)0)->M), #M)\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 2));
+    ASSERT_STR_EQ(callers(&t, "FAsserter::AreEqual"), "5>Check.h:1, 6>Check.h:1");
+    ASSERT_STR_EQ(callers(&t, "AreEqual"), "5>Check.h:1, 6>Check.h:1, 8>2, 10>2");
+    ASSERT_STR_EQ(callers(&t, "IsTrue"), "10?, 13?"); /* not the free function, though that one is visible */
+    ASSERT_STR_EQ(callers(&t, "FCommands::Do"), "7>Check.h:2, 7>Check.h:2");
+    ASSERT_STR_EQ(uses(&t, "FAsserter::Count"), "value 14>Check.h:1");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_a_macro_counts_only_where_it_is_defined) {
+    static const source_t sources[] = {
+        {"Main.cpp", "#include \"Platform.h\"\n"
+                     "TCHAR Letter; bool Run(int *p) { check(p); return p == nullptr; }\n"},
+        {"Platform.h", "typedef wchar_t TCHAR;\n"
+                       "#include \"Hide.h\"\n"},
+        {"Hide.h", "#define IS_UTF8 0\n"
+                   "#if IS_UTF8\n"
+                   "#define TCHAR SYSTEM_TCHAR\n"
+                   "#endif\n"},
+        {"Engine/Source/Runtime/Core/Public/Misc/Assert.h", "#define check(x) if (!(x)) { __debugbreak(); }\n"},
+        {"ThirdParty/Parser.cpp", "struct FParser { bool check(int); bool Go() { return check(1); } };\n"
+                                  "template <class T> struct TList {}; namespace check { struct FOne {}; }\n"
+                                  "TList<check::FOne> List;\n"},
+        {"ThirdParty/Old.h", "#define nullptr 0\n#define bool int\n"},
+        {"Lonely.cpp", "int B = LIMIT;\n"},
+        {"Limit.h", "#define LIMIT 1\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 8));
+    ASSERT_STR_EQ(uses(&t, "TCHAR"), "type 2>Platform.h:1");
+    ASSERT_STR_EQ(callers(&t, "check"), "macro 2>Engine/Source/Runtime/Core/Public/Misc/Assert.h:1, "
+                                        "ThirdParty/Parser.cpp:1>ThirdParty/Parser.cpp:1");
+    ASSERT_STR_EQ(uses(&t, "check::FOne"), "type ThirdParty/Parser.cpp:3>ThirdParty/Parser.cpp:2");
+    ASSERT_STR_EQ(uses(&t, "nullptr"), "");
+    ASSERT_STR_EQ(uses(&t, "bool"), "");
+    ASSERT_NOT_NULL(strstr(gaps(&t, cbm_refs_uses, (cbm_ref_query_t){.name = "bool"}), "the language has a word"));
+    cbm_ref_query_t query = {.name = "LIMIT", .limit = 10};
+    cbm_ref_result_t r;
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r)); /* no #include leads to it */
+    ASSERT_EQ(r.count, 1);
+    ASSERT_TRUE(r.hits[0].likely);
+    ASSERT_EQ(r.likely, 1);
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- several symbols of one name ---- */
+
+TEST(rules_each_definition_is_a_symbol_of_its_own) {
+    static const source_t sources[] = {{"Main.cpp", "#include \"Platform.h\"\n#include \"Hash.h\"\n"
+                                                    "int32 A; int32 B; unsigned C = GetHash(A) + GetHash(1.5f);\n"
+                                                    "struct FKey; void Use(FKey *k);\n"},
+                                       {"Platform.h", "typedef int int32;\nstruct FKey { int32 Id; };\n"},
+                                       {"Lib/Types.h", "typedef long int32;\ntypedef void *FKey;\n"},
+                                       {"Lib/Lib.cpp", "#include \"Types.h\"\nint32 D; FKey E;\n"},
+                                       {"Hash.h", "unsigned GetHash(int);\nunsigned GetHash(float);\n"},
+                                       {"Hash.cpp", "#include \"Hash.h\"\nunsigned GetHash(int Value) { return 1; }\n"},
+                                       {"Name.h", "struct FName {};\nunsigned GetHash(const FName &Name);\n"},
+                                       {"Name.cpp", "#include \"Name.h\"\n#include \"Hash.h\"\n"
+                                                    "unsigned GetHash(const FName &) { return GetHash(1); }\n"
+                                                    "unsigned F(FName a) { return GetHash(a); }\n"}};
+    tree_t t;
+    cbm_ref_query_t query = {.name = "int32", .limit = 100};
+    cbm_ref_result_t r;
+    ASSERT_TRUE(open_sources(&t, sources, 8));
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.target_count, 2);
+    ASSERT_STR_EQ(r.targets[0].symbol.path, "Lib/Types.h");
+    ASSERT_EQ(r.targets[0].places, 1);
+    ASSERT_STR_EQ(r.targets[1].symbol.path, "Platform.h");
+    ASSERT_EQ(r.targets[1].places, 3);
+    for (int i = 0; i < r.count; i++) { /* the declaration that is shown is the one that is meant */
+        ASSERT_STR_EQ(r.hits[i].to->path, r.targets[r.hits[i].target].symbol.path);
+    }
+    cbm_ref_result_free(&r);
+    query.only_target = 2;
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.target_count, 1);
+    ASSERT_EQ(r.total, 3);
+    ASSERT_EQ(r.other, 3); /* two of them are the declarations */
+    cbm_ref_result_free(&r);
+    query.only_target = 0;
+    query.declared_in = "Platform.h";
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.target_count, 1);
+    ASSERT_EQ(r.total, 3);
+    cbm_ref_result_free(&r);
+    /* A forward declaration belongs to the definition that its file means. */
+    ASSERT_STR_EQ(targets(&t, "FKey"), "FKey Lib/Types.h:2, FKey Platform.h:2");
+    ASSERT_STR_EQ(uses(&t, "FKey"), "type Lib/Lib.cpp:2>Lib/Types.h:2, type 4>Platform.h:2");
+    /* Overloads of one header, with their definitions; those of another header are another symbol. */
+    query = (cbm_ref_query_t){.name = "GetHash", .limit = 100};
+    ASSERT_TRUE(cbm_refs_callers(t.refs, &query, &r));
+    ASSERT_EQ(r.target_count, 2);
+    ASSERT_EQ(r.targets[0].places, 3);
+    ASSERT_EQ(r.targets[0].declarations, 3);
+    ASSERT_EQ(r.targets[1].places, 1);
+    ASSERT_EQ(r.targets[1].declarations, 2);
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
+/* Two programs have an FString; that of the engine has its name from a macro. */
+TEST(rules_constructors_of_the_class_that_is_visible) {
+    static const source_t sources[] = {{"Main.cpp", "#include \"Wide.h\"\n"
+                                                    "void A() { FString(1); FString b(2); new FString(3); }\n"},
+                                       {"Wide.h", "#define STRING_CLASS FString\n"
+                                                  "#include \"Text.inl\"\n"
+                                                  "#undef STRING_CLASS\n"},
+                                       {"Text.inl", "class STRING_CLASS {\n"
+                                                    "public:\n"
+                                                    "    STRING_CLASS(int a);\n"
+                                                    "};\n"},
+                                       {"Tool/Tool.cpp", "struct FString { FString(int); };\n"
+                                                         "void B() { FString(4); }\n"},
+                                       {"Copy/Copy.h", "struct FString { FString(int); FString(); };\n"},
+                                       {"Optional.h", "template <class T> struct TOptional { TOptional(); };\n"},
+                                       {"Special.h",
+                                        "#include \"Optional.h\"\n"
+                                        "template <class T> struct TBox {};\n"
+                                        "template <class T> struct TOptional<TBox<T>> { TOptional(); };\n"
+                                        "void C() { TOptional<int>(); TOptional<int> a; TOptional<TBox<int>>(); }\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 7));
+    ASSERT_STR_EQ(callers(&t, "FString::FString"),
+                  "construct 2>Text.inl:3, construct 2>Text.inl:3, construct 2>Text.inl:3, "
+                  "construct Tool/Tool.cpp:2>Tool/Tool.cpp:1");
+    cbm_ref_query_t query = {.name = "FString::FString", .declared_in = "Tool/"};
+    ASSERT_STR_EQ(ask_with(&t, cbm_refs_callers, query), "construct Tool/Tool.cpp:2>Tool/Tool.cpp:1");
+    ASSERT_STR_EQ(callers(&t, "TOptional::TOptional"), "construct Special.h:4>Optional.h:1, "
+                                                       "construct Special.h:4>Optional.h:1, "
+                                                       "construct Special.h:4>Special.h:3");
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- limits ---- */
+
+/* The time, the memory and the wish to stop are looked at between places, not only between files. */
+TEST(rules_limits_within_one_file) {
+    enum { CALLS = 40000, LINE = 32 };
+    char *text = malloc((size_t)CALLS * LINE + CBM_SZ_1K);
+    ASSERT_NOT_NULL(text);
+    size_t len =
+        (size_t)sprintf(text, "struct V { bool operator==(V) const; int f(int); }; V Make(int);\nvoid Run(V a) {\n");
+    for (int i = 0; i < CALLS; i++) {
+        len += (size_t)sprintf(text + len, "a.f(%d); a == Make(%d);\n", i, i);
+    }
+    snprintf(text + len, CBM_SZ_1K, "}\n");
+    static const char *const names[] = {"V::f", "V::operator=="};
+    static const char *const reasons[] = {"stopped before the end: it took too much memory",
+                                          "stopped before the end: the time is up", ""};
+    volatile long cancelled = 1;
+    for (int n = 0; n < 2; n++) { /* each with new threads, that have no memory yet */
+        tree_t t;
+        ASSERT_TRUE(open_source(&t, text));
+        for (int k = 0; k < 4; k++) { /* memory, time, cancelled, no limit */
+            cbm_ref_query_t query = {.name = names[n],
+                                     .limit = 1,
+                                     .memory_limit_mb = k == 0 ? -1 : 0,
+                                     .time_limit_ms = k == 1,
+                                     .cancelled = k == 2 ? &cancelled : NULL};
+            cbm_ref_result_t r;
+            ASSERT_TRUE(cbm_refs_callers(t.refs, &query, &r));
+            if (k < 3) {
+                ASSERT_LT(r.total, CALLS);
+                ASSERT_TRUE(r.incomplete);
+                ASSERT_NOT_NULL(strstr(r.incomplete_reason, reasons[k > 1 ? 1 : k]));
+            } else { /* what was cut short before does no harm */
+                ASSERT_EQ(r.total, CALLS);
+            }
+            cbm_ref_result_free(&r);
+        }
+        close_tree(&t);
+    }
+    free(text);
+    PASS();
+}
+
+/* An operator after another question gives what it gives alone. */
+TEST(rules_an_answer_does_not_depend_on_the_one_before) {
+    static const char text[] =
+        "struct A { int Get(); int Get(int) const; int &operator[](int); int &operator[](char) const; };\n"
+        "struct B { A x; A &Pick(); const A &Pick(int); };\n"
+        "void Run(B b, const B &c) { b.Pick()[1]; b.Pick(1)['a']; c.x['b']; b.x[2]; b.Pick(1).Get(3); }\n";
+    static const char *const names[] = {"A::operator[]", "B::Pick", "A::Get", "A::operator[]", "A::Get"};
+    char first[CBM_SZ_1K];
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, text));
+    snprintf(first, sizeof(first), "%s", callers(&t, "A::operator[]"));
+    ASSERT_STR_EQ(first, "3>1, 3>1, 3>1, 3>1");
+    ASSERT_STR_EQ(callers(&t, "B::Pick"), "3>2, 3>2, 3>2");
+    for (int i = 0; i < 5; i++) {
+        callers(&t, names[i]);
+    }
+    ASSERT_STR_EQ(callers(&t, "A::operator[]"), first);
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- macros by their includes ---- */
 
 TEST(rules_a_macro_is_the_one_of_the_includes) {
     static const source_t sources[] = {{"Main.cpp", "#include \"Near.h\"\n"
@@ -330,6 +690,72 @@ TEST(rules_calls_of_operators) {
 }
 
 /* Of a function they are counted, and listed on demand. */
+/* Signs that look like one of these operators, but belong to a declaration or to the language itself. */
+TEST(rules_signs_that_call_nothing) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct V { V() = default; V(const V &) = delete; V &operator=(const V &);\n"
+                                "    virtual V Get() = 0; };\n"
+                                "template <typename L, typename R> bool operator==(const L &, const R &);\n"
+                                "template <typename L, typename R> bool operator>(const L &, const R &);\n"
+                                "template <typename T> void Pass(T Value);\n"
+                                "enum class EA { Type, B }; namespace NA { enum Type { X }; } namespace NB { enum Type { Y }; }\n"
+                                "V operator|(NA::Type, NA::Type);\n"
+                                "struct W {};\n"
+                                "void Run(V &v, EA a, NA::Type x, NB::Type y, W w, int n, W *p) {\n"
+                                "    v = v; bool b = a == EA::B; b = n > 1; b = p == nullptr;\n"
+                                "    x | x;\n"
+                                "    y | y;\n"
+                                "    b = w == w;\n"
+                                "    b = w > n;\n"
+                                "}\n"));
+    ASSERT_STR_EQ(callers(&t, "V::operator="), "10>1");
+    ASSERT_STR_EQ(callers(&t, "operator=="), "13>3");
+    ASSERT_STR_EQ(callers(&t, "operator>"), "14>4");
+    ASSERT_STR_EQ(callers(&t, "operator|"), "11>7");
+    close_tree(&t);
+    PASS();
+}
+
+/* A header of ours can have the name of one of the system: a library that includes that one gets nothing from us. */
+TEST(rules_headers_of_the_system) {
+    tree_t t;
+    source_t sources[] = {{"Main.cpp", "#include \"Regex.h\"\nvoid Run() { check(1); }\n"},
+                          {"Engine/Source/Runtime/Core/Public/Regex.h", "#define check(expr) { (expr); }\n"},
+                          {"ThirdParty/lib/own.cpp", "#include <regex.h>\nvoid Own() { check(1); }\n"},
+                          {"ThirdParty/lib/ours.cpp", "#include \"Regex.h\"\nvoid Ours() { check(1); }\n"}};
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    cbm_ref_query_t query = {.name = "check", .limit = 100};
+    cbm_ref_result_t r;
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    int exact = 0;
+    for (int i = 0; i < r.count; i++) {
+        bool sure = r.hits[i].certainty == CBM_REF_EXACT && !r.hits[i].likely;
+        ASSERT_FALSE(sure && strstr(r.hits[i].path, "own.cpp"));
+        exact += sure;
+    }
+    ASSERT_EQ(exact, 2);
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
+/* '(' behind the name of a function is the usual call, and nothing that has to be reported. */
+TEST(rules_calls_of_objects) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct F { int operator()(int) const; };\n"
+                                "struct A { F Go; }; struct B { int Go(int); }; int Plain(int);\n"
+                                "void Run(A a, B b, F f) {\n"
+                                "    a.Go(1);\n"
+                                "    b.Go(1);\n"
+                                "    f(Plain(1));\n"
+                                "    F Plain; Plain(1);\n"
+                                "}\n"));
+    ASSERT_STR_EQ(callers(&t, "F::operator()"), "4>1, 6>1, 7>1");
+    ASSERT_NULL(strstr(gaps(&t, cbm_refs_callers, (cbm_ref_query_t){.name = "F::operator()"}), "unknown type"));
+    close_tree(&t);
+    PASS();
+}
+
 TEST(rules_operators_among_the_callees) {
     tree_t t;
     ASSERT_TRUE(open_source(&t, "struct V { bool operator==(const V &) const; };\n"
@@ -775,6 +1201,62 @@ TEST(rules_friends_are_found_by_the_class) {
     PASS();
 }
 
+/* "if consteval { }" is a block; and macros that lead to each other come to an end. */
+TEST(rules_consteval_and_macros_in_a_circle) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct A { int f(); };\n"
+                                "#define ONE(X) TWO(X) TWO(X) TWO(X) TWO(X)\n"
+                                "#define TWO(X) ONE(X) ONE(X) ONE(X) ONE(X) X\n"
+                                "void Run() {\n"
+                                "  if consteval { A Local; Local.f(); }\n"
+                                "  A Other;\n"
+                                "  ONE(Other.f());\n"
+                                "}\n"));
+    ASSERT_STR_EQ(callers(&t, "A::f"), "5>1, 7>1");
+    close_tree(&t);
+    PASS();
+}
+
+/* Their members, bases and overrides; a class of the same name elsewhere is another one. */
+TEST(rules_classes_inside_functions) {
+    static const source_t sources[] = {{"Main.cpp", "struct IVisitor { virtual bool Visit(int); };\n"
+                                                    "void Walk(IVisitor &);\n"
+                                                    "void First() {\n"
+                                                    "  struct FFind : IVisitor {\n"
+                                                    "    int Count = 0;\n"
+                                                    "    FFind(int);\n"
+                                                    "    bool Visit(int A) override { Count++; return Help(A); }\n"
+                                                    "    bool Help(int);\n"
+                                                    "  };\n"
+                                                    "  FFind Find(1);\n"
+                                                    "  Walk(Find);\n"
+                                                    "  Find.Help(Find.Count);\n"
+                                                    "}\n"
+                                                    "void Second() {\n"
+                                                    "  class FFind { public: bool Help(int); };\n"
+                                                    "  FFind Other; Other.Help(2);\n"
+                                                    "}\n"},
+                                       {"Far.cpp", "struct FFind { bool Help(int); };\n"
+                                                   "void Third(FFind &F) { F.Help(3); }\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 2));
+    ASSERT_STR_EQ(callers(&t, "First::FFind::Help"), "7>8, 12>8");
+    ASSERT_STR_EQ(callers(&t, "Second::FFind::Help"), "16>15");
+    ASSERT_STR_EQ(callers(&t, "FFind::Help"), "Far.cpp:2>Far.cpp:1, 7>8, 12>8, 16>15");
+    ASSERT_STR_EQ(uses(&t, "First::FFind::Count"), "value 7>5, value 12>5");
+    ASSERT_STR_EQ(uses(&t, "First::FFind"), "type 10>4");
+    ASSERT_STR_EQ(uses(&t, "Second::FFind"), "type 16>15");
+    ASSERT_STR_EQ(overriders(&t, "IVisitor::Visit"), "7");
+    ASSERT_STR_EQ(callers(&t, "Walk"), "11>2");
+    cbm_ref_query_t query = {.name = "Walk", .limit = 10};
+    cbm_ref_result_t r;
+    ASSERT_TRUE(cbm_refs_callers(t.refs, &query, &r));
+    ASSERT_STR_EQ(r.hits[0].around->name, "First"); /* behind the class it is the function again */
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
 /* Two files with a static function of one name, and a header with an overload that the caller does not include. */
 TEST(rules_chains_leave_out_what_only_shares_the_name) {
     static const source_t sources[] = {{"Main.cpp", "#include \"Cast.h\"\n"
@@ -808,6 +1290,15 @@ TEST(rules_chains_leave_out_what_only_shares_the_name) {
 }
 
 SUITE(refs_rules) {
+    RUN_TEST(rules_every_line_with_the_name_is_in_the_answer);
+    RUN_TEST(rules_what_is_declared_still_counts);
+    RUN_TEST(rules_calls_with_template_arguments);
+    RUN_TEST(rules_an_argument_behind_a_dot);
+    RUN_TEST(rules_a_macro_counts_only_where_it_is_defined);
+    RUN_TEST(rules_each_definition_is_a_symbol_of_its_own);
+    RUN_TEST(rules_constructors_of_the_class_that_is_visible);
+    RUN_TEST(rules_limits_within_one_file);
+    RUN_TEST(rules_an_answer_does_not_depend_on_the_one_before);
     RUN_TEST(rules_a_macro_is_the_one_of_the_includes);
     RUN_TEST(rules_a_default_and_a_dead_branch_give_way);
     RUN_TEST(rules_a_macro_and_a_function_of_one_name);
@@ -817,6 +1308,9 @@ SUITE(refs_rules) {
     RUN_TEST(rules_overrides_of_destructors_and_overloads);
     RUN_TEST(rules_overrides_through_templates_and_aliases);
     RUN_TEST(rules_calls_of_operators);
+    RUN_TEST(rules_signs_that_call_nothing);
+    RUN_TEST(rules_headers_of_the_system);
+    RUN_TEST(rules_calls_of_objects);
     RUN_TEST(rules_operators_among_the_callees);
     RUN_TEST(rules_operators_in_chains);
     RUN_TEST(rules_operators_need_the_source);
@@ -837,5 +1331,7 @@ SUITE(refs_rules) {
     RUN_TEST(rules_one_name_in_several_programs);
     RUN_TEST(rules_writes_of_a_value);
     RUN_TEST(rules_friends_are_found_by_the_class);
+    RUN_TEST(rules_classes_inside_functions);
+    RUN_TEST(rules_consteval_and_macros_in_a_circle);
     RUN_TEST(rules_chains_leave_out_what_only_shares_the_name);
 }

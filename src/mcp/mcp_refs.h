@@ -14,11 +14,16 @@ typedef struct {
     relation_t relation;
     int depth, limit, offset;
     bool code, unresolved, json;
-    bool writes; /* R_USES, but only those that write the value */
+    bool writes;               /* R_USES, but only those that write the value */
+    relation_t asked_relation; /* `relation` may change with the kind of the symbol */
+    uint64_t deadline;         /* GetTickCount64(), for all questions together */
     cbm_ref_query_t query;
     char *name, *path, *kind;                  /* the arguments */
     char *full_name, *bare_name, *declared_in; /* of the symbol that was taken; the query points to them */
-    bool picked; /* the query still means several symbols: only the one called full_name is wanted */
+    bool by_file;  /* others have the same full name: the answer is about the one that is declared there */
+    uint32_t line; /* where it was asked for; 0 = by name */
+    bool chosen;   /* among several: remember it for the next pages */
+    char *place;   /* path:line to show for it, if that is known */
     yyjson_mut_doc *doc;
     yyjson_mut_val *root;
     cbm_sb_t list; /* what follows the head in a text */

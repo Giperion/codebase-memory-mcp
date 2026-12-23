@@ -17,10 +17,9 @@
 // constructors and conversions that nobody wrote, are counted in their own rows, marked with "~". The target is
 //   right      the declaration, the definition, or another declaration with the same parameters
 //   overload   the same name in the same class or namespace, other parameters; the class instead of a constructor or
-//   the
-//              other way round; a forward declaration instead of the type
+//              the other way round; a forward declaration instead of the type
 //   relative   a method that the right one overrides, or that overrides it
-//   wrong      something else
+//   wrong      something else, as a class of the same name in another program
 //   none       the tool names no target
 // Targets outside of the source tree (system headers, generated code) and functions declared by a macro are not judged,
 // and neither are calls in templates that libclang cannot resolve; those with candidates want one of that name.
@@ -94,6 +93,7 @@ class References {
 
     void learn(const CallFile &r);
     bool is_other_one(const Symbol &s, const std::vector<Place> &good, const NamedSymbol &there);
+    bool is_other_class(const Symbol &s, const std::vector<Place> &good, const NamedSymbol &there);
     bool has_macro_name(const std::vector<Place> &type);
     bool is_related(const Symbol &s, const Place &given, const Place &named) const;
     static bool reaches(const Relation &map, const std::string &from, const std::string &to, int depth = 0);

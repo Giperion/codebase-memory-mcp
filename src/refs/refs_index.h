@@ -104,6 +104,12 @@ struct RefIndex {
         int32_t file = ni_find_file(index, path);
         return file < 0 ? uint32_t(NONE) : uint32_t(file);
     }
+    // IMPLEMENT_SIMPLE_AUTOMATION_TEST(FName, ...); "TEST_CLASS(FName, ...) { ... };", but no "TEST(...) { statements
+    // }"
+    bool is_test_class(const ni_decl_t &s) const;
+    bool is_class(const ni_decl_t &s) const {
+        return (s.kind >= CBM_SYM_CLASS && s.kind <= CBM_SYM_INTERFACE) || is_test_class(s);
+    }
     uint32_t line_of(uint32_t file, uint32_t token) const;
     std::string scope_text(uint32_t scope) const;
     std::string full_name(uint32_t symbol) const;
@@ -120,9 +126,6 @@ inline bool is_class_kind(uint8_t kind) {
 }
 inline bool is_function_kind(uint8_t kind) {
     return kind == CBM_SYM_FUNCTION || kind == CBM_SYM_METHOD || kind == CBM_SYM_TEST;
-}
-inline bool is_test_class(const ni_decl_t &s) { // IMPLEMENT_SIMPLE_AUTOMATION_TEST(FName, ...)
-    return s.kind == CBM_SYM_TEST && s.body_token == NONE;
 }
 inline bool is_value_kind(uint8_t kind) {
     return kind == CBM_SYM_FIELD || kind == CBM_SYM_VARIABLE || kind == CBM_SYM_ENUM_MEMBER;

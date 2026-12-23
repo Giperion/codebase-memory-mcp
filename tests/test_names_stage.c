@@ -12,6 +12,7 @@
 #include "mcp/index_supervisor.h"
 #include "mcp/mcp.h"
 #include "names/name_index.h"
+#include "names/name_internal.h"
 #include "names/name_project.h"
 #include "names/name_source.h"
 #include "names/name_stage.h"
@@ -631,6 +632,251 @@ TEST(names_stage_keeps_the_old_index_when_cancelled) {
     PASS();
 }
 
+/* ---- a version that stays in memory ---- */
+
+static bool run_in_memory(const fixture_t *fx, cbm_name_report_t *report) {
+    cbm_name_stage_opts_t opts = {
+        .root = fx->root, .index_path = fx->index, .reuse = true, .threads = 4, .in_memory = true};
+    return cbm_name_stage_run(&opts, report);
+}
+
+/* Big enough that a few small files are few. */
+static void put_ballast(const fixture_t *fx) {
+    enum { FILES = 40, LINES = 400 };
+    char *text = malloc(LINES * 80), path[64];
+    for (int f = 0; f < FILES; f++) {
+        size_t used = 0;
+        for (int i = 0; i < LINES; i++) {
+            used += (size_t)snprintf(text + used, 80, "int Ballast_%d_%d(int a) { return a + %d; }\n", f, i, i);
+        }
+        snprintf(path, sizeof(path), "Source/Big/Ballast%d.cpp", f);
+        put(fx, path, text);
+    }
+    free(text);
+}
+
+/* Do both say the same, byte for byte? Only the head of a file has checksums. */
+static bool same_index(const cbm_name_index_t *a, const cbm_name_index_t *b) {
+    ni_header_t x = *a->head, y = *b->head;
+    x.checksum = x.body = x.settled = y.checksum = y.body = y.settled = 0;
+    return memcmp(&x, &y, sizeof(x)) == 0 &&
+           memcmp(a->head + 1, b->head + 1, (size_t)x.file_size - sizeof(x)) == 0;
+}
+
+TEST(names_version_in_memory_equals_a_fresh_index) {
+    enum { ROUNDS = 12 };
+    fixture_t fx, other;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    put_ballast(&fx);
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    uint64_t file = cbm_name_index_file_version(fx.index), before = 0, memory = cbm_name_index_memory();
+    ASSERT_EQ(cbm_name_index_version(fx.index), file);
+    other = fx;
+    snprintf(other.index, sizeof(other.index), "%s.fresh", fx.index);
+    for (int i = 0; i < ROUNDS; i++) {
+        char name[64], text[256], gone[CBM_SZ_2K];
+        snprintf(name, sizeof(name), "Source/Edit%d.cpp", i % 5);
+        snprintf(text, sizeof(text), "#include \"World.h\"\nstruct FEdit%d { int Round; };\nint Run%d() { return Helper(); }\n",
+                 i % 3, i);
+        put(&fx, name, text);
+        if (i % 4 == 3) {
+            snprintf(gone, sizeof(gone), "%s/Source/Edit%d.cpp", fx.root, (i + 2) % 5);
+            (void)cbm_unlink(gone);
+        }
+        ASSERT_TRUE(run_in_memory(&fx, &r));
+        ASSERT_TRUE(r.replaced);
+        ASSERT_EQ(r.scanned, 1);
+        cbm_name_report_free(&r);
+        ASSERT_EQ(cbm_name_index_file_version(fx.index), file); /* nothing was written */
+        ASSERT_NEQ(cbm_name_index_version(fx.index), before);
+        before = cbm_name_index_version(fx.index);
+        ASSERT_NEQ(before, file);
+        ASSERT_TRUE(run_stage(&other, false, &r));
+        cbm_name_report_free(&r);
+        cbm_name_index_t *mine = cbm_name_index_open(fx.index), *fresh = cbm_name_index_open(other.index);
+        ASSERT_NOT_NULL(mine);
+        ASSERT_NOT_NULL(fresh);
+        ASSERT_TRUE(cbm_name_index_verify(mine));
+        ASSERT_GT(cbm_name_index_changed(mine), 0);
+        ASSERT_TRUE(same_index(mine, fresh));
+        cbm_name_index_close(mine);
+        cbm_name_index_close(fresh);
+        snprintf(name, sizeof(name), "Run%d", i);
+        char at[CBM_SZ_1K];
+        snprintf(at, sizeof(at), "%s", find(&other, name));
+        ASSERT_STR_EQ(find(&fx, name), at);
+    }
+    ASSERT_TRUE(run_in_memory(&fx, &r)); /* nothing to do */
+    ASSERT_FALSE(r.replaced);
+    cbm_name_report_free(&r);
+    ASSERT_EQ(cbm_name_index_version(fx.index), before);
+    ASSERT_GT(cbm_name_index_memory(), memory);
+    cbm_name_index_forget(fx.index);
+    cbm_name_index_settle();
+    ASSERT_EQ(cbm_name_index_memory(), memory);
+    ASSERT_EQ(cbm_name_index_version(fx.index), file);
+    ASSERT_STR_EQ(find(&fx, "FEdit0"), "");
+    close_fixture(&fx);
+    PASS();
+}
+
+TEST(names_version_in_memory_and_other_writers) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    put(&fx, "Source/New.cpp", "int Brand() { return 1; }\n");
+    ASSERT_FALSE(run_in_memory(&fx, &r)); /* there is no file yet */
+    ASSERT_TRUE(r.too_much);
+    cbm_name_report_free(&r);
+    put_ballast(&fx);
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    /* A file that was settled is still the same version: other processes must not take it for a new one. */
+    uint64_t file = cbm_name_index_file_version(fx.index);
+    cbm_name_index_settle();
+    ASSERT_EQ(cbm_name_index_file_version(fx.index), file);
+
+    put(&fx, "Source/New.cpp", "int Second() { return 1; }\n");
+    ASSERT_TRUE(run_in_memory(&fx, &r));
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "Second"), "Source/New.cpp:1");
+    /* Somebody replaces the file, here with what it was: that says nothing about which one is newer, so the version in
+     * memory stays until the sources have been asked. */
+    size_t size = 0;
+    char *bytes = ni_read_file(fx.index, &size);
+    ASSERT_NOT_NULL(bytes);
+    ASSERT_TRUE(ni_publish(fx.index, bytes, size)); /* as another process does it */
+    free(bytes);
+    ASSERT_STR_EQ(find(&fx, "Second"), "Source/New.cpp:1");
+    /* An open index keeps what it sees, and can be opened again. */
+    cbm_name_index_t *open = cbm_name_index_open(fx.index);
+    ASSERT_TRUE(run_in_memory(&fx, &r));
+    ASSERT_TRUE(r.replaced);
+    ASSERT_EQ(r.scanned, 1); /* the file had not seen it */
+    cbm_name_report_free(&r);
+    cbm_name_index_pin(open);
+    cbm_name_index_t *again = cbm_name_index_open(fx.index);
+    cbm_name_index_pin(NULL);
+    cbm_name_index_close(open);
+    ASSERT_GT(cbm_name_index_file_count(again), 40);
+    ASSERT_GT(cbm_name_index_changed(again), 0);
+    cbm_name_index_close(again);
+    /* This time the file is as new as the sources: nothing is left in memory. */
+    cbm_name_stage_opts_t apart = {.root = fx.root, .index_path = TH_PATH(fx.base, "apart.names")};
+    ASSERT_TRUE(cbm_name_stage_run(&apart, &r));
+    cbm_name_report_free(&r);
+    bytes = ni_read_file(TH_PATH(fx.base, "apart.names"), &size);
+    ASSERT_NOT_NULL(bytes);
+    ASSERT_TRUE(ni_publish(fx.index, bytes, size));
+    free(bytes);
+    ASSERT_TRUE(run_in_memory(&fx, &r));
+    ASSERT_FALSE(r.replaced);
+    cbm_name_report_free(&r);
+    ASSERT_EQ(cbm_name_index_version(fx.index), cbm_name_index_file_version(fx.index));
+    ASSERT_STR_EQ(find(&fx, "Second"), "Source/New.cpp:1");
+
+    /* Many edits, or a large part of the tree gone: then the file has to be written. */
+    int edits = 0;
+    char text[4096];
+    memset(text, ' ', sizeof(text));
+    for (bool few = true; few && edits < 100; edits++) {
+        snprintf(text, sizeof(text), "int Edit%d();", edits);
+        text[strlen(text)] = '\n';
+        text[sizeof(text) - 1] = '\0';
+        put(&fx, "Source/New.cpp", text);
+        few = run_in_memory(&fx, &r);
+        ASSERT_EQ(few, !r.too_much);
+        cbm_name_report_free(&r);
+    }
+    ASSERT_GT(edits, 2);
+    ASSERT_LT(edits, 20);
+    ASSERT_TRUE(run_stage(&fx, true, &r)); /* this one takes over what is in memory */
+    ASSERT_EQ(r.scanned, 1);
+    cbm_name_report_free(&r);
+    ASSERT_EQ(cbm_name_index_version(fx.index), cbm_name_index_file_version(fx.index));
+    ASSERT_TRUE(is_like_a_fresh_one(&fx));
+    char folder[CBM_SZ_2K];
+    snprintf(folder, sizeof(folder), "%s/Source/Big", fx.root);
+    ASSERT_EQ(th_rmtree(folder), 0);
+    ASSERT_FALSE(run_in_memory(&fx, &r));
+    ASSERT_TRUE(r.too_much);
+    cbm_name_report_free(&r);
+    close_fixture(&fx);
+    PASS();
+}
+
+/* ---- what cannot be read at the moment ---- */
+
+/* Nobody else can read it until the handle is closed. */
+static HANDLE keep_for_itself(const fixture_t *fx, const char *path) {
+    char full[CBM_SZ_2K];
+    snprintf(full, sizeof(full), "%s/%s", fx->root, path);
+    wchar_t *wide = cbm_path_to_wide(full);
+    HANDLE file = CreateFileW(wide, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wide);
+    return file;
+}
+
+TEST(names_stage_keeps_what_cannot_be_read_and_says_so) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    put(&fx, "Source/World.h", "class UEarth {};\n");
+    HANDLE file = keep_for_itself(&fx, "Source/World.h");
+    ASSERT_NEQ(file, INVALID_HANDLE_VALUE);
+    ASSERT_TRUE(run_stage(&fx, true, &r));
+    ASSERT_EQ(r.failure_count, 1);
+    ASSERT_STR_EQ(r.failures[0].path, "Source/World.h");
+    ASSERT_TRUE(r.failures[0].unread);
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "uworld"), "Source/World.h:1");
+    CloseHandle(file);
+    ASSERT_TRUE(run_stage(&fx, true, &r));
+    ASSERT_EQ(r.failure_count, 0);
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "uearth"), "Source/World.h:1");
+
+    /* A folder that cannot be read keeps its files; what changed beside it is seen. */
+    HANDLE folder = keep_for_itself(&fx, "Source/ThirdParty");
+    ASSERT_NEQ(folder, INVALID_HANDLE_VALUE);
+    put(&fx, "Source/World.cpp", "int Beside() { return 1; }\n");
+    ASSERT_TRUE(run_stage(&fx, true, &r));
+    ASSERT_EQ(r.files, 3);
+    ASSERT_EQ(r.failure_count, 1);
+    ASSERT_STR_EQ(r.failures[0].path, "Source/ThirdParty/");
+    ASSERT_TRUE(r.failures[0].unread);
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(find(&fx, "zip_open"), "Source/ThirdParty/zip/zip.h:2");
+    ASSERT_STR_EQ(find(&fx, "Beside"), "Source/World.cpp:1");
+    CloseHandle(folder);
+    close_fixture(&fx);
+    PASS();
+}
+
+TEST(names_stage_counts_links_it_does_not_follow) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    ASSERT_NULL(r.warnings);
+    cbm_name_report_free(&r);
+    ASSERT_EQ(th_make_junction(TH_PATH(fx.root, "Source/ThirdParty"), TH_PATH(fx.root, "Source/Linked")), 0);
+    ASSERT_EQ(th_make_junction(TH_PATH(fx.root, "Source/ThirdParty"), TH_PATH(fx.root, ".vs")), 0); /* of no interest */
+    ASSERT_TRUE(run_stage(&fx, true, &r));
+    ASSERT_EQ(r.files, 3);
+    ASSERT_NOT_NULL(r.warnings);
+    ASSERT_NOT_NULL(strstr(r.warnings, "what is behind them is not indexed: 1\n  Source/Linked"));
+    cbm_name_report_free(&r);
+    ASSERT_EQ(th_unlink_force(TH_PATH(fx.root, "Source/Linked")), 0);
+    ASSERT_EQ(th_unlink_force(TH_PATH(fx.root, ".vs")), 0);
+    close_fixture(&fx);
+    PASS();
+}
+
 /* ---- the tools ---- */
 
 /* The text of a tool's answer; free() it. */
@@ -907,6 +1153,10 @@ SUITE(names_stage) {
     RUN_TEST(names_stage_never_gives_up_the_wrong_file);
     RUN_TEST(names_project_is_readable_while_it_is_replaced);
     RUN_TEST(names_stage_keeps_the_old_index_when_cancelled);
+    RUN_TEST(names_version_in_memory_equals_a_fresh_index);
+    RUN_TEST(names_version_in_memory_and_other_writers);
+    RUN_TEST(names_stage_keeps_what_cannot_be_read_and_says_so);
+    RUN_TEST(names_stage_counts_links_it_does_not_follow);
     RUN_TEST(find_symbol_works_without_a_graph);
     RUN_TEST(find_symbol_sees_a_new_index_at_once);
     RUN_TEST(index_repository_rescans_on_demand);

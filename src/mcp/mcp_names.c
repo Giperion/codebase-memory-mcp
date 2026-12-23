@@ -11,6 +11,7 @@
 #include "mcp/index_supervisor.h"
 #include "mcp/mcp_internal.h"
 #include "names/name_index.h"
+#include "names/pool.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -52,11 +53,16 @@ static char *option(const char *args, const char *key, const char *last, const c
 
 static void take_reported_files(cbm_name_project_t *project, const cbm_name_report_t *report) {
     project->failed_files = calloc(report->failure_count + 1, sizeof(*project->failed_files));
-    for (size_t i = 0; project->failed_files && i < report->failure_count; i++) {
+    project->unread = calloc(report->failure_count + 1, sizeof(*project->unread));
+    for (size_t i = 0; project->failed_files && project->unread && i < report->failure_count; i++) {
         const cbm_name_failure_t *failure = &report->failures[i];
         char *text = format_text("%s: %s", failure->path ? failure->path : "?", failure->reason);
         if (text) {
             project->failed_files[project->failed_file_count++] = text;
+        }
+        char *path = failure->unread && failure->path ? _strdup(failure->path) : NULL;
+        if (path) {
+            project->unread[project->unread_count++] = path;
         }
     }
 }
@@ -124,8 +130,13 @@ static void set_time(cbm_name_project_t *project) {
     project->indexed_at = _strdup(text);
 }
 
-static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, cbm_third_party_t third_party, bool rescan,
-                      const atomic_int *cancelled) {
+typedef struct {
+    cbm_third_party_t third_party;
+    bool rescan, in_memory;
+    const atomic_int *cancelled;
+} stage_choice_t;
+
+static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, stage_choice_t choice) {
     char index_path[CBM_SZ_4K];
     if (!cbm_name_project_index_path(run->project.name, index_path, sizeof(index_path))) {
         run->report.error = "the cache directory cannot be used";
@@ -141,10 +152,11 @@ static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, cbm_
         .index_path = index_path,
         .uproject = is_auto || is_none ? NULL : run->project.uproject,
         .find_uproject = is_auto,
-        .third_party = third_party,
-        .reuse = !rescan && last->program && strcmp(last->program, cbm_name_program_id()) == 0 &&
+        .third_party = choice.third_party,
+        .reuse = !choice.rescan && last->program && strcmp(last->program, cbm_name_program_id()) == 0 &&
                  same_path(last->root, run->project.root),
-        .cancelled = cancelled,
+        .cancelled = choice.cancelled,
+        .in_memory = choice.in_memory,
     };
     long workers = 0;
     if (cbm_env_long("CBM_WORKERS", &workers) && workers > 0) {
@@ -162,6 +174,46 @@ static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, cbm_
         run->refusal = _strdup(run->report.warnings);
     }
     return done;
+}
+
+/* What the stage found out goes into the description of the project. */
+static void take_report(cbm_name_project_t *p, const cbm_name_report_t *r) {
+    p->uproject_used = r->uproject ? _strdup(r->uproject) : NULL;
+    p->warnings = r->warnings ? _strdup(r->warnings) : NULL;
+    p->files = (int64_t)r->files;
+    p->symbols = (int64_t)r->symbols;
+    p->unused_plugin_files = (int64_t)r->unused_plugin_files;
+    p->unused_third_party_files = (int64_t)r->unused_third_party_files;
+    take_reported_files(p, r);
+}
+
+void cbm_names_run_in_memory(cbm_names_run_t *run, const cbm_name_project_t *last, const atomic_int *cancelled) {
+    *run = (cbm_names_run_t){0};
+    cbm_name_project_t *p = &run->project;
+    p->name = _strdup(last->name);
+    p->root = _strdup(last->root);
+    p->mode = _strdup(last->mode && last->mode[0] ? last->mode : "full");
+    p->program = _strdup(cbm_name_program_id());
+    p->uproject = _strdup(last->uproject && last->uproject[0] ? last->uproject : "auto");
+    p->third_party = _strdup(last->third_party && last->third_party[0] ? last->third_party : "used");
+    set_time(p);
+    stage_choice_t choice = {.in_memory = true, .cancelled = cancelled};
+    if (!p->name || !p->root || !p->mode || !p->program || !p->uproject || !p->third_party) {
+        run->report.error = "out of memory";
+    } else if (!cbm_third_party_parse(p->third_party, &choice.third_party)) {
+        run->report.too_much = true; /* the whole stage says what is wrong with it */
+    } else {
+        run->published = run_stage(run, last, choice);
+    }
+    if (!run->published) {
+        return;
+    }
+    take_graph_skips(p, last, "{}");
+    take_report(p, &run->report);
+    if (!cbm_name_project_save_in_memory(p) && !cbm_name_project_save_changes(p)) {
+        run->report.error = "the description of the project could not be written";
+    }
+    log_report(p->name, &run->report);
 }
 
 void cbm_names_run(cbm_names_run_t *run, const char *args, const char *project, const char *root, const char *mode,
@@ -184,22 +236,18 @@ void cbm_names_run(cbm_names_run_t *run, const char *args, const char *project, 
         run->refusal = format_text("third_party must be used, all or none, not '%s'", p->third_party);
     } else {
         cbm_normalize_path_sep(p->uproject);
-        run->published = run_stage(run, &last, third_party, cbm_mcp_get_bool_arg(args, "rescan"), cancelled);
+        run->published = run_stage(run, &last,
+                                   (stage_choice_t){.third_party = third_party,
+                                                    .rescan = cbm_mcp_get_bool_arg(args, "rescan"),
+                                                    .cancelled = cancelled});
         take_graph_skips(p, &last, args);
     }
     if (run->published) {
-        const cbm_name_report_t *r = &run->report;
-        p->uproject_used = r->uproject ? _strdup(r->uproject) : NULL;
-        p->warnings = r->warnings ? _strdup(r->warnings) : NULL;
-        p->files = (int64_t)r->files;
-        p->symbols = (int64_t)r->symbols;
-        p->unused_plugin_files = (int64_t)r->unused_plugin_files;
-        p->unused_third_party_files = (int64_t)r->unused_third_party_files;
-        take_reported_files(p, r);
-        if (!cbm_name_project_save(p)) {
+        take_report(p, &run->report);
+        if (!(run->report.replaced ? cbm_name_project_save : cbm_name_project_save_changes)(p)) {
             run->report.error = "the description of the project could not be written";
         }
-        log_report(project, r);
+        log_report(project, &run->report);
     } else {
         cbm_log_warn("names.failed", "project", project, "reason",
                      run->refusal        ? run->refusal
@@ -284,7 +332,7 @@ bool cbm_names_run_load(cbm_names_run_t *run, const char *args, const char *proj
     cbm_name_project_free(&last);
     run->published = true;
     run->report.uproject = p->uproject_used ? _strdup(p->uproject_used) : NULL;
-    if (!cbm_name_project_save(p) || !set_selection(run, third_party)) {
+    if (!cbm_name_project_save_changes(p) || !set_selection(run, third_party)) {
         cbm_names_run_free(run);
         return false;
     }
@@ -326,7 +374,8 @@ struct cbm_name_cache {
     cbm_name_project_t project;
     cbm_name_index_t *index;
     cbm_refs_t *refs;
-    WIN32_FILE_ATTRIBUTE_DATA stamp;
+    uint64_t version, project_version;
+    bool checked; /* that there is no newer version, for this request */
 };
 
 cbm_name_cache_t *cbm_name_cache_new(void) {
@@ -347,29 +396,42 @@ void cbm_name_cache_free(cbm_name_cache_t *cache) {
     free(cache);
 }
 
-static bool read_stamp(const char *path, WIN32_FILE_ATTRIBUTE_DATA *stamp) {
-    wchar_t *wide = cbm_path_to_wide(path);
-    memset(stamp, 0, sizeof(*stamp));
-    bool read = wide && GetFileAttributesExW(wide, GetFileExInfoStandard, stamp);
-    stamp->ftLastAccessTime = (FILETIME){0};
-    free(wide);
-    return read;
+void cbm_name_cache_renew(cbm_name_cache_t *cache) {
+    if (cache) {
+        cache->checked = false;
+    }
 }
 
 static const cbm_name_index_t *open_index(cbm_name_cache_t *cache, const char *project) {
     char path[CBM_SZ_4K];
-    WIN32_FILE_ATTRIBUTE_DATA stamp;
-    if (!cache || !cbm_name_project_index_path(project, path, sizeof(path)) || !read_stamp(path, &stamp)) {
+    if (cache && cache->checked && cache->index && same_path(cache->project.name, project)) {
+        return cache->index;
+    }
+    if (!cache || !cbm_name_project_index_path(project, path, sizeof(path))) {
         return NULL;
     }
-    if (!cache->index || !same_path(cache->project.name, project) ||
-        memcmp(&cache->stamp, &stamp, sizeof(stamp)) != 0) {
+    uint64_t version = cbm_name_index_version(path), project_version = cbm_name_project_version(project);
+    bool other = !cache->index || !same_path(cache->project.name, project) || cache->version != version;
+    if (other) {
         cbm_name_cache_drop(cache);
-        if (!cbm_name_project_load(project, &cache->project)) {
-            return NULL;
-        }
+    }
+    cache->checked = true;
+    if (!version || (!other && cache->project_version == project_version)) {
+        return cache->index;
+    }
+    cbm_name_project_free(&cache->project);
+    if (!cbm_name_project_load(project, &cache->project)) {
+        cbm_name_cache_drop(cache);
+        return NULL;
+    }
+    cache->project_version = project_version;
+    if (other) {
         cache->index = cbm_name_index_open(path);
-        cache->stamp = stamp;
+        cache->version = version;
+    }
+    if (cache->index && !same_path(cbm_name_index_root(cache->index), cache->project.root)) {
+        cbm_log_warn("names.foreign_index", "project", project, "root", cbm_name_index_root(cache->index));
+        cbm_name_cache_drop(cache);
     }
     return cache->index;
 }
@@ -384,12 +446,14 @@ const cbm_name_project_t *cbm_name_cache_project(const cbm_name_cache_t *cache) 
 
 cbm_refs_t *cbm_name_cache_refs(cbm_name_cache_t *cache, const char *project, const char **why) {
     char path[CBM_SZ_4K];
-    *why = "there is no index";
+    *why = "there is no index, or it is one of another folder";
     if (!open_index(cache, project) || !cbm_name_project_index_path(project, path, sizeof(path))) {
         return NULL;
     }
     if (!cache->refs) {
+        cbm_name_index_pin(cache->index);
         cache->refs = cbm_refs_open(path, 0, why);
+        cbm_name_index_pin(NULL);
     }
     return cache->refs;
 }
@@ -399,13 +463,21 @@ void cbm_name_cache_close_refs(cbm_name_cache_t *cache) {
     cache->refs = NULL;
 }
 
+static void close_in_background(void *refs) {
+    cbm_refs_close(refs);
+    cbm_mem_collect();
+}
+
 void cbm_name_cache_trim(cbm_name_cache_t *cache) {
     static const size_t MOST = (size_t)2 << 30; /* what is known about classes only grows */
     PROCESS_MEMORY_COUNTERS memory = {0};
     if (cache && cache->refs && GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)) &&
-        memory.PagefileUsage > MOST) {
-        cbm_name_cache_close_refs(cache);
-        cbm_mem_collect();
+        memory.PagefileUsage > MOST + cbm_name_index_memory()) {
+        cbm_refs_t *refs = cache->refs; /* millions of pieces: that takes a second or two */
+        cache->refs = NULL;
+        if (!cbm_pool_start(close_in_background, refs)) {
+            close_in_background(refs);
+        }
     }
 }
 

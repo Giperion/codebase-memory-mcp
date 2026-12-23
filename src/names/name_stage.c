@@ -48,7 +48,11 @@ typedef struct {
     cbm_name_index_t *old;
     HANDLE old_checked; /* set when the check of its contents is done; NULL if there is none */
     bool old_damaged;
-    bool replaced; /* there is a new index */
+    bool replaced;                                    /* there is a new index */
+    uint64_t file_version;                            /* of the file, before anything was read of it */
+    uint64_t changed_before, old_bytes, most_changed; /* bytes of sources, for an index in memory */
+    _Atomic uint64_t scanned_bytes, reused_bytes;
+    atomic_bool too_much;
     cbm_name_builder_t *builder;
     wchar_t *root; /* extended form, with a slash at the end */
     HANDLE volume; /* the open root folder */
@@ -115,7 +119,7 @@ static bool next_file(queue_t *q, cbm_listed_file_t *file) {
 
 /* ---- one file ---- */
 
-static void add_failure(stage_t *s, const char *path, const char *reason) {
+static void add_failure(stage_t *s, const char *path, const char *reason, bool unread) {
     cbm_name_report_t *r = s->report;
     AcquireSRWLockExclusive(&s->lock);
     if (r->failure_count == s->failure_cap) {
@@ -127,15 +131,15 @@ static void add_failure(stage_t *s, const char *path, const char *reason) {
         }
     }
     if (r->failure_count < s->failure_cap) {
-        r->failures[r->failure_count++] = (cbm_name_failure_t){_strdup(path), reason};
+        r->failures[r->failure_count++] = (cbm_name_failure_t){_strdup(path), reason, unread};
     }
     ReleaseSRWLockExclusive(&s->lock);
     cbm_log_warn("names.file_failed", "path", path, "reason", reason);
 }
 
 /* The file stays in the index as the last run saw it; the next run tries again. */
-static void keep_old(stage_t *s, int shard, const cbm_listed_file_t *file, const char *reason) {
-    add_failure(s, file->path, reason);
+static void keep_old(stage_t *s, int shard, const cbm_listed_file_t *file, const char *reason, bool unread) {
+    add_failure(s, file->path, reason, unread);
     if (s->old) {
         cbm_name_builder_reuse(s->builder, shard, s->old, file);
     }
@@ -175,7 +179,7 @@ static bool scan_file(stage_t *s, int shard, scan_t *scan, const cbm_listed_file
         return false;
     }
     if (!sound) {
-        keep_old(s, shard, file, "crashed the scanner");
+        keep_old(s, shard, file, "crashed the scanner", false);
     } else if (scan->sink.failed || scan->tokens.failed ||
                !cbm_name_builder_add(s->builder, shard, file, lang, scan->sink.items, scan->sink.count,
                                      lang->tokenize ? &scan->tokens : NULL)) {
@@ -205,15 +209,21 @@ static bool handle_file(stage_t *s, int shard, scan_t *scan, wchar_t *path, size
     if (s->old && cbm_name_index_file_current(s->old, file) &&
         cbm_name_builder_reuse(s->builder, shard, s->old, file)) {
         atomic_fetch_add(&s->reused, 1);
+        atomic_fetch_add(&s->reused_bytes, file->size);
+        return true;
+    }
+    if (s->opts->in_memory && atomic_fetch_add(&s->scanned_bytes, file->size) + file->size > s->most_changed) {
+        atomic_store(&s->too_much, true);
+        atomic_store(&s->stop, true);
         return true;
     }
     cbm_source_status_t status = read_file(s, scan, path, root_len, file);
     if (status == CBM_SOURCE_NO_TEXT || status == CBM_SOURCE_TOO_LARGE) { /* the old symbols are gone for certain */
-        add_failure(s, file->path, cbm_source_status_text(status));
+        add_failure(s, file->path, cbm_source_status_text(status), false);
         return true;
     }
     if (status != CBM_SOURCE_OK) {
-        keep_old(s, shard, file, cbm_source_status_text(status));
+        keep_old(s, shard, file, cbm_source_status_text(status), true);
         return true;
     }
     atomic_fetch_add(&s->scanned, 1);
@@ -296,7 +306,7 @@ static void replace_stuck_worker(stage_t *s, int shard) {
         !atomic_compare_exchange_strong(&scan->state, &state, state - SCANNING + ABANDONED)) {
         return;
     }
-    keep_old(s, shard, &file, "the scanner did not end");
+    keep_old(s, shard, &file, "the scanner did not end", false);
     if (!start_worker(s, shard)) {
         atomic_store(&s->stop, true);
     }
@@ -379,6 +389,36 @@ static bool list_files(stage_t *s) {
     return listed;
 }
 
+static int compare_path(const void *path, const void *file) {
+    return strcmp(path, ((const cbm_listed_file_t *)file)->path);
+}
+
+/* A folder that cannot be read has not lost its files: they stay in the index as the last run saw them. Runs when the
+ * workers are done. */
+static bool keep_unreadable_folders(stage_t *s) {
+    for (size_t i = 0; i < s->list.unreadable_count; i++) {
+        const char *folder = s->list.unreadable[i]; /* ends with a slash */
+        uint32_t first = 0, end = 0;
+        add_failure(s, folder, "folder cannot be read", true);
+        if (s->old && !ni_files_below(s->old, folder, &first, &end)) {
+            return false;
+        }
+        for (uint32_t k = first; k < end; k++) {
+            const ni_file_t *known = &s->old->files[k];
+            cbm_listed_file_t file = {.path = ni_file_path(s->old, k), .size = known->size, .flags = known->flags};
+            if (bsearch(file.path, s->list.files, s->list.count, sizeof(file), compare_path)) {
+                continue; /* read before the folder broke off */
+            }
+            if (!cbm_name_builder_reuse(s->builder, 0, s->old, &file)) {
+                return false;
+            }
+            atomic_fetch_add(&s->reused_bytes, file.size);
+            s->report->files++;
+        }
+    }
+    return true;
+}
+
 static wchar_t *extended_root(const char *root) {
     size_t size = strlen(root) + 2;
     char *with_slash = malloc(size);
@@ -429,12 +469,33 @@ static bool is_old_damaged(stage_t *s) {
     return s->old_damaged;
 }
 
+/* The version in memory, unless somebody has replaced the file since: then most of what is in memory is probably there,
+ * too. It is only a store of files that are known already; the sources decide what counts. */
+static cbm_name_index_t *open_old(const char *path, uint64_t file) {
+    cbm_name_index_t *old = cbm_name_index_open(path);
+    if (old && old->memory && ni_memory_file(old->memory) != file) {
+        cbm_name_index_close(old);
+        old = ni_open_file(path);
+    }
+    return old;
+}
+
 static bool prepare(stage_t *s, int workers, bool reuse) {
     const cbm_name_stage_opts_t *opts = s->opts;
     InitializeSRWLock(&s->lock);
     InitializeSRWLock(&s->queue.lock);
     InitializeConditionVariable(&s->queue.filled);
-    s->old = reuse ? cbm_name_index_open(opts->index_path) : NULL;
+    s->file_version = cbm_name_index_file_version(opts->index_path);
+    s->old = reuse ? open_old(opts->index_path, s->file_version) : NULL;
+    if (s->old && _stricmp(s->old->root, opts->root) != 0) { /* somebody has put another one there */
+        cbm_name_index_close(s->old);
+        s->old = NULL;
+    }
+    for (size_t i = 0; i < cbm_name_index_file_count(s->old); i++) {
+        s->old_bytes += s->old->files[i].size;
+    }
+    s->changed_before = cbm_name_index_changed(s->old);
+    s->most_changed = s->old_bytes / CBM_NAME_MEMORY_PART;
     s->old_checked = s->old ? CreateEventW(NULL, TRUE, FALSE, NULL) : NULL;
     if (s->old_checked && !cbm_pool_start(check_old, s)) {
         check_old(s);
@@ -448,6 +509,14 @@ static bool prepare(stage_t *s, int workers, bool reuse) {
     return s->root && s->builder && s->done && (!s->old || s->old_checked);
 }
 
+/* How much of the sources the file on disk has not seen, at most: a file that is edited again and again counts every
+ * time, and what is gone counts, too. */
+static uint64_t changed_bytes(const stage_t *s) {
+    uint64_t reused = atomic_load(&s->reused_bytes), gone = s->old_bytes > reused ? s->old_bytes - reused : 0;
+    uint64_t scanned = atomic_load(&s->scanned_bytes);
+    return s->changed_before + (scanned > gone ? scanned : gone);
+}
+
 static const char *run(stage_t *s, bool reuse) {
     const cbm_name_stage_opts_t *opts = s->opts;
     cbm_name_report_t *r = s->report;
@@ -455,6 +524,10 @@ static const char *run(stage_t *s, bool reuse) {
     int workers = worker_count(s);
     if (!prepare(s, workers, reuse)) {
         return "out of memory";
+    }
+    if (opts->in_memory && !s->old) {
+        r->too_much = true;
+        return "there is no index to start from";
     }
     int started = start_workers(s, workers);
     bool listed = list_files(s);
@@ -480,16 +553,34 @@ static const char *run(stage_t *s, bool reuse) {
     if (is_old_damaged(s)) {
         return "the old index is damaged";
     }
-    if (atomic_load(&s->stop) || !cbm_name_builder_set_project(s->builder, s->list.project_dir)) {
+    if (atomic_load(&s->too_much)) {
+        r->too_much = true;
+        return "too much has changed";
+    }
+    if (atomic_load(&s->stop) || !keep_unreadable_folders(s) ||
+        !cbm_name_builder_set_project(s->builder, s->list.project_dir)) {
         return "out of memory";
     }
-    if (cbm_name_builder_is_same(s->builder, s->old)) {
+    bool on_disk = s->old && !s->old->memory;
+    if ((opts->in_memory || on_disk) && cbm_name_builder_is_same(s->builder, s->old)) {
+        if (on_disk) {
+            cbm_name_index_forget(opts->index_path);
+        }
         return NULL;
     }
-    if (!cbm_name_builder_finish(s->builder, opts->index_path)) {
+    if (opts->in_memory) {
+        uint64_t changed = changed_bytes(s);
+        r->too_much = changed > s->most_changed;
+        if (r->too_much) {
+            return "too much has changed";
+        }
+        if (!cbm_name_builder_finish_in_memory(s->builder, opts->index_path, s->file_version, changed)) {
+            return "out of memory";
+        }
+    } else if (!cbm_name_builder_finish(s->builder, opts->index_path)) {
         return "the index file could not be written";
     }
-    s->replaced = true;
+    s->replaced = r->replaced = true;
     r->write_ms = elapsed(&clock);
     return NULL;
 }
@@ -501,9 +592,8 @@ static const char *describe_index(const char *path, cbm_name_report_t *r) {
         return "the new index cannot be opened";
     }
     r->symbols = cbm_name_index_symbol_count(ix);
+    r->index_bytes = ix->head->file_size;
     cbm_name_index_close(ix);
-    int64_t size = cbm_file_size(path);
-    r->index_bytes = size > 0 ? (uint64_t)size : 0;
     return NULL;
 }
 

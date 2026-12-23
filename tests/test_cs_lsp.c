@@ -329,8 +329,8 @@ TEST(cslsp_generic_base_never_names_plain_project_type) {
                       "}\n";
     CBMFileResult *r = extract_cs(src);
     ASSERT(r);
-    int inherited = find_resolved(r, "Orders.Q", "Repo.Find");
-    int typed = find_resolved(r, "User.R", "Repo.Find");
+    int inherited = find_resolved(r, "Orders.Q", "test.main.Repo.Find");
+    int typed = find_resolved(r, "User.R", "test.main.Repo.Find");
     if (inherited >= 0 || typed >= 0) {
         printf("  bound through Repo<int>: inherited=%d typed=%d\n", inherited, typed);
     }
@@ -1135,10 +1135,9 @@ TEST(cslsp_strategy_distribution) {
     CBMFileResult *r = extract_cs(src);
     ASSERT(r);
     int typed = count_resolved_with_strategy(r, "cs_method_typed");
-    int statics = count_resolved_with_strategy(r, "cs_static_typed");
-    /* At least one of each. */
-    ASSERT(typed >= 1);
-    ASSERT(statics >= 1);
+    int library = count_resolved_with_strategy(r, "cs_external");
+    ASSERT_EQ(typed, 2);
+    ASSERT_EQ(library, 1);
     cbm_free_result(r);
     PASS();
 }
@@ -1379,78 +1378,60 @@ static bool has_resolved_row(const CBMResolvedCallArray *out, const char *caller
  * there is a different type per assembly across a repository (each test
  * project's own `Helper`). They must never pool as twins: the twin probe runs
  * before the base-class walk, so pooling bound `h.Stop()` on ToolA's Helper
- * to the unrelated ToolB Helper instead of ToolA's own base ToolABase. Runs
- * the production Tier-2 C# registry builder over cross-file defs. */
+ * to the unrelated ToolB Helper instead of ToolA's own base ToolABase. */
+typedef struct {
+    const char *path;
+    const char *source;
+} cs_file_t;
+
+/* Resolves the first of the files as the pipeline does: against the declarations of all of them. */
+static CBMFileResult *resolve_among(CBMArena *arena, const cs_file_t *files, int count, CBMResolvedCallArray *out,
+                                    CBMCallArray *synthetic) {
+    CBMIncludeScope scope = {.resolve_later = true};
+    CBMLSPDef defs[8] = {{0}};
+    CBMFileResult *first = NULL;
+    for (int i = 0; i < count && i < 8; i++) {
+        CBMFileResult *r = cbm_extract_file_ex(files[i].source, (int)strlen(files[i].source), CBM_LANG_CSHARP, "p",
+                                               files[i].path, 0, NULL, NULL, &scope);
+        defs[i] = (CBMLSPDef){.qualified_name = cbm_arena_strdup(arena, r->module_qn),
+                              .label = "CsFacts",
+                              .embedded_types = cbm_arena_strdup(arena, r->cs_facts),
+                              .lang = CBM_LANG_CSHARP};
+        if (i == 0) {
+            first = r;
+        } else {
+            cbm_free_result(r);
+        }
+    }
+    cbm_run_cs_lsp_cross(arena, files[0].source, (int)strlen(files[0].source), first->module_qn,
+                         cbm_cs_build_world(arena, defs, count), NULL, &first->calls, &first->usages, out, synthetic);
+    return first;
+}
+
+/* No namespace anywhere: both Helpers and the base are global. The caller sits in ToolA, so its own Helper is
+ * meant, and Stop comes from the base that Helper names. */
 TEST(cslsp_global_namespace_types_are_not_partial_twins) {
+    static const cs_file_t files[] = {
+        {"ToolA/Helper.cs", "public class Helper : ToolABase { public void Start() { } }\n"
+                            "public class Caller {\n"
+                            "    public void Go() {\n"
+                            "        var h = new Helper();\n"
+                            "        h.Start();\n"
+                            "        h.Stop();\n"
+                            "    }\n"
+                            "}\n"},
+        {"ToolA/Base.cs", "public class ToolABase { public void Stop() { } }\n"},
+        {"ToolB/Helper.cs", "public class Helper { public void Stop() { } }\n"},
+    };
     CBMArena arena;
     cbm_arena_init(&arena);
-    CBMLSPDef defs[] = {
-        {.qualified_name = "p.ToolA.Helper.Helper",
-         .short_name = "Helper",
-         .label = "Class",
-         .def_module_qn = "p.ToolA.Helper",
-         .embedded_types = "p.ToolA.Base.ToolABase",
-         .lang = CBM_LANG_CSHARP},
-        {.qualified_name = "p.ToolA.Helper.Helper.Start",
-         .short_name = "Start",
-         .label = "Method",
-         .receiver_type = "p.ToolA.Helper.Helper",
-         .def_module_qn = "p.ToolA.Helper",
-         .lang = CBM_LANG_CSHARP},
-        {.qualified_name = "p.ToolA.Base.ToolABase",
-         .short_name = "ToolABase",
-         .label = "Class",
-         .def_module_qn = "p.ToolA.Base",
-         .lang = CBM_LANG_CSHARP},
-        {.qualified_name = "p.ToolA.Base.ToolABase.Stop",
-         .short_name = "Stop",
-         .label = "Method",
-         .receiver_type = "p.ToolA.Base.ToolABase",
-         .def_module_qn = "p.ToolA.Base",
-         .lang = CBM_LANG_CSHARP},
-        {.qualified_name = "p.ToolB.Helper.Helper",
-         .short_name = "Helper",
-         .label = "Class",
-         .def_module_qn = "p.ToolB.Helper",
-         .lang = CBM_LANG_CSHARP},
-        {.qualified_name = "p.ToolB.Helper.Helper.Stop",
-         .short_name = "Stop",
-         .label = "Method",
-         .receiver_type = "p.ToolB.Helper.Helper",
-         .def_module_qn = "p.ToolB.Helper",
-         .lang = CBM_LANG_CSHARP},
-    };
-    CBMTypeRegistry *reg =
-        cbm_cs_build_cross_registry(&arena, defs, (int)(sizeof(defs) / sizeof(defs[0])));
-    ASSERT_NOT_NULL(reg);
-    /* No namespace anywhere: both Helpers and the base live in the global
-     * namespace. The caller sits in ToolA's Helper file, so `new Helper()`
-     * binds ToolA's Helper through the same-module step, independent of
-     * registration order. */
-    const char *src = "public class Helper : ToolABase { public void Start() { } }\n"
-                      "public class Caller {\n"
-                      "    public void Go() {\n"
-                      "        var h = new Helper();\n"
-                      "        h.Start();\n"
-                      "        h.Stop();\n"
-                      "    }\n"
-                      "}\n";
     CBMResolvedCallArray out = {0};
-    cbm_run_cs_lsp_cross_with_registry(&arena, src, (int)strlen(src), "p.ToolA.Helper", reg, NULL,
-                                       0, NULL, &out);
+    CBMFileResult *r = resolve_among(&arena, files, 3, &out, NULL);
     const char *caller = "p.ToolA.Helper.Caller.Go";
     bool start_own = has_resolved_row(&out, caller, "p.ToolA.Helper.Helper.Start");
     bool stop_base = has_resolved_row(&out, caller, "p.ToolA.Base.ToolABase.Stop");
     bool stop_twin = has_resolved_row(&out, caller, "p.ToolB.Helper.Helper.Stop");
-    if (!start_own || !stop_base || stop_twin) {
-        printf("  start_own=%d stop_base=%d stop_unrelated_global_twin=%d\n", start_own, stop_base,
-               stop_twin);
-        for (int i = 0; i < out.count; i++) {
-            printf("    %s -> %s [%s]\n", out.items[i].caller_qn ? out.items[i].caller_qn : "?",
-                   out.items[i].callee_qn ? out.items[i].callee_qn : "?",
-                   out.items[i].strategy ? out.items[i].strategy : "?");
-        }
-    }
+    cbm_free_result(r);
     cbm_arena_destroy(&arena);
     ASSERT_TRUE(start_own);
     ASSERT_TRUE(stop_base);
@@ -1578,6 +1559,108 @@ TEST(cslsp_wide_class_keeps_late_return_type_issue2388) {
 
 /* ── Suite ─────────────────────────────────────────────────── */
 
+/* ── The whole tree at once: what each construct needs from other files ── */
+
+typedef struct {
+    const char *name;
+    const char *body;   /* statements of App.Caller.Go */
+    const char *callee; /* the callee_qn it must have; NULL: no row may name a declaration of the tree */
+} cs_world_case_t;
+
+static const char CS_LIB[] =
+    "using System;\nusing System.Collections.Generic;\nusing System.Threading.Tasks;\n"
+    "namespace Lib {\n"
+    "    public interface INode { void Visit(); }\n"
+    "    public partial class Node : INode {\n"
+    "        public Node Next { get; set; }\n"
+    "        public List<Node> Kids = new List<Node>();\n"
+    "        public void Visit() { }\n"
+    "        public void Add(Node n) { }\n"
+    "        public Task<Node> LoadAsync() => null;\n"
+    "        public T Get<T>() => default;\n"
+    "        public class Inner { public void Deep() { } }\n"
+    "    }\n"
+    "    public class Box<T> { public T Value; public T Take() => Value; }\n"
+    "    public static class NodeExtensions {\n"
+    "        public static Node Twice(this Node n) => n;\n"
+    "        public static void Each<T>(this IEnumerable<T> items, Action<T> f) { }\n"
+    "    }\n"
+    "}\n";
+static const char CS_PART[] = "namespace Lib { public partial class Node { public void FromPart() { } } }\n";
+
+static const cs_world_case_t CS_WORLD_CASES[] = {
+    {"partial type of another file", "node.FromPart();", "p.Part.Node.FromPart"},
+    {"property then method", "node.Next.Visit();", "p.Lib.Node.Visit"},
+    {"field of the library type List", "node.Kids[0].Visit();", "p.Lib.Node.Visit"},
+    {"await", "(await node.LoadAsync()).Visit();", "p.Lib.Node.Visit"},
+    {"type argument", "node.Get<Node.Inner>().Deep();", "p.Lib.Node.Inner.Deep"},
+    {"generic type of the tree", "new Box<Node>().Take().Visit();", "p.Lib.Node.Visit"},
+    {"conditional access", "node?.Visit();", "p.Lib.Node.Visit"},
+    {"extension method", "node.Twice().Visit();", "p.Lib.NodeExtensions.Twice"},
+    {"lambda parameter", "node.Kids.Each(k => k.Visit());", "p.Lib.Node.Visit"},
+    {"pattern variable", "object o = node; if (o is Node m) m.Visit();", "p.Lib.Node.Visit"},
+    {"target-typed new", "Node m = new(); m.Visit();", "p.Lib.Node.Visit"},
+    {"foreach over LINQ", "foreach (var k in node.Kids.Where(x => true)) k.Visit();", "p.Lib.Node.Visit"},
+    {"new of a library type", "var list = new List<int>();", NULL},
+    {"library method with a name of the tree", "new List<int>().Add(1);", NULL},
+    {"library interface", "IDisposable d = null; d.Dispose();", NULL},
+    {"method of a library string", "\"a\".ToString();", NULL},
+};
+
+TEST(cslsp_calls_into_other_files) {
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(CS_WORLD_CASES) / sizeof(CS_WORLD_CASES[0]); i++) {
+        const cs_world_case_t *c = &CS_WORLD_CASES[i];
+        char source[1024];
+        snprintf(source, sizeof(source),
+                 "using System;\nusing System.Collections.Generic;\nusing System.Linq;\nusing Lib;\n"
+                 "namespace App { class Caller { async void Go(Node node) { %s } } }\n",
+                 c->body);
+        const cs_file_t files[] = {{"App.cs", source}, {"Lib.cs", CS_LIB}, {"Part.cs", CS_PART}};
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMResolvedCallArray out = {0};
+        CBMCallArray synthetic = {0};
+        CBMFileResult *r = resolve_among(&arena, files, 3, &out, &synthetic);
+        bool ok = c->callee == NULL || has_resolved_row(&out, "p.App.Caller.Go", c->callee);
+        for (int k = 0; !c->callee && k < out.count; k++) {
+            ok = ok && !(out.items[k].callee_qn && strncmp(out.items[k].callee_qn, "p.", 2) == 0);
+        }
+        if (!ok) {
+            bad++;
+            printf("  %s:\n", c->name);
+            for (int k = 0; k < out.count; k++) {
+                printf("    %s [%s %.2f]\n", out.items[k].callee_qn, out.items[k].strategy,
+                       out.items[k].confidence);
+            }
+        }
+        cbm_free_result(r);
+        cbm_arena_destroy(&arena);
+    }
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+/* A type whose name is also the head of a namespace somewhere (Lib.Hash and Lib.Hash.Tests) stays reachable. */
+TEST(cslsp_type_named_like_an_outer_namespace) {
+    static const cs_file_t files[] = {
+        {"App.cs", "using Lib;\nnamespace App { class Caller { void Go() { Hash.Of(); } } }\n"},
+        {"Hash.cs", "namespace Lib { public class Hash { public static void Of() { } } }\n"},
+        {"Tests.cs", "namespace Hash.Tests { public class T { } }\n"},
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    CBMFileResult *r = resolve_among(&arena, files, 3, &out, NULL);
+    bool found = has_resolved_row(&out, "p.App.Caller.Go", "p.Hash.Hash.Of");
+    bool sure = found && out.count == 1 && out.items[0].confidence >= 0.5f;
+    cbm_free_result(r);
+    cbm_arena_destroy(&arena);
+    ASSERT_TRUE(found);
+    ASSERT_TRUE(sure);
+    PASS();
+}
+
 SUITE(cs_lsp) {
     RUN_TEST(cslsp_local_method_via_new);
     RUN_TEST(cslsp_method_via_typed_param);
@@ -1649,4 +1732,6 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_using_after_many_namespace_blocks);
     RUN_TEST(cslsp_wide_class_keeps_late_field_issue2388);
     RUN_TEST(cslsp_wide_class_keeps_late_return_type_issue2388);
+    RUN_TEST(cslsp_calls_into_other_files);
+    RUN_TEST(cslsp_type_named_like_an_outer_namespace);
 }

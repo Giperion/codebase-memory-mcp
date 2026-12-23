@@ -572,6 +572,23 @@ const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const c
     return name;
 }
 
+/* C#: `Get<Foo>(...)` calls Get; the type arguments are no part of a method's name. */
+static const char *without_type_args(CBMArena *a, const char *callee) {
+    size_t n = strlen(callee);
+    int depth = 0;
+    if (n == 0 || callee[n - 1] != '>') {
+        return callee;
+    }
+    for (size_t i = n; i > 0; i--) {
+        depth += (callee[i - 1] == '>') - (callee[i - 1] == '<');
+        if (depth == 0) {
+            const char *name = i > 1 ? cbm_arena_strndup(a, callee, i - 1) : NULL;
+            return name ? name : callee;
+        }
+    }
+    return callee;
+}
+
 CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                      WalkState *state) {
     CBMInvocationDescriptor invocation = {0};
@@ -601,6 +618,9 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             CBMCall call = {0};
             call.callee_name =
                 cbm_ns_alias_expand(state, ctx->arena, callee.name, ts_node_start_byte(node));
+            if (ctx->language == CBM_LANG_CSHARP) {
+                call.callee_name = without_type_args(ctx->arena, call.callee_name);
+            }
             call.enclosing_func_qn = state->enclosing_func_qn;
             call.loop_depth = state->loop_depth;     // enclosing loop nesting at this call
             call.branch_depth = state->branch_depth; // enclosing branch nesting at this call

@@ -12,6 +12,9 @@
 #include "foundation/constants.h"
 
 enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
+#include "lsp/cs_world.h"
+#include "lsp/rust_names.h"
+#include "pipeline/worker_pool.h"
 #include "pipeline/pipeline.h"
 #include <stdio.h>
 #include <time.h>
@@ -345,11 +348,6 @@ static void semantic_manifest_git_digest(const cbm_git_context_t *git_ctx,
     out[CBM_SHA256_HEX_LEN] = '\0';
 }
 
-static int semantic_manifest_walk_controls(semantic_manifest_builder_t *builder,
-                                           const char *project, const char *abs_dir,
-                                           const char *rel_dir, int depth, char **excluded_dirs,
-                                           int excluded_count);
-
 /* Control files are the only regular files the walk records. */
 static bool semantic_manifest_control_name(const char *rel_dir, const char *name) {
     bool root_control = (!rel_dir || !rel_dir[0]) && (strcmp(name, ".cbmignore") == 0 ||
@@ -357,17 +355,61 @@ static bool semantic_manifest_control_name(const char *rel_dir, const char *name
     return strcmp(name, ".gitignore") == 0 || root_control || strcmp(name, "Cargo.toml") == 0;
 }
 
-static int semantic_manifest_control_entry(semantic_manifest_builder_t *builder,
-                                           const char *project, const char *abs_dir,
-                                           const char *rel_dir, int depth, char **excluded_dirs,
-                                           int excluded_count, const cbm_dirent_t *entry) {
+/* Paths of one kind, relative to the root. */
+typedef struct {
+    char **items;
+    int count, cap;
+} manifest_paths_t;
+
+static bool manifest_paths_add(manifest_paths_t *paths, const char *path) {
+    if (paths->count == paths->cap) {
+        int cap = paths->cap ? paths->cap * 2 : 16;
+        char **grown = realloc(paths->items, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        paths->items = grown;
+        paths->cap = cap;
+    }
+    char *copy = strdup(path);
+    if (!copy) {
+        return false;
+    }
+    paths->items[paths->count++] = copy;
+    return true;
+}
+
+static void manifest_paths_free(manifest_paths_t *paths) {
+    for (int i = 0; i < paths->count; i++) {
+        free(paths->items[i]);
+    }
+    free(paths->items);
+    *paths = (manifest_paths_t){0};
+}
+
+/* What one folder holds that the manifest cares about. */
+typedef struct {
+    manifest_paths_t dirs, controls;
+    int rc;
+} manifest_folder_t;
+
+typedef struct {
+    const char *repo_path;
+    char *const *dirs; /* the folders of one level */
+    manifest_folder_t *found;
+    char **excluded_dirs;
+    int excluded_count;
+} manifest_level_t;
+
+static int semantic_manifest_control_entry(const manifest_level_t *level, const char *rel_dir,
+                                           const cbm_dirent_t *entry, manifest_folder_t *found) {
     const char *name = entry->name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
         return 0;
     char abs_path[CBM_SZ_4K], rel_path[CBM_SZ_4K];
-    int abs_n = snprintf(abs_path, sizeof(abs_path), "%s/%s", abs_dir, name);
-    int rel_n = rel_dir && rel_dir[0] ? snprintf(rel_path, sizeof(rel_path), "%s/%s", rel_dir, name)
-                                      : snprintf(rel_path, sizeof(rel_path), "%s", name);
+    int rel_n = rel_dir[0] ? snprintf(rel_path, sizeof(rel_path), "%s/%s", rel_dir, name)
+                           : snprintf(rel_path, sizeof(rel_path), "%s", name);
+    int abs_n = snprintf(abs_path, sizeof(abs_path), "%s/%s", level->repo_path, rel_path);
     if (abs_n < 0 || (size_t)abs_n >= sizeof(abs_path) || rel_n < 0 ||
         (size_t)rel_n >= sizeof(rel_path))
         return CBM_NOT_FOUND;
@@ -387,36 +429,81 @@ static int semantic_manifest_control_entry(semantic_manifest_builder_t *builder,
         return 0;
     if (info.is_directory) {
         if (cbm_should_skip_dir(name, CBM_MODE_FULL) ||
-            cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count))
+            cbm_pipeline_relpath_is_excluded(rel_path, level->excluded_dirs, level->excluded_count))
             return 0;
-        return semantic_manifest_walk_controls(builder, project, abs_path, rel_path, depth + 1,
-                                               excluded_dirs, excluded_count);
+        return manifest_paths_add(&found->dirs, rel_path) ? 0 : CBM_NOT_FOUND;
     }
-    return info.is_regular && control ? semantic_manifest_add(builder, project, rel_path, abs_path)
-                                      : 0;
+    if (!info.is_regular || !control) {
+        return 0;
+    }
+    return manifest_paths_add(&found->controls, rel_path) ? 0 : CBM_NOT_FOUND;
 }
 
-static int semantic_manifest_walk_controls(semantic_manifest_builder_t *builder,
-                                           const char *project, const char *abs_dir,
-                                           const char *rel_dir, int depth, char **excluded_dirs,
-                                           int excluded_count) {
-    enum { MANIFEST_WALK_MAX_DEPTH = 64 };
-    if (depth >= MANIFEST_WALK_MAX_DEPTH)
-        return 0;
+static void semantic_manifest_read_folder(int index, void *context) {
+    const manifest_level_t *level = context;
+    manifest_folder_t *found = &level->found[index];
+    const char *rel_dir = level->dirs[index];
+    char abs_dir[CBM_SZ_4K];
+    int n = rel_dir[0] ? snprintf(abs_dir, sizeof(abs_dir), "%s/%s", level->repo_path, rel_dir)
+                       : snprintf(abs_dir, sizeof(abs_dir), "%s", level->repo_path);
+    if (n < 0 || (size_t)n >= sizeof(abs_dir)) {
+        found->rc = CBM_NOT_FOUND;
+        return;
+    }
     cbm_dir_t *dir = cbm_opendir(abs_dir);
     if (!dir) {
         /* A nested directory we can't open has no control files to
          * contribute; skip it like discover.c's walk_dir already does.
-         * The root call (depth 0) still fails closed. */
-        return depth == 0 ? CBM_NOT_FOUND : 0;
+         * The root still fails closed. */
+        found->rc = rel_dir[0] ? 0 : CBM_NOT_FOUND;
+        return;
     }
-    int rc = 0;
     cbm_dirent_t *entry;
-    while (rc == 0 && (entry = cbm_readdir(dir)) != NULL) {
-        rc = semantic_manifest_control_entry(builder, project, abs_dir, rel_dir, depth,
-                                             excluded_dirs, excluded_count, entry);
+    while (found->rc == 0 && (entry = cbm_readdir(dir)) != NULL) {
+        found->rc = semantic_manifest_control_entry(level, rel_dir, entry, found);
     }
     cbm_closedir(dir);
+}
+
+/* The control files of the tree, level by level: the folders of one level are read by all threads. */
+static int semantic_manifest_walk_controls(semantic_manifest_builder_t *builder,
+                                           const char *project, const char *repo_path,
+                                           char **excluded_dirs, int excluded_count) {
+    enum { MANIFEST_WALK_MAX_DEPTH = 64 };
+    manifest_paths_t dirs = {0};
+    int rc = manifest_paths_add(&dirs, "") ? 0 : CBM_NOT_FOUND;
+    for (int depth = 0; rc == 0 && dirs.count > 0 && depth < MANIFEST_WALK_MAX_DEPTH; depth++) {
+        manifest_level_t level = {.repo_path = repo_path,
+                                  .dirs = dirs.items,
+                                  .found = calloc((size_t)dirs.count, sizeof(*level.found)),
+                                  .excluded_dirs = excluded_dirs,
+                                  .excluded_count = excluded_count};
+        if (!level.found) {
+            rc = CBM_NOT_FOUND;
+            break;
+        }
+        cbm_parallel_for(dirs.count, semantic_manifest_read_folder, &level,
+                         (cbm_parallel_for_opts_t){0});
+        manifest_paths_t next = {0};
+        for (int i = 0; i < dirs.count; i++) {
+            manifest_folder_t *found = &level.found[i];
+            rc = rc ? rc : found->rc;
+            for (int k = 0; rc == 0 && k < found->controls.count; k++) {
+                char abs_path[CBM_SZ_4K];
+                snprintf(abs_path, sizeof(abs_path), "%s/%s", repo_path, found->controls.items[k]);
+                rc = semantic_manifest_add(builder, project, found->controls.items[k], abs_path);
+            }
+            for (int k = 0; rc == 0 && k < found->dirs.count; k++) {
+                rc = manifest_paths_add(&next, found->dirs.items[k]) ? 0 : CBM_NOT_FOUND;
+            }
+            manifest_paths_free(&found->dirs);
+            manifest_paths_free(&found->controls);
+        }
+        free(level.found);
+        manifest_paths_free(&dirs);
+        dirs = next;
+    }
+    manifest_paths_free(&dirs);
     return rc;
 }
 
@@ -573,7 +660,7 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
                  "workers", itoa_buf(hash_workers), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t_hash)));
     if (rc == 0) {
-        rc = semantic_manifest_walk_controls(&builder, project, repo_path, "", 0, excluded_dirs,
+        rc = semantic_manifest_walk_controls(&builder, project, repo_path, excluded_dirs,
                                              excluded_count);
     }
     if (rc != 0) {
@@ -1115,7 +1202,10 @@ static void free_incremental_result_cache(CBMFileResult **cache, int count) {
  * today's behaviour. */
 
 enum {
-    CLOSURE_BUDGET_PERCENT = 30,
+    /* A repaired file costs some fifty times what a file of a full build does:
+     * the repair patches the database row by row, in one thread. Measured on
+     * 9,100 files: 890 repaired in 36 s, all of them rebuilt in 7 s. */
+    CLOSURE_BUDGET_PERCENT = 2,
     /* A percentage-only budget starves small repositories (1 changed file in
      * a 3-file project is 33%). Closures at or under this absolute size are
      * always worth attempting; the percentage governs at scale, where it is
@@ -1258,6 +1348,163 @@ static int surface_added_names(const char *stored_json, const char *fresh_json, 
     return rc;
 }
 
+typedef struct {
+    CBMHashTable *other; /* the lines of the other side */
+    CBMHashTable *names;
+    bool ok;
+} surface_diff_t;
+
+/* A line the other side lacks: "<kind>\t..\t..\t<name>\t...". */
+static void surface_diff_visitor(const char *line, void *value, void *userdata) {
+    (void)value;
+    surface_diff_t *diff = userdata;
+    if (!diff->ok || cbm_ht_get(diff->other, line)) {
+        return;
+    }
+    if (line[0] == 'U') { /* `using`: it is the file's own, or global */
+        diff->ok = line[2] != 'g';
+        return;
+    }
+    int skip = line[0] == 'T' ? 4 : 3;
+    const char *name = line;
+    while (skip > 0 && *name) {
+        skip -= *name++ == '\t';
+    }
+    char *copy = cbm_strndup(name, strcspn(name, "\t`"));
+    if (!copy || !surface_name_set_put(diff->names, copy)) {
+        diff->ok = false;
+    }
+    free(copy);
+}
+
+/* The names a C# or Rust file declares anew or otherwise than before: all that
+ * can change what a call in another file means. */
+static bool surface_touched_names(const char *stored_json, const char *fresh_json,
+                                  CBMHashTable *names) {
+    CBMHashTable *sides[2] = {cbm_ht_create(CBM_SZ_64), cbm_ht_create(CBM_SZ_64)};
+    const char *texts[2] = {stored_json, fresh_json};
+    yyjson_doc *docs[2] = {NULL, NULL};
+    CBMArena lines;
+    cbm_arena_init(&lines);
+    bool ok = sides[0] && sides[1];
+    for (int s = 0; s < 2 && ok; s++) {
+        docs[s] = yyjson_read(texts[s], strlen(texts[s]), 0);
+        yyjson_val *root = docs[s] ? yyjson_doc_get_root(docs[s]) : NULL;
+        yyjson_val *lsp = root ? yyjson_obj_get(root, "lsp") : NULL;
+        ok = lsp && yyjson_is_arr(lsp);
+        size_t idx, max;
+        yyjson_val *item;
+        yyjson_arr_foreach(lsp, idx, max, item) {
+            /* A line of text that says all about one name; C# has such lines (lsp/cs_world.h). */
+            const char *label = yyjson_get_str(yyjson_obj_get(item, "lb"));
+            const char *text = yyjson_get_str(yyjson_obj_get(item, "emb"));
+            if (label && text && strcmp(label, CBM_CS_FACTS_LABEL) == 0) {
+                for (const char *p = text; *p;) {
+                    size_t len = strcspn(p, "\n");
+                    char *line = cbm_arena_strndup(&lines, p, len);
+                    ok = ok && line;
+                    if (line) {
+                        cbm_ht_set(sides[s], line, line);
+                    }
+                    p += len + (p[len] == '\n');
+                }
+            } else if (!label || strcmp(label, CBM_RUST_USES_LABEL) != 0) {
+                const char *name = yyjson_get_str(yyjson_obj_get(item, "sn"));
+                char *json = yyjson_val_write(item, 0, NULL);
+                char *line = json && name ? cbm_arena_sprintf(&lines, "D\t\t\t%s\t%s", name, json) : NULL;
+                ok = ok && (line || !name);
+                if (line) {
+                    cbm_ht_set(sides[s], line, line);
+                }
+                free(json);
+            }
+        }
+    }
+    surface_diff_t diff = {.names = names, .ok = ok};
+    for (int s = 0; s < 2 && diff.ok; s++) {
+        diff.other = sides[1 - s];
+        cbm_ht_foreach(sides[s], surface_diff_visitor, &diff);
+    }
+    yyjson_doc_free(docs[0]);
+    yyjson_doc_free(docs[1]);
+    cbm_ht_free(sides[0]);
+    cbm_ht_free(sides[1]);
+    cbm_arena_destroy(&lines);
+    return diff.ok;
+}
+
+/* Which files mention one of the names, whatever for. */
+typedef struct {
+    const cbm_file_info_t *files;
+    const CBMHashTable *names;
+    bool *hit;
+    atomic_bool failed;
+} mention_scan_t;
+
+static bool is_name_char(unsigned char c) {
+    return c == '_' || c >= 0x80 || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z');
+}
+
+static void mention_scan_file(int index, void *context) {
+    mention_scan_t *scan = context;
+    FILE *f = cbm_fopen(scan->files[index].path, "rb");
+    long size = f && fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    char *text = size >= 0 && fseek(f, 0, SEEK_SET) == 0 ? malloc((size_t)size + 1) : NULL;
+    if (!text || fread(text, 1, (size_t)size, f) != (size_t)size) {
+        atomic_store(&scan->failed, true);
+    } else {
+        text[size] = '\0';
+        char *end = text + size;
+        for (char *p = text; p < end && !scan->hit[index];) {
+            if (!is_name_char((unsigned char)*p)) {
+                p++;
+                continue;
+            }
+            char *start = p;
+            while (p < end && is_name_char((unsigned char)*p)) {
+                p++;
+            }
+            char after = *p;
+            *p = '\0';
+            scan->hit[index] = cbm_ht_has(scan->names, start);
+            *p = after;
+        }
+    }
+    free(text);
+    if (f) {
+        (void)fclose(f);
+    }
+}
+
+/* Adds to `closure` the files of the language that mention a name. */
+static bool closure_add_mentions(const cbm_file_info_t *files, int file_count, CBMLanguage lang,
+                                 const CBMHashTable *names, CBMHashTable *closure, int *added) {
+    cbm_file_info_t *own = malloc((size_t)(file_count ? file_count : 1) * sizeof(*own));
+    bool *hit = calloc((size_t)(file_count ? file_count : 1), sizeof(*hit));
+    bool ok = own && hit;
+    int count = 0;
+    for (int i = 0; ok && i < file_count; i++) {
+        if (files[i].language == lang && !cbm_ht_get(closure, files[i].rel_path)) {
+            own[count++] = files[i];
+        }
+    }
+    mention_scan_t scan = {.files = own, .names = names, .hit = hit};
+    if (ok) {
+        cbm_parallel_for(count, mention_scan_file, &scan, (cbm_parallel_for_opts_t){0});
+        ok = !atomic_load(&scan.failed);
+    }
+    for (int i = 0; ok && i < count; i++) {
+        if (hit[i]) {
+            cbm_ht_set(closure, own[i].rel_path, (void *)own[i].rel_path);
+            (*added)++;
+        }
+    }
+    free(own);
+    free(hit);
+    return ok;
+}
+
 /* Run parallel or sequential extract+resolve for changed files. Any failure
  * aborts before persistence: the caller discards this in-memory graph and
  * preserves the old on-disk database and its retryable hashes. */
@@ -1396,6 +1643,9 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 if (ci > CLOSURE_BUDGET_FLOOR_FILES) {
                     cbm_pxc_build_cross_registries(&closure->arena, all_defs, all_def_count,
                                                    &cross_registries);
+                } else {
+                    cbm_pxc_build_required_registries(&closure->arena, all_defs, all_def_count,
+                                                      &cross_registries);
                 }
             } else {
                 all_def_count = 0;
@@ -2000,6 +2250,9 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         goto done;
     }
     int n_surface_changed = 0;
+    int mentions = 0;
+    CBMHashTable *touched[2] = {NULL, NULL}; /* names, for C# and for Rust */
+    static const CBMLanguage touched_lang[2] = {CBM_LANG_CSHARP, CBM_LANG_RUST};
     const char **dep_targets =
         (const char **)calloc((size_t)(n_changed + n_deleted + 1), sizeof(char *));
     if (!dep_targets) {
@@ -2028,7 +2281,19 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
             continue; /* body edit: only the file itself re-resolves */
         }
         bool added = false;
-        if (surface_added_names(stored_row->defs_json, fresh_row->defs_json, &added) != 0 ||
+        int own = probe_files[i].language == CBM_LANG_CSHARP ? 0
+                  : probe_files[i].language == CBM_LANG_RUST ? 1
+                                                             : -1;
+        if (own >= 0) {
+            /* A name nobody could mean before matters only where it is written. */
+            touched[own] = touched[own] ? touched[own] : cbm_ht_create(CBM_SZ_64);
+            if (!touched[own] || !surface_touched_names(stored_row->defs_json, fresh_row->defs_json,
+                                                        touched[own])) {
+                why = "touched_names_failed";
+            }
+            n_surface_changed++;
+            dep_targets[dep_target_count++] = changed_paths[i];
+        } else if (surface_added_names(stored_row->defs_json, fresh_row->defs_json, &added) != 0 ||
             added) {
             why = "added_definition_names";
         } else {
@@ -2045,10 +2310,14 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                                                     &dependents, &dependent_count) != CBM_STORE_OK;
     free(dep_targets);
     if (why) {
+        surface_name_set_free(touched[0]);
+        surface_name_set_free(touched[1]);
         decline = why;
         goto done;
     }
     if (dep_failed) {
+        surface_name_set_free(touched[0]);
+        surface_name_set_free(touched[1]);
         decline = "dependent_query_failed";
         goto done;
     }
@@ -2058,6 +2327,17 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         if (!cbm_ht_get(closure_set, changed_paths[i])) {
             cbm_ht_set(closure_set, changed_paths[i], changed_paths[i]);
         }
+    }
+    for (int k = 0; k < 2; k++) {
+        if (touched[k] && cbm_ht_count(touched[k]) > 0 && !decline &&
+            !closure_add_mentions(files, file_count, touched_lang[k], touched[k], closure_set,
+                                  &mentions)) {
+            decline = "mention_scan_failed";
+        }
+        surface_name_set_free(touched[k]);
+    }
+    if (decline) {
+        goto done;
     }
     for (int i = 0; i < dependent_count; i++) {
         if (!cbm_ht_get(files_by_path, dependents[i])) {
@@ -2097,13 +2377,14 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         }
     }
     plan->n_changed = n_changed;
-    plan->n_dependents = dependent_count;
+    plan->n_dependents = plan->count - n_changed;
     /* Two calls, not one: itoa_buf recycles a four-slot ring, so six
      * conversions in a single call print two corrupted fields (observed:
      * surface_changed reporting the elapsed-ms value at kernel scale). */
     cbm_log_info("incremental.closure_plan", "changed", itoa_buf(n_changed), "surface_changed",
                  itoa_buf(n_surface_changed), "deleted", itoa_buf(n_deleted), "dependents",
                  itoa_buf(dependent_count));
+    cbm_log_info("incremental.closure_mentions", "files", itoa_buf(mentions));
     cbm_log_info("incremental.closure_plan_done", "closure", itoa_buf(plan->count), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
 

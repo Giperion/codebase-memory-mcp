@@ -13,6 +13,10 @@ enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
 /* Serializes a tool payload; strings that are no UTF-8 are encoded. free() the result. */
 char *cbm_mcp_doc_to_str(yyjson_mut_doc *doc);
 
+/* The process ends now: cbm_mcp_server_free() stops the work but leaves the memory to Windows, which
+ * is seconds faster after many questions. */
+void cbm_mcp_server_leave_memory(cbm_mcp_server_t *srv);
+
 /* A copy in which every byte that is no UTF-8 became U+FFFD. free() it. */
 char *cbm_mcp_utf8_lossy(const char *text);
 
@@ -21,9 +25,10 @@ bool cbm_mcp_result_is_error(const char *result);
 char *cbm_mcp_result_text(const char *result);
 
 /* Lists the files of an indexed project and scans the new and changed ones: the first stage of
- * index_repository with the options of the last run. In a worker process where index_repository has
- * one. Returns a tool result. */
-char *cbm_mcp_run_names_stage(const char *project, const atomic_int *cancel_requested);
+ * index_repository with the options of the last run. A few changes stay in the memory of this process;
+ * for many the index file is written, in a worker process where index_repository has one. Returns a
+ * tool result. `written`: files of the index were. */
+char *cbm_mcp_run_names_stage(const char *project, const atomic_int *cancel_requested, bool *written);
 
 /* Map an internal resolver strategy (as recorded on a CALLS edge by
  * pass_calls.c) to the CLOSED public class published by trace_path's

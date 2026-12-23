@@ -17,6 +17,7 @@ int calls_verdict(const Options &options);   // calls/verdict.cpp: PASS or FAIL
 int calls_selftest(const Options &options);  // calls/verdict.cpp: does the verdict notice damage?
 int calls_answers(const Options &options);   // calls/show.cpp: the reference as if a tool had said it
 int calls_selfcheck(const Options &options); // calls/selfcheck.cpp: is the reference complete?
+int calls_lines(const Options &options);     // calls/selfcheck.cpp: does a tool mention every "name("?
 int calls_show(const Options &options);      // calls/show.cpp
 int calls_stats(const Options &options);     // calls/show.cpp
 int calls_graph(const Options &options);     // calls/graph.cpp: the edges of the old SQLite graph

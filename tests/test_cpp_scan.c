@@ -425,6 +425,24 @@ TEST(cpp_scan_tests) {
     PASS();
 }
 
+TEST(cpp_scan_classes_inside_functions) {
+    SAME("void Run(int a) {\n  struct FOne final : public A, B<int> { int x; void f() { struct FDeep { int y; }; } };\n"
+         "  /* struct No1 { */ \"class No2 {\"; // union No3 {\n  for (;;) { class FTwo { public: FTwo(); }; }\n"
+         "  static struct FThree { int z; } three; struct FOne *p; struct FOne q = {1}; struct { int w; } r;\n}\n"
+         "void N::A::g() { union FFour { int i; float f; }; }\nint after;\nstruct SLast { };",
+         "function Run|struct Run::FOne|field Run::FOne::x|method Run::FOne::f|struct Run::FOne::f::FDeep|"
+         "field Run::FOne::f::FDeep::y|class Run::FTwo|method Run::FTwo::FTwo|struct Run::FThree|field Run::FThree::z|"
+         "method N::A::g|union N::A::g::FFour|field N::A::g::FFour::i|field N::A::g::FFour::f|variable after|"
+         "struct SLast");
+    SAME("struct A { A() : a(1) { struct FIn { int b; }; } int a; };",
+         "struct A|method A::A|struct A::A::FIn|field A::A::FIn::b|field A::a");
+    outline("void f() {\n\n  struct S {\n    int a;\n  };\n}\n");
+    ASSERT_EQ(find("S")->line, 3);
+    ASSERT_EQ(find("S")->end_line, 5);
+    ASSERT_EQ(find("a")->line, 4);
+    PASS();
+}
+
 /* ---- broken text ---- */
 
 TEST(cpp_scan_recovers) {
@@ -494,10 +512,19 @@ TEST(cpp_scan_ends) {
 TEST(cpp_scan_takes_linear_time) {
     enum { SIZE = 1 << 20, LIMIT_MS = 3000 };
     static const char *const sources[][2] = {
-        {"A(", "\n aR\"(\n#elif B\n)EOS_STRUCT(A,("}, {"enum E {\n", "EOS_STRUCT(A,(\nint a\n)"},
-        {"", "PACK(int a;\n#define X(a) a\n"},        {"DECLARE_DELEGATE(a\n#if A\n", ")\n#elif B\n"},
-        {"", "ITEM(a,1)ITEM(b,1)ITEM(c,1);int x;"},   {"@interface Q\n", "-R\"()A"},
+        {"A(", "\n aR\"(\n#elif B\n)EOS_STRUCT(A,("},
+        {"enum E {\n", "EOS_STRUCT(A,(\nint a\n)"},
+        {"", "PACK(int a;\n#define X(a) a\n"},
+        {"DECLARE_DELEGATE(a\n#if A\n", ")\n#elif B\n"},
+        {"", "ITEM(a,1)ITEM(b,1)ITEM(c,1);int x;"},
+        {"@interface Q\n", "-R\"()A"},
         {"", "class A {\nint f(int a,\n#if A\n"},
+        {"void f() {", "struct A {"},
+        {"void f() {", "struct A { void g() {"},
+        {"void f() {", "struct A : "},
+        {"void f() {", "struct A { };"},
+        {"void f() {", "/* struct A { */"},
+        {"", "void f() { struct A { void g() { struct B { int a; }; } }; }\n"},
     };
     char *source = calloc(1, SIZE + PADDING);
     ASSERT_NOT_NULL(source);
@@ -523,7 +550,7 @@ TEST(cpp_scan_never_leaves_the_text) {
         "SLATE_BEGIN_ARGS(S) : a(1) { } SLATE_END_ARGS()\nEOS_STRUCT(S, (int a;)); /* c */ typedef struct { int a; } "
         "Z;\n"
         "#define F(x) \\\n x\nvoid f() { '\\''; \"\\\"\"; 1'0; } template<class T> requires requires(T t) { t; } T "
-        "g();\n"
+        "g();\nvoid h() { struct L : A { void i() { class M { int j; }; } } l; struct N n = {1}; }\n"
         "TEST_CASE(\"a\") { } enum E { A = 1, B }; @interface Q { int i; } - (void)m; @end DECLARE_EVENT(A, B)\n";
     bool (*const scans[])(const char *, const char *, size_t, cbm_sym_sink_t *, bool) = {cpp_scan_sse2, cpp_scan_avx2};
     cpp_tables_init();
@@ -601,6 +628,7 @@ SUITE(cpp_scan) {
     RUN_TEST(cpp_scan_named_by_macro);
     RUN_TEST(cpp_scan_macro_scopes);
     RUN_TEST(cpp_scan_tests);
+    RUN_TEST(cpp_scan_classes_inside_functions);
     RUN_TEST(cpp_scan_recovers);
     RUN_TEST(cpp_scan_survives_typing);
     RUN_TEST(cpp_scan_ends);

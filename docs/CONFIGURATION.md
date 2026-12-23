@@ -5,13 +5,18 @@
 | Global file extension mapping | `%APPDATA%\codebase-memory-mcp\config.json` | JSON, see below. |
 | Per-project file extension mapping | `<repo>\.codebase-memory.json` | Wins over the global file. |
 | Settings of the `config` command | `<cache>\_config.db` | Written by `codebase-memory-mcp config set/reset`. |
-| Index of C and C++ | `<cache>\<project>.names` | Symbols and tokens; one memory-mapped file per project, 1.1 GB for Unreal Engine. |
-| Description of it | `<cache>\<project>.names.json` | Remembered options, counts, files that broke a stage. |
+| Index of C and C++ | `<cache>\<project>.names` | Symbols and tokens; one memory-mapped file per project, 1.1 to 1.4 GB for Unreal Engine. After a few edits a server keeps a newer version in its memory instead of writing this file; `index_status` shows that under `update`. |
+| Description of it | `<cache>\<project>.names.json` | Remembered options, counts, files that could not be read or broke a stage. |
 | Graph of C# and Rust | `<cache>\<project>.db` | One SQLite database per project, 0.5 GB for Unreal Engine; missing after `mode=symbols`. |
 | Index logs | `<cache>\logs\` | Coverage reports, and the worker log of a failed or profiled index. |
 
 `<cache>` is `CBM_CACHE_DIR`, by default `%USERPROFILE%\.cache\codebase-memory-mcp`.
 What the indexer skips is controlled by [`.cbmignore`](cbmignore.md).
+
+Symbolic links and junctions, to folders and to files, are never followed: the same source would be indexed twice, and a
+link can lead out of the project or in a circle. Classes that are only reachable through one are not in the index.
+`index_repository` and `index_status` count such links in `warnings` and name the first five. To have them indexed, put the
+folder itself below the root, or index its real place as a project of its own.
 
 ## File extension mapping
 
@@ -34,7 +39,7 @@ codebase-memory-mcp config reset auto_index
 
 | Key | Default | Meaning |
 |---|---|---|
-| `auto_update` | `true` | Bring the index of C and C++ up to date before a question is answered. |
+| `auto_update` | `true` | Bring the index of C and C++ up to date before a question is answered; a few changes in memory, many on the disk. |
 | `auto_index` | `false` | Index the session project when an MCP session starts. |
 | `auto_index_limit` | `50000` | Largest number of files `auto_index` accepts for a new project. |
 | `auto_watch` | `false` | Watch session projects in a background thread and index again when git reports changes. C and C++ do not need it; the graph of C# and Rust is then new even before somebody asks. |

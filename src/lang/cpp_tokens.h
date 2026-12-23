@@ -1,5 +1,5 @@
-/* What the tokens of C and C++ below CBM_FIRST_NAME mean. Punctuation of one character stands for itself. The values are
- * stored in the index: a change needs a new NI_VERSION. */
+/* What the tokens of C and C++ below CBM_FIRST_NAME mean. Punctuation of one character stands for itself. The values
+ * are stored in the index: a change needs a new NI_VERSION. */
 #ifndef CBM_CPP_TOKENS_H
 #define CBM_CPP_TOKENS_H
 
@@ -22,8 +22,9 @@ enum {
     TK_ONE,
     /* Preprocessor lines end with TK_LINE_END. Lines of no interest are left out, and so is "#if 0". */
     TK_DEFINE,
-    TK_INCLUDE,          /* the file name follows as a name */
-    TK_INCLUDE_BY,       /* the macro follows that makes the file name, then "()" if it has arguments */
+    TK_INCLUDE,    /* the file name follows as a name */
+    TK_INCLUDE_BY, /* the macro follows that makes the file name, then "()" if it has arguments; TK_INCLUDE behind the
+                    * line if the file is known */
     TK_MACRO_PARAMETERS, /* stands between the name and the '(' of "#define NAME(a, b)" */
     TK_PASTE,            /* ## */
     TK_IF,

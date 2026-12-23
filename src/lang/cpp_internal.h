@@ -79,6 +79,9 @@ typedef struct {
 /* First row for the macro, NULL if the table does not know it. `*rows` = number of rows that apply. */
 const cpp_macro_t *cpp_macro_find(const char *text, uint32_t len, int *rows);
 
+/* Of a macro in "#include MACRO(File.h)": the path that it makes, with "$0" for its first argument. NULL: unknown. */
+const char *cpp_include_format(const char *text, uint32_t len);
+
 /* An unknown macro whose name says that its arguments exist already: IMPLEMENT_..., REGISTER_..., MOCK_... */
 bool cpp_macro_uses_names(const char *text, uint32_t len);
 

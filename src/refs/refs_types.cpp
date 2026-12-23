@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 
 namespace refs {
 
@@ -375,7 +376,8 @@ bool Resolver::is_generated(uint32_t name) const {
                             ix.name(name).starts_with(cbm_refs_names.generated_start));
 }
 
-// "#include <regex.h>" in third-party code is the header of the system, not our Regex.h, though the index has only that.
+// "#include <regex.h>" in third-party code is the header of the system, not our Regex.h, though the index has only
+// that.
 static bool is_accident(const RefIndex &ix, uint32_t file, const ni_link_t &link) {
     auto foreign = [&](uint32_t f) { return (ix.files[f].flags & CBM_FILEF_THIRD_PARTY) != 0; };
     std::string_view written = ix.name(link.name), path = ix.path(link.file);
@@ -397,8 +399,11 @@ const std::vector<uint32_t> &Resolver::includes_of(uint32_t file) {
             for (const ni_link_t *l = link; l < links.last; l++) { // they have the same order
                 if (l->name == v.name(i + 1)) {
                     link = l + 1;
-                    if (l->file != NONE && !is_inactive(file, i) && !is_accident(ix, file, *l)) {
+                    if (l->file != NONE && !is_inactive(file, i) && !is_accident(ix, file, *l) &&
+                        !shared.is_guess(file, *l)) {
                         out.push_back(l->file);
+                    } else if (l->file == NONE && shared.is_generated(l->name)) {
+                        out.insert(out.end(), shared.generated_includes.begin(), shared.generated_includes.end());
                     }
                     break;
                 }
@@ -435,24 +440,130 @@ const std::vector<uint32_t> &Resolver::included(uint32_t file) {
     return c.files;
 }
 
-// The best type or namespace of a group: the definition that is nearest to the file.
-// Is one of the group declared in the file or in one that it includes?
+// Who gets to know what the file declares, through #includes in any branch. The index takes the nearest file for the
+// name in an #include, but that may mean another one of this name, too: near `file` that counts.
+const Reach &Resolver::reach_of(uint32_t file) {
+    enum : size_t { FEW = 2000, NAMED = 16 };
+    if (const Reach *known = shared.reaches.find(file)) {
+        return *known;
+    }
+    // It can take milliseconds, and all threads ask for the same ones first.
+    std::lock_guard<std::mutex> only_one(shared.reach_locks[file % std::size(shared.reach_locks)]);
+    if (const Reach *known = shared.reaches.find(file)) {
+        return *known;
+    }
+    std::vector<uint32_t> out = {file};
+    seen_stamp.resize(ix.head->files);
+    seen_now++;
+    seen_stamp[file] = seen_now;
+    auto add = [&](uint32_t from, uint32_t to) {
+        if (seen_stamp[from] != seen_now && !(shared.is_foreign(from) && !shared.is_foreign(to))) {
+            seen_stamp[from] = seen_now;
+            out.push_back(from);
+        }
+    };
+    std::string_view own = ix.path(file);
+    for (const auto &[folder, files] : shared.outside) {
+        bool inside = own.find(folder) != own.npos;
+        for (size_t i = 0; inside && i < files.size(); i++) {
+            add(files[i], file);
+        }
+    }
+    for (size_t i = 0; i < out.size(); i++) {
+        for (uint32_t from : shared.included_by(out[i])) {
+            add(from, out[i]);
+        }
+        if (i >= NAMED) { // there can be very many
+            continue;
+        }
+        std::string_view path = ix.path(out[i]);
+        for (size_t cut = path.rfind('/'); cut && cut != path.npos; cut = path.rfind('/', cut - 1)) {
+            uint32_t name = ix.find_name(path.substr(cut + 1));
+            for (uint32_t from : ix.files_with(name)) {
+                Links links = shared.is_foreign(from) ? Links() : ix.links_of(from);
+                bool library = std::any_of(links.begin(), links.end(), [&](const ni_link_t &l) {
+                    return l.name == name && l.file != NONE && shared.is_foreign(l.file);
+                });
+                if (shared.is_foreign(from) == shared.is_foreign(out[i]) || library) {
+                    add(from, out[i]);
+                }
+            }
+        }
+    }
+    Reach r;
+    if (out.size() < FEW) {
+        std::sort(out.begin(), out.end());
+        r.few = std::move(out);
+    } else {
+        r.all.resize(ix.head->files);
+        for (uint32_t f : out) {
+            r.all[f] = true;
+        }
+    }
+    return *shared.reaches.store(file, std::move(r));
+}
+
+// "Foo.inl" and old headers need what stands in front of them where they are included.
+bool Resolver::is_around(uint32_t file, uint32_t other) {
+    enum { LONGEST = 4 };
+    const Reach &r = reach_of(other);
+    if (r.has(file)) {
+        return true;
+    }
+    Range above = shared.included_by(file);
+    for (int i = 0; i < LONGEST && above.size() == 1; i++) {
+        if (r.has(*above.begin())) {
+            return true;
+        }
+        above = shared.included_by(*above.begin());
+    }
+    return !above.empty() && std::all_of(above.begin(), above.end(), [&](uint32_t f) { return r.has(f); });
+}
+
+// "void f(class FName *);" declares it, though the index has no symbol for that.
+bool Resolver::mentions_type(uint32_t name, uint32_t file) const {
+    const ni_file_t &f = ix.files[file];
+    const uint32_t *names = ix.local_names + f.names;
+    uint32_t local = uint32_t(std::find(names, names + f.name_count, name) - names);
+    if (local == f.name_count) {
+        return false;
+    }
+    const uint16_t *t = ix.tokens + f.tokens;
+    std::vector<uint32_t> places;
+    find_tokens(t, f.token_count, uint16_t(CBM_FIRST_NAME + local), uint16_t(CBM_FIRST_NAME + local), places);
+    return std::any_of(places.begin(), places.end(),
+                       [&](uint32_t i) { return i && t[i - 1] >= K_CLASS && t[i - 1] <= K_ENUM; });
+}
+
+// How well the file knows one of the group.
 Resolver::Sight Resolver::visibility(Range g, uint32_t want, uint32_t file) {
     uint32_t key = want | 0x80000000u;
     CachedChoice &c = choice(g, file, key);
     if (c.first != g.first || c.file != file || c.want != key) {
-        Sight sight = NOT_THERE;
-        for (uint32_t s : g) {
-            if (wanted(s, want, file)) {
-                sight = HIDDEN;
-                bool other = (ix.file_marks[ix.decls[s].file] & FILE_OTHER_PLATFORM) && ix.decls[s].file != file;
-                if (!other && sees(file, ix.decls[s].file)) {
-                    sight = VISIBLE;
-                    break;
+        Sight best = NOT_THERE;
+        uint32_t type = NONE, last = NONE;
+        auto each = [&](auto look) {
+            last = NONE;
+            for (const uint32_t *s = g.begin(); s < g.end() && best != VISIBLE; s++) {
+                uint32_t there = ix.decls[*s].file;
+                if (there != last && wanted(*s, want, file)) {
+                    last = there;
+                    type = is_type_kind(ix.decls[*s].kind) ? *s : type;
+                    look(there);
                 }
             }
+        };
+        each([&](uint32_t there) {
+            bool other = (ix.file_marks[there] & FILE_OTHER_PLATFORM) && there != file;
+            best = !knows(file, there) ? std::max(best, HIDDEN) : other ? AROUND : VISIBLE;
+        });
+        if (best == HIDDEN && type != NONE && mentions_type(ix.decls[type].name, file)) {
+            best = VISIBLE;
         }
-        c = {g.first, file, key, uint32_t(sight), false};
+        if (best == HIDDEN) {
+            each([&](uint32_t there) { best = best == AROUND || is_around(file, there) ? AROUND : HIDDEN; });
+        }
+        c = {g.first, file, key, uint32_t(best), false};
     }
     return Sight(c.symbol);
 }
@@ -482,10 +593,12 @@ bool Resolver::is_self_alias(uint32_t symbol) const {
     return v.name(s.name_token - 1) == s.name && v.t[s.name_token - 2] != TK_SCOPE;
 }
 
+// The best one of a group: the definition that is nearest to the file.
 uint32_t Resolver::choose_uncached(Range g, uint32_t want, uint32_t file, bool *ambiguous) {
     uint32_t best = NONE;
     int best_score = -100000;
     bool tie = false;
+    bool distant = g.size() > 1 && file != NONE && visibility(g, want, file) == AROUND;
     for (uint32_t s : g) {
         const ni_decl_t &sym = ix.decls[s];
         if (!wanted(s, want, file)) {
@@ -506,9 +619,10 @@ uint32_t Resolver::choose_uncached(Range g, uint32_t want, uint32_t file, bool *
         if (g.size() > 1 && file != NONE) {
             bool aside = (flags & FILE_ASIDE) && !(ix.file_marks[file] & FILE_ASIDE);
             score += common_folders(ix.path(sym.file), ix.path(file)) * 4 - (aside ? 600 : 0) +
-                     (sees(file, sym.file)         ? 2000
-                      : is_core(ix.path(sym.file)) ? 1500
-                                                   : 0);
+                     (sees(file, sym.file)                   ? 2000
+                      : is_core(ix.path(sym.file))           ? 1500
+                      : distant && is_around(file, sym.file) ? 1000
+                                                             : 0);
             score -= !forward && is_inactive(sym.file, sym.decl_token) ? 400 : 0;
         }
         if (score > best_score) {
@@ -680,33 +794,29 @@ bool Resolver::find_member(const Type &cls, uint32_t name, uint32_t want, uint32
     return false;
 }
 
-void Resolver::read_usings(uint32_t file) {
-    if (usings_file == file) {
-        return;
+// "using namespace A;" and "using A::B;" of one file.
+const std::vector<Using> &Resolver::usings_of(uint32_t file) {
+    if (const std::vector<Using> *known = shared.usings.find(file)) {
+        return *known;
     }
-    usings_file = file;
-    usings.namespaces.clear();
-    usings.names.clear();
-    const ni_file_t &f = ix.files[file];
+    std::vector<Using> out;
+    std::vector<uint32_t> places;
     View v = file_view(file);
-    for (uint32_t i = 0; i < f.token_count; i++) {
-        if (v.t[i] != K_USING) {
-            continue;
-        }
+    find_tokens(v.t, v.count, K_USING, K_USING, places);
+    for (uint32_t i : places) {
         bool whole = v.at(i + 1) == K_NAMESPACE;
         Path p;
         if (!parse_path(v, i + 1 + whole, false, p) || v.at(p.next) != ';') {
             continue;
         }
         // Names are relative to the scope around; most are written in full.
-        uint32_t scope = 0;
+        uint32_t scope = 0, within = enclosing_scope(file, i);
         uint32_t parts = p.count - (whole ? 0 : 1);
         for (uint32_t k = 0; k < parts && scope != NONE; k++) {
             scope = ix.find_scope(scope, v.name(p.parts[k].at));
         }
         if (scope == NONE && !p.global) { // namespace UE::A { using namespace B; }
-            uint32_t around = enclosing_scope(file, i);
-            for (; around && scope == NONE; around = ix.scopes[around].parent) {
+            for (uint32_t around = within; around && scope == NONE; around = ix.scopes[around].parent) {
                 scope = around;
                 for (uint32_t k = 0; k < parts && scope != NONE; k++) {
                     scope = ix.find_scope(scope, v.name(p.parts[k].at));
@@ -716,12 +826,39 @@ void Resolver::read_usings(uint32_t file) {
         if (scope == NONE || !parts) {
             continue;
         }
-        if (whole) {
-            usings.namespaces.push_back(scope);
-        } else {
-            usings.names.push_back({v.name(p.parts[p.count - 1].at), scope});
+        uint32_t around = enclosing(file, i);
+        bool open = around == NONE || ix.decls[around].kind == CBM_SYM_NAMESPACE;
+        out.push_back({whole ? uint32_t(NONE) : v.name(p.parts[p.count - 1].at), scope, within, open});
+    }
+    return *shared.usings.store(file, std::move(out));
+}
+
+// Those of the file itself, and those that stand outside of functions and classes in what it includes.
+void Resolver::read_usings(uint32_t file) {
+    if (usings_file == file) {
+        return;
+    }
+    usings_file = file;
+    usings = usings_of(file);
+    for (Using &u : usings) {
+        u.within = 0; // it may be in a function
+    }
+    size_t own = usings.size();
+    for (uint32_t other : included(file)) {
+        for (const Using &u : usings_of(other)) {
+            auto same = [&](const Using &x) { return x.name == u.name && x.scope == u.scope && x.within == u.within; };
+            if (u.open && other != file && std::none_of(usings.begin() + ptrdiff_t(own), usings.end(), same)) {
+                usings.push_back(u);
+            }
         }
     }
+}
+
+bool Resolver::is_within(uint32_t scope, uint32_t outer) const {
+    while (scope != outer && scope) {
+        scope = ix.scopes[scope].parent;
+    }
+    return scope == outer;
 }
 
 Resolver::Found Resolver::lookup(uint32_t name, uint32_t want, const Context &c) {
@@ -756,24 +893,21 @@ Resolver::Found Resolver::lookup_uncached(uint32_t name, uint32_t want, const Co
         return f;
     }
     Reason why = WHY_NOT_FOUND;
-    Found hidden; // declared in files that are not included
+    Found around; // see Sight
     auto take = [&](uint32_t scope) {
         Range g = group(scope, name);
-        if (g.empty()) {
-            return false;
-        }
-        Sight sight = visibility(g, want, c.file);
-        if (sight == NOT_THERE) {
+        Sight known = g.empty() ? NOT_THERE : visibility(g, want, c.file);
+        if (known < AROUND) {
             return false;
         }
         f.group = g;
         f.scope = scope;
-        if (sight == VISIBLE) {
+        if (known == VISIBLE) {
             return true;
         }
-        if (!hidden && any_wanted(g, want & ~WANT_VALUE, c.file)) {
-            hidden = f;
-            hidden.likely = true;
+        if (!around) {
+            around = f;
+            around.likely = true;
         }
         f.group = {};
         return false;
@@ -805,11 +939,11 @@ Resolver::Found Resolver::lookup_uncached(uint32_t name, uint32_t want, const Co
         }
     }
     read_usings(c.file);
-    for (auto &u : usings.names) {
-        if (u.first == name && any_wanted(group(u.second, name), want, c.file)) {
-            f.group = group(u.second, name);
-            f.scope = u.second;
-            uint32_t cls = class_of_scope(u.second, c.file);
+    for (const Using &u : usings) {
+        if (Found there;
+            u.name == name && is_within(c.scope, u.within) && (there = look_into(u.scope, name, want, c.file))) {
+            f = there;
+            uint32_t cls = class_of_scope(u.scope, c.file);
             if (cls != NONE) {
                 f.owner.kind = T_CLASS;
                 f.owner.symbol = cls;
@@ -817,22 +951,80 @@ Resolver::Found Resolver::lookup_uncached(uint32_t name, uint32_t want, const Co
             return f;
         }
     }
-    for (uint32_t u : usings.namespaces) {
-        if (take(u)) {
+    for (const Using &u : usings) {
+        if (u.name == NONE && is_within(c.scope, u.within) && take(u.scope)) {
             return f;
         }
     }
-    if (hidden) {
-        return hidden;
+    if (around) {
+        return is_vague(around.group, want, c.file) ? Found::unclear() : around;
     }
     f = Found();
     f.why = why;
     return f;
 }
 
+// Several files define it, and nothing tells which one is meant: two versions of a library.
+bool Resolver::is_vague(Range g, uint32_t want, uint32_t file) {
+    uint32_t first = NONE;
+    for (uint32_t s : g) {
+        const ni_decl_t &d = ix.decls[s];
+        bool defines = is_type_kind(d.kind) || is_value_kind(d.kind);
+        if (defines && !(d.flags & CBM_SYMF_FORWARD) && wanted(s, want, file) && is_around(file, d.file)) {
+            if (first != NONE && first != d.file) {
+                return true;
+            }
+            first = d.file;
+        }
+    }
+    return false;
+}
+
+Resolver::Found Resolver::look_into(uint32_t scope, uint32_t name, uint32_t want, uint32_t file) {
+    Found f;
+    Range g = group(scope, name);
+    Sight known = g.empty() ? NOT_THERE : visibility(g, want, file);
+    if (known == AROUND && is_vague(g, want, file)) {
+        return Found::unclear();
+    }
+    if (known >= AROUND) {
+        f.group = g;
+        f.scope = scope;
+        f.likely = known == AROUND;
+    }
+    return f;
+}
+
+// Which of the wanted things of the group count: those that the file knows best. Two programs can use one name, for a
+// function and for a type.
+uint32_t Resolver::best_known(const Found &f, uint32_t want, uint32_t file) {
+    if (f.owner.kind == T_CLASS || f.group.size() < 2) {
+        return want;
+    }
+    uint32_t best = 0;
+    Sight most = NOT_THERE;
+    for (uint32_t one : {WANT_TYPE, WANT_VALUE, WANT_FUNCTION, WANT_NAMESPACE}) {
+        Sight known = want & one ? visibility(f.group, one, file) : NOT_THERE;
+        best = known > most ? one : known == most && known != NOT_THERE ? best | one : best;
+        most = std::max(most, known);
+    }
+    return best;
+}
+
 // The scope rules found nothing: headers have "using" directives of their own, functions are found by their arguments,
 // macros open namespaces. Accepted if all candidates are in one scope.
 Resolver::Found Resolver::lookup_anywhere(uint32_t name, uint32_t want, const Context &c, int args) {
+    enum : uint32_t { ANYWHERE = 1u << 20 };
+    uint64_t h = (uint64_t(name) << 32 | c.file) * 0x9E3779B97F4A7C15ull ^ uint64_t(args + 2) * 0xE7037ED1A0B428DBull;
+    CachedLookup &e = lookups[h >> 50];
+    if (e.name != name || e.file != c.file || e.want != (want | ANYWHERE) || e.scope != uint32_t(args)) {
+        Found f = lookup_anywhere_uncached(name, want, c, args); // may use the cache
+        e = {name, uint32_t(args), c.file, want | ANYWHERE, NONE, f};
+    }
+    return e.found;
+}
+
+Resolver::Found Resolver::lookup_anywhere_uncached(uint32_t name, uint32_t want, const Context &c, int args) {
     enum { MOST = 4000 };
     Found f;
     Range all = ix.symbols_named(name);
@@ -847,18 +1039,18 @@ Resolver::Found Resolver::lookup_anywhere(uint32_t name, uint32_t want, const Co
         if (!wanted(s, want, c.file) || (sym.flags & CBM_SYMF_FORWARD) || (sym.marks & CBM_PLACE_QUALIFIED)) {
             continue;
         }
-        bool visible = sees(c.file, sym.file);
-        if (scope_visible && !visible) {
-            continue;
-        }
-        const ni_file_t &there = ix.files[sym.file];
-        if ((there.flags & CBM_FILEF_THIRD_PARTY) && common_folders(ix.path(sym.file), ix.path(c.file)) < 5) {
-            continue;
-        }
         if (sym.parent != NONE && ix.decls[sym.parent].kind != CBM_SYM_NAMESPACE) {
             continue; // a member of a class that has nothing to do with this place
         }
         if (is_value_kind(sym.kind)) {
+            continue;
+        }
+        bool visible = knows(c.file, sym.file);
+        if (!visible && (scope_visible || f.why == WHY_AMBIGUOUS || scope == sym.scope)) {
+            continue; // it cannot change anything
+        }
+        const ni_file_t &there = ix.files[sym.file];
+        if ((there.flags & CBM_FILEF_THIRD_PARTY) && common_folders(ix.path(sym.file), ix.path(c.file)) < 5) {
             continue;
         }
         if (args >= 0) {
@@ -867,6 +1059,9 @@ Resolver::Found Resolver::lookup_anywhere(uint32_t name, uint32_t want, const Co
                 continue;
             }
         }
+        if (!visible && !is_around(c.file, sym.file)) {
+            continue;
+        }
         if (visible && !scope_visible) {
             scope = NONE; // what was found before was only a guess
             f.why = WHY_NOT_FOUND;
@@ -874,6 +1069,9 @@ Resolver::Found Resolver::lookup_anywhere(uint32_t name, uint32_t want, const Co
         }
         if (scope != NONE && scope != sym.scope) {
             f.why = WHY_AMBIGUOUS;
+            if (scope_visible) {
+                break;
+            }
         }
         scope = sym.scope;
     }
@@ -1156,6 +1354,12 @@ uint32_t Resolver::specialization(uint32_t cls, const Type *args, uint32_t count
 
 // The type or namespace that the first `parts` parts of a path name.
 Type Resolver::type_of_path(const View &v, const Path &p, uint32_t parts, const Context &c) {
+    if (parts == 1 || (parts == 2 && v.name(p.parts[0].at) == shared.n_standard)) {
+        auto number = shared.numbers.find(v.name(p.parts[parts - 1].at));
+        if (number != shared.numbers.end()) {
+            return number->second;
+        }
+    }
     Type t;
     t.why = WHY_NAME_UNKNOWN;
     uint32_t want = WANT_TYPE | (p.count > 1 || parts < p.count ? WANT_NAMESPACE : 0);
@@ -1172,21 +1376,14 @@ Type Resolver::type_of_path(const View &v, const Path &p, uint32_t parts, const 
         }
         Found f;
         if (k == 0 && p.global) {
-            f.group = group(0, name);
-            f.scope = 0;
-            t = type_from(f, name, args, arg_count, c);
+            t = type_from(look_into(0, name, want, c.file), name, args, arg_count, c);
             continue;
         }
         if (k > 0) {
             if (t.kind == T_NAMESPACE) {
                 Context inner = c;
-                f.group = group(t.symbol, name);
-                f.scope = t.symbol;
-                if (!any_wanted(f.group, want, c.file)) {
-                    f.group = {};
-                }
                 bool likely = t.likely;
-                t = type_from(f, name, args, arg_count, inner);
+                t = type_from(look_into(t.symbol, name, want, c.file), name, args, arg_count, inner);
                 t.likely |= likely;
                 continue;
             }
@@ -1605,6 +1802,10 @@ Type Resolver::value_type(uint32_t symbol, const Type *owner) {
             t = Type();
             t.kind = T_CLASS;
             t.symbol = uint32_t(type - ix.decls);
+        } else if (v.at(next) == '{' && next < first) {
+            t = Type();
+            t.kind = T_UNNAMED;
+            t.symbol = symbol;
         }
     }
     for (uint32_t i = first - 1; i >= next && i > s.decl_token; i--) {
@@ -1720,11 +1921,14 @@ Type Resolver::result_type(uint32_t symbol, const Type *owner, const Type *args,
     t.why = WHY_NO_RESULT;
     bool is_template = s.flags & CBM_SYMF_TEMPLATE;
     bool plain = !(owner && (owner->arg_count || owner->outer)) && !is_template;
+    if (s.parent != NONE && s.name == ix.decls[s.parent].name && is_class_kind(ix.decls[s.parent].kind)) {
+        Type cls; // a constructor
+        cls.kind = T_CLASS;
+        cls.symbol = s.parent;
+        return owner && owner->symbol == s.parent ? *owner : cls;
+    }
     if (const Type *known = plain ? shared.value_types.find(symbol) : nullptr) {
         return *known;
-    }
-    if (owner && s.parent == owner->symbol && s.name == ix.decls[owner->symbol].name) {
-        return *owner; // a constructor
     }
     if (s.flags & CBM_SYMF_VIA_MACRO) {
         return made_type(s.file, s.decl_token, s.name, true, context_of(symbol, owner));

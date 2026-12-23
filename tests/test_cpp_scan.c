@@ -420,8 +420,9 @@ TEST(cpp_scan_tests) {
     SAME("IMPLEMENT_SIMPLE_AUTOMATION_TEST(FT, \"My.Test\", F::A | F::B)\nbool FT::RunTest(const FString& P) { }\n"
          "TEST_CASE(\"a: b\", \"[x]\") { SECTION(\"z\") { } }\nTEST_CASE_METHOD(Fix, \"m\", \"[y]\") { }\n"
          "TEST_F(Suite, Works) { }\nMY_TEST(Other, Runs) { }\nTEST_CLASS(Cq, \"p\") { TEST_METHOD(One) { } int a; };",
-         "test FT|test My.Test|method FT::RunTest|test a: b|test m|test Suite::Works|test Other::Runs|test Cq|test "
-         "Cq::One|field Cq::a");
+         "test FT|test My.Test|method FT::RunTest|test a: b|test Fix::m|test Suite::Works|test Other::Runs|test "
+         "Cq|test Cq::One|field Cq::a");
+    SAME("IMPLEMENT_INSTANT_TEST_WITH_FIXTURE(Fix, FOne, \"a.b\") { }", "test Fix::a.b");
     PASS();
 }
 

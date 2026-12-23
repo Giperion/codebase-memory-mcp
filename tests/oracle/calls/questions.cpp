@@ -162,6 +162,26 @@ QuestionBook::QuestionBook(References &references) : references_(references) {
     }
 }
 
+// "MACRO(FText, Text)" declares Text_Lambda and _Text, too: they belong to Text. Empty if it is no such name.
+std::string QuestionBook::made_from(const Symbol &s) {
+    const Strings &lines = references_.index.lines(s.decl.file);
+    if (!s.has('M') || !is_indexed(s.decl.file) || s.decl.line < 1 || s.decl.line > (int)lines.size()) {
+        return "";
+    }
+    const std::string &text = lines[(size_t)s.decl.line - 1];
+    std::string name = last_name(s.name), best;
+    for (size_t i = text.find('('), end = 0; i < text.size(); i = std::max(end, i + 1)) {
+        for (end = i; end < text.size() && (isalnum((unsigned char)text[end]) || text[end] == '_'); end++) {}
+        std::string word = text.substr(i, end - i);
+        const NamedSymbol *there = word.size() > best.size() && word != name && name.find(word) != std::string::npos
+                                       ? references_.index.locate(s.decl.file, s.decl.line, word)
+                                       : nullptr;
+        best = there && there->line == s.decl.line ? word : best;
+    }
+    std::string scope = plain_scope(scope_of(s.name));
+    return best.empty() ? "" : scope.empty() ? best : scope + "::" + best;
+}
+
 void QuestionBook::collect_uses(uint32_t file) {
     const CallFile &r = references_.files[file];
     auto collect = [&](const std::vector<Use> &list, bool calls, Wanted &wanted) {
@@ -170,6 +190,10 @@ void QuestionBook::collect_uses(uint32_t file) {
             if (s && is_written(u) && can_be_judged(*s) &&
                 (calls ? is_named_call(u) : is_field_access(u) && s->kind == "field")) {
                 wanted[asked_name(*s)].insert(place_id(file, u.line));
+            }
+            std::string member = s && calls && is_written(u) && is_named_call(u) ? made_from(*s) : "";
+            if (!member.empty()) {
+                wanted[member].insert(place_id(file, u.line));
             }
         }
     };

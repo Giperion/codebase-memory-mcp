@@ -44,6 +44,7 @@ struct Target {
     bool sure = true;        // false: a limit was hit, some of `above` may be missing
     // Classes that share the text of their members, as FString and FAnsiString do: the one that was asked for.
     uint32_t as_class = NONE;
+    std::vector<uint32_t> made_names; // of a member that a macro declares: "_Text" and "Text_Lambda" for "Text"
     // Written by the header tool: "Foo", which calls Foo_Implementation, and the name "Execute_Foo", which calls Foo.
     uint32_t generated_caller = NONE, wrapper = NONE;
 };
@@ -81,10 +82,23 @@ struct Limits {
     }
 };
 
+struct Others { // places that mean something else, see cbm_ref_result_t
+    uint64_t all = 0, own = 0, in_text = 0, annotation = 0, local = 0, made = 0;
+    void add(const Others &o) {
+        all += o.all;
+        own += o.own;
+        in_text += o.in_text;
+        annotation += o.annotation;
+        local += o.local;
+        made += o.made;
+    }
+};
+
 struct Answer {
     std::vector<Place> places; // ordered by certainty, file and token
     uint64_t by_certainty[CBM_REF_CERTAINTY_COUNT] = {};
-    uint64_t left_out = 0, unlikely = 0, other = 0, files = 0;
+    uint64_t left_out = 0, unlikely = 0, files = 0;
+    Others other;
     uint64_t likely = 0;          // of the resolved ones, see cbm_ref_hit_t
     uint64_t why[WHY_COUNT] = {}; // of the unresolved ones
     uint64_t limited = 0;         // unresolved because of the work limit
@@ -105,12 +119,18 @@ class Engine {
   public:
     Engine(const RefIndex &ix, int threads);
 
-    // "AActor::Tick". `kinds`: bit mask of cbm_sym_kind_t; only what is declared in files [first_file, end_file).
-    // If the class only inherits the name, the target is that of the base class.
-    std::vector<Target> find(const char *text, uint32_t kinds, uint32_t first_file, uint32_t end_file);
+    struct Filter {
+        uint32_t kinds, first_file, end_file; // bit mask of cbm_sym_kind_t, 0 = all; files [first_file, end_file)
+        uint32_t line = 0;                    // of the declaration, 0 = any
+        bool takes(const ni_decl_t &d) const {
+            return (!kinds || (kinds >> d.kind & 1)) && d.file >= first_file && d.file < end_file &&
+                   (!line || d.line == line);
+        }
+    };
+    // "AActor::Tick". If the class only inherits the name, the target is that of the base class.
+    std::vector<Target> find(const char *text, const Filter &filter);
     // The last find("A::operator==") met several classes A, and one of them has no such operator.
     bool classes_without = false;
-    // The targets must have the same name.
     Answer uses(const std::vector<Target> &targets, const Limits &limits);
     // What the body of a function uses, in the order of the source.
     std::vector<Place> uses_in(uint32_t function, const Limits &limits);
@@ -154,7 +174,15 @@ class Engine {
         Body body;
         std::vector<uint32_t> tokens;
         std::vector<Member> members;
-        uint32_t places = 0; // looked at
+        struct Again {
+            uint32_t file, token;
+            bool unknown;
+            bool operator<(const Again &o) const {
+                return std::pair(file, token) < std::pair(o.file, o.token);
+            }
+        };
+        std::vector<Again> again; // too much work, unless the other places have done a part of it
+        uint32_t places = 0;      // looked at
     };
     std::unique_ptr<Shared> facts;
     std::vector<Worker> workers;
@@ -165,12 +193,15 @@ class Engine {
     bool is_over(const Limits &limits, Worker &w, Answer &part);
     struct Asked; // the targets of a question, by scope
     void look_at_file(uint32_t file, const Asked &asked, const Limits &limits, Worker &w, Answer &out);
-    void look_at_name(uint32_t file, uint32_t token, bool wrapper, const Asked &asked, const Limits &limits, Worker &w,
+    enum NameOf { OF_TARGET, OF_WRAPPER /* or of the class */, MADE_OF_TARGET };
+    void look_at_name(uint32_t file, uint32_t token, NameOf what, const Asked &asked, const Limits &limits, Worker &w,
                       Answer &out);
     bool look_at_object(uint32_t file, uint32_t token, const Asked &asked, Worker &w, Answer &out);
     void look_for_token(const Asked &asked, const Limits &limits, bool any_overload, std::vector<Answer> &parts);
     void look_at_token(uint32_t file, uint32_t token, bool sign, const Asked &asked, const Limits &limits, Worker &w,
                        Answer &out);
+    void look_again(const std::function<void(uint32_t, const std::vector<uint32_t> &, int)> &look_at,
+                    std::vector<Answer> &parts);
     void look_at_members(const Asked &asked, const Limits &limits, bool any_overload, std::vector<Answer> &parts);
     // Does the file name one of these classes or an alias of it, or include it? Else it is unlikely that it uses one.
     bool knows(uint32_t file, const std::vector<uint32_t> &classes, const std::vector<uint32_t> &names, Resolver &r);
@@ -178,12 +209,6 @@ class Engine {
     void generated_uses(uint32_t function, std::vector<Place> &out) const;
     void read_operators();
 
-    struct Filter {
-        uint32_t kinds, first_file, end_file;
-        bool takes(const ni_decl_t &d) const {
-            return (!kinds || (kinds >> d.kind & 1)) && d.file >= first_file && d.file < end_file;
-        }
-    };
     void finish(Target &t);
     uint32_t reflected(uint32_t scope, std::string_view name) const;
     std::vector<uint32_t> classes_named(const std::string &scope);
@@ -191,6 +216,8 @@ class Engine {
     std::vector<uint32_t> find_inherited(const std::string &scope, uint32_t name, const Filter &filter,
                                          std::vector<Target> &out);
     void find_friends(std::vector<uint32_t> &classes, uint32_t name, const Filter &filter, std::vector<Target> &out);
+    void find_made(const std::string &scope, uint32_t name, const Filter &filter, bool whole_words,
+                   std::vector<Target> &out);
     void find_generated(const std::string &scope, std::string_view name, std::vector<Target> &out);
     const std::vector<uint32_t> &aliases_of(uint32_t cls, bool foreign, uint64_t &unknown);
     bool has_token(const ni_decl_t &d, uint16_t token) const;

@@ -24,6 +24,8 @@ Resolver::Resolver(const RefIndex &ix, Shared &shared)
     n_assign = name("operator=");
     n_equal = name("operator==");
     n_initializer_list = name("initializer_list");
+    n_offsetof = name("offsetof");
+    n_builtin_offsetof = name("__builtin_offsetof");
 }
 Resolver::~Resolver() = default;
 
@@ -568,6 +570,54 @@ void Resolver::find_locals(Body &b) {
     }
 }
 
+uint32_t Resolver::class_of_method(uint32_t function) {
+    const ni_decl_t &s = ix.decls[function];
+    std::string_view name = ix.name(s.name), tail = cbm_refs_method.tail;
+    if (s.kind != CBM_SYM_FUNCTION || s.decl_token != s.name_token || !name.ends_with(tail)) {
+        return NONE;
+    }
+    uint32_t cls = ix.find_name(name.substr(0, name.size() - tail.size()));
+    Context c;
+    c.file = s.file;
+    c.scope = s.scope;
+    Found f = cls == NONE ? Found() : lookup(cls, WANT_TYPE, c);
+    uint32_t found = f ? choose(f.group, WANT_TYPE, s.file) : uint32_t(NONE);
+    return found != NONE && is_class_kind(ix.decls[found].kind) ? found : uint32_t(NONE);
+}
+
+Type Resolver::method_parameter(uint32_t cls) {
+    enum { REACH = 400 };
+    std::string wanted = cbm_refs_method.type;
+    uint32_t word = ix.find_name(cbm_refs_method.word);
+    std::vector<Type> above(1);
+    above[0].kind = T_CLASS;
+    above[0].symbol = cls;
+    bool found = false;
+    for (size_t i = 0; i < above.size() && !found; i++) {
+        const ni_decl_t &d = ix.decls[above[i].symbol];
+        View v = file_view(d.file);
+        uint32_t stop = d.decl_token > REACH ? d.decl_token - REACH : 0;
+        for (uint32_t k = d.decl_token; k-- > stop && v.t[k] != ';' && v.t[k] != '}' && !found;) {
+            if (v.name(k) == word && word != NONE && v.at(k + 1) == '=' && v.at(k + 2) == TK_STRING &&
+                source.load(ix, d.file)) {
+                const char *from = source.at(k + 2) + 1, *to = from;
+                while (isalnum(static_cast<unsigned char>(*to)) || *to == '_') {
+                    to++;
+                }
+                wanted.assign(from, to);
+                found = true;
+            }
+        }
+        add_bases(above, i, ix.decls[cls].file);
+    }
+    Context c;
+    c.file = ix.decls[cls].file;
+    uint32_t name = ix.find_name(wanted);
+    Type t = name == NONE ? Type() : type_from(lookup(name, WANT_TYPE, c), name, nullptr, 0, c);
+    t.ref = LVALUE_REF;
+    return t;
+}
+
 // "using namespace A; void B::f()": the scope of B is A::B.
 uint32_t Resolver::find_scope(uint32_t scope, uint32_t file) {
     if (!scope || class_of_scope(scope, file) != NONE) {
@@ -592,6 +642,7 @@ uint32_t Resolver::find_scope(uint32_t scope, uint32_t file) {
 }
 
 void Resolver::load(uint32_t file, uint32_t token, uint32_t symbol, Body &b) {
+    last_bracket = {};
     if (b.file == file && b.symbol == symbol && token >= b.first && token < b.last && b.round == scratch_round) {
         return;
     }
@@ -609,7 +660,9 @@ void Resolver::load(uint32_t file, uint32_t token, uint32_t symbol, Body &b) {
     const ni_decl_t *s = symbol == NONE ? nullptr : &ix.decls[symbol];
     bool whole = s && !(ix.is_class(*s) || s->kind == CBM_SYM_ENUM || s->kind == CBM_SYM_NAMESPACE);
     if (whole) {
+        const uint16_t *t = ix.tokens + ix.files[file].tokens;
         b.first = s->decl_token;
+        b.first -= (s->flags & CBM_SYMF_VIA_MACRO) && b.first && t[b.first] == '('; // with the name of the macro
         b.last = s->end_token;
         b.context.scope = s->kind == CBM_SYM_MACRO ? 0 : s->scope;
         b.context.declaration = symbol;
@@ -625,6 +678,11 @@ void Resolver::load(uint32_t file, uint32_t token, uint32_t symbol, Body &b) {
             Function f = function(symbol);
             b.context.constant = f.known && file_view(file).at(f.close + 1) == K_CONST;
             b.last += b.last < ix.files[file].token_count; // the closing brace may be left out by the scanner
+            if (uint32_t cls = class_of_method(symbol); cls != NONE) {
+                b.context.scope = ix.decls[cls].inner;
+                b.context.self.kind = T_CLASS;
+                b.context.self.symbol = cls;
+            }
         }
     } else { // the declaration around the place
         enum { REACH = 400 };
@@ -646,6 +704,11 @@ void Resolver::load(uint32_t file, uint32_t token, uint32_t symbol, Body &b) {
     b.view.match = b.match.data();
     if (whole) {
         find_locals(b);
+    }
+    if (uint32_t cls = whole ? class_of_method(symbol) : uint32_t(NONE); cls != NONE) {
+        uint32_t name = ix.find_name(cbm_refs_method.parameter);
+        b.locals.insert(b.locals.begin(),
+                        Local{name, 0, b.view.count, NONE, NONE, 0, 0, LOCAL_PLAIN, 2, method_parameter(cls), true});
     }
 }
 

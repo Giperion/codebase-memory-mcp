@@ -476,8 +476,8 @@ static const tool_def_t TOOLS[] = {
     {"find_references",
      "Who calls or uses a C or C++ function, field, type, macro or enum member, what a function "
      "calls, what overrides it: every place as file and line, by function. Resolved from the code, "
-     "not by text: use it instead of grep for usages. Tells exact places from calls through a base "
-     "class and unresolved ones, and gives the total and what cannot be seen.",
+     "not by text: use it instead of grep for usages. Tells exact places from likely ones, calls "
+     "through a base class and unresolved ones, and gives the total and what cannot be seen.",
      "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":"
      "\"UWorld::Tick, a bare name, ::Name (file level), or file:line of the declaration "
      "(World.cpp:8177).\"},"
@@ -490,10 +490,10 @@ static const tool_def_t TOOLS[] = {
      "\"description\":\"Levels of callers or callees.\"},"
      "\"kind\":{\"type\":\"string\",\"description\":\"If several symbols have the name: function, "
      "class, field, macro, enum_member ...\"},"
-     "\"path\":{\"type\":\"string\",\"description\":\"Only places below this folder.\"},"
+     "\"path\":{\"type\":\"string\",\"description\":\"Only places below this folder or in this file.\"},"
      "\"code\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Add the line of code.\"},"
      "\"unresolved\":{\"type\":\"boolean\",\"default\":false,\"description\":\"List the "
-     "unresolved places instead.\"},"
+     "unresolved places instead, also those of a name that nothing declares.\"},"
      "\"limit\":{\"type\":\"integer\",\"default\":100,\"minimum\":1,\"maximum\":1000},"
      "\"offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
      "\"project\":{\"type\":\"string\",\"description\":\"May be omitted in the project's folder or "
@@ -8972,20 +8972,21 @@ static char *index_names_inline(const char *args, const char *project, const cha
 }
 
 char *cbm_mcp_run_names_stage(const char *project, const atomic_int *cancel_requested,
-                              bool *written) {
+                              cbm_name_cache_t *cache, bool *written) {
     cbm_name_project_t known;
     *written = false;
     if (!cbm_name_project_load_file(project, &known)) {
         return cbm_mcp_text_result("the project has no index", true);
     }
     cbm_names_run_t names;
-    cbm_names_run_in_memory(&names, &known, cancel_requested);
+    cbm_names_run_in_memory(&names, &known, cancel_requested, cache);
     if (!names.report.too_much) {
         char *result = names_stage_result(&names);
         cbm_name_project_free(&known);
         return result;
     }
     cbm_names_run_free(&names);
+    cbm_name_cache_outdated(cache, project);
     *written = true;
     char *args = index_background_args(known.root, project, known.mode);
     char *stage_args = args ? index_args_with_stage(args, "names") : NULL;
@@ -11050,7 +11051,8 @@ static char *get_file_outline(cbm_mcp_server_t *srv, const char *args, const cha
 
     bool has_names = cbm_name_project_exists(project);
     const char *notice =
-        has_names ? cbm_index_update(srv->updates, project, &srv->pipeline_cancel_requested) : NULL;
+        has_names ? cbm_index_update(srv->updates, project, &srv->pipeline_cancel_requested, srv->names)
+                  : NULL;
     cbm_name_cache_renew(srv->names);
     cbm_store_t *store = resolve_store(srv, project);
     if (!store && !has_names) {
@@ -11102,10 +11104,14 @@ static char *get_file_outline(cbm_mcp_server_t *srv, const char *args, const cha
         if (from_names && notice) {
             cbm_tree_scalar_str(&sb, "outdated", notice);
         }
+        /* The full name of C and C++ ends with the name: that need not stand there twice. */
         static const char *const columns[] = {"name", "label", "lines", "qn"};
-        cbm_tree_table_header(&sb, "results", row_count, columns, 4);
+        static const char *const short_columns[] = {"qn", "label", "lines"};
+        cbm_tree_table_header(&sb, "results", row_count, from_names ? short_columns : columns,
+                              from_names ? 3 : 4);
         for (int i = 0; i < row_count; i++) {
             char lines[CBM_SZ_32];
+            bool one_line = from_names && rows[i].end_line <= rows[i].start_line;
             if (rows[i].start_line > 0) {
                 snprintf(lines, sizeof(lines), "%d-%d", rows[i].start_line,
                          rows[i].end_line > rows[i].start_line ? rows[i].end_line
@@ -11114,10 +11120,16 @@ static char *get_file_outline(cbm_mcp_server_t *srv, const char *args, const cha
                 lines[0] = '\0';
             }
             cbm_tree_row_begin(&sb);
-            cbm_tree_cell_str(&sb, rows[i].name, true);
+            cbm_tree_cell_str(&sb, from_names ? rows[i].qualified_name : rows[i].name, true);
             cbm_tree_cell_str(&sb, rows[i].label, false);
-            cbm_tree_cell_str(&sb, lines, false);
-            cbm_tree_cell_str(&sb, rows[i].qualified_name, false);
+            if (one_line) {
+                cbm_tree_cell_int(&sb, rows[i].start_line, false);
+            } else {
+                cbm_tree_cell_str(&sb, lines, false);
+            }
+            if (!from_names) {
+                cbm_tree_cell_str(&sb, rows[i].qualified_name, false);
+            }
             cbm_tree_row_end(&sb);
         }
         cbm_tree_scalar_int(&sb, "total", total);
@@ -11327,7 +11339,8 @@ static cbm_code_request_t code_request(cbm_mcp_server_t *srv, const char *projec
                                   .cancelled = &srv->pipeline_cancel_requested,
                                   .deadline = GetTickCount64() + CALL_LIMIT_MS,
                                   .choices = &srv->choices};
-    request.notice = cbm_index_update(srv->updates, project, &srv->pipeline_cancel_requested);
+    request.notice =
+        cbm_index_update(srv->updates, project, &srv->pipeline_cancel_requested, srv->names);
     cbm_name_cache_renew(srv->names);
     return request;
 }
@@ -11517,7 +11530,7 @@ static char *handle_find_references(cbm_mcp_server_t *srv, const char *args) {
         cbm_name_cache_trim(srv->names);
     }
     bool about_code = text != NULL;
-    if (!text && unknown && has_stored_graph(project)) {
+    if (unknown && has_stored_graph(project)) { /* also with a text: nothing declares the name, but C# may */
         refresh_graph_later(srv, project);
         result = trace_reference(srv, project, args);
         if (mcp_result_is_error(result)) {
@@ -11526,6 +11539,8 @@ static char *handle_find_references(cbm_mcp_server_t *srv, const char *args) {
         }
     }
     if (result) {
+        about_code = false;
+        free(text);
         free(error);
     } else {
         result = note_outdated(code_result(text, error), &request);

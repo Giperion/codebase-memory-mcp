@@ -16,12 +16,15 @@
 #include <yyjson/yyjson.h>
 
 typedef struct cbm_index_updates cbm_index_updates_t;
+struct cbm_name_cache;
 
 cbm_index_updates_t *cbm_index_updates_new(void);
 void cbm_index_updates_free(cbm_index_updates_t *updates); /* stops a running update */
 
-/* Does the work now. Returns NULL if the index is up to date, else why it may be behind; valid until the next call. */
-const char *cbm_index_update(cbm_index_updates_t *updates, const char *project, const atomic_int *cancelled);
+/* Does the work now. Returns NULL if the index is up to date, else why it may be behind; valid until the next call.
+ * `cache`: what this thread has open lets go of an old version before the new one takes its memory; or NULL. */
+const char *cbm_index_update(cbm_index_updates_t *updates, const char *project, const atomic_int *cancelled,
+                             struct cbm_name_cache *cache);
 /* Starts it, so that the first question need not wait. */
 void cbm_index_update_begin(cbm_index_updates_t *updates, const char *project);
 

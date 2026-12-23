@@ -1,7 +1,7 @@
-/* Versions of an index that only this process has. An edit of one file changes a gigabyte: names and files get other
- * numbers everywhere. In memory that costs nothing but time, on an SSD it wears. So the file is only written when a
- * good part of the sources has changed (see name_stage.h), and what differs from it is scanned again by the next
- * process.
+/* Versions of an index that only this process has. An edit of one file changes most of a gigabyte: names and files get
+ * other numbers everywhere. In memory that costs nothing but time, on an SSD it wears. So the file is only written when
+ * a good part of the sources has changed (see name_stage.h), and what differs from it is scanned again by the next
+ * process. Tokens and lines of unchanged files have no such numbers: they stay in the file, see ni_shared_t.
  *
  * Such a version was made from one state of the file. Somebody may replace that at any time, with an index that is
  * newer or older than this one: so the version stays until cbm_name_stage_run() has compared both with the sources. */
@@ -15,8 +15,8 @@ struct ni_memory {
     uint64_t file;    /* the version of the file that it was compared with */
     uint64_t version; /* of itself */
     uint64_t changed; /* bytes of sources, see cbm_name_index_changed() */
-    char *base;
-    uint64_t size;
+    ni_region_t region;
+    ni_shared_t shared; /* with a handle of its own */
     char *description;
     uint64_t description_version;
     int users; /* open indexes, and the list */
@@ -45,14 +45,90 @@ uint64_t ni_file_version(const wchar_t *path) {
     return hash ? hash : 1;
 }
 
-static void free_version(void *version) {
+/* ---- a region ---- */
+
+typedef PVOID(WINAPI *alloc_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
+typedef PVOID(WINAPI *map_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
+
+static void free_part(char *part, uint64_t size) {
     enum { STEP = 4 * 1024 * 1024 }; /* Windows lets no other thread get memory while it takes a piece back */
-    ni_memory_t *m = version;
-    for (uint64_t from = 0; from + STEP <= m->size; from += STEP) {
-        VirtualFree(m->base + from, STEP, MEM_DECOMMIT);
+    for (uint64_t from = 0; from + STEP <= size; from += STEP) {
+        VirtualFree(part + from, STEP, MEM_DECOMMIT);
     }
-    VirtualFree(m->base, 0, MEM_RELEASE);
-    atomic_fetch_sub(&all_bytes, m->size);
+    VirtualFree(part, 0, MEM_RELEASE);
+}
+
+/* Reserves all of it, cuts that into three and fills each part. Windows 10 1803 can do that. */
+static bool alloc_around(ni_region_t *r, const ni_shared_t *shared) {
+    enum { RESERVE = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, CUT = MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER };
+    enum { OWN = MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER };
+    HMODULE system = GetModuleHandleW(L"kernelbase.dll");
+    alloc_t alloc = system ? (alloc_t)(void *)GetProcAddress(system, "VirtualAlloc2") : NULL;
+    map_t map = system ? (map_t)(void *)GetProcAddress(system, "MapViewOfFile3") : NULL;
+    HANDLE self = GetCurrentProcess();
+    char *base =
+        alloc && map ? alloc(self, NULL, r->front + r->shared + r->back, RESERVE, PAGE_NOACCESS, NULL, 0) : NULL;
+    if (!base) {
+        return false;
+    }
+    char *middle = base + r->front, *back = middle + r->shared;
+    if (!VirtualFree(base, r->front, CUT)) {
+        VirtualFree(base, 0, MEM_RELEASE);
+        return false;
+    }
+    if (!VirtualFree(middle, r->shared, CUT)) {
+        VirtualFree(base, 0, MEM_RELEASE);
+        VirtualFree(middle, 0, MEM_RELEASE);
+        return false;
+    }
+    bool mapped = map(shared->section, self, middle, shared->offset, r->shared, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY,
+                      NULL, 0) != NULL;
+    if (mapped && alloc(self, base, r->front, OWN, PAGE_READWRITE, NULL, 0) &&
+        alloc(self, back, r->back, OWN, PAGE_READWRITE, NULL, 0)) {
+        r->base = base;
+        return true;
+    }
+    (void)(mapped ? UnmapViewOfFile(middle) : VirtualFree(middle, 0, MEM_RELEASE));
+    VirtualFree(base, 0, MEM_RELEASE);
+    VirtualFree(back, 0, MEM_RELEASE);
+    return false;
+}
+
+bool ni_region_alloc(ni_region_t *r, uint64_t front, const ni_shared_t *shared, uint64_t back) {
+    *r = (ni_region_t){NULL, front, shared ? shared->size : 0, back};
+    if (shared) {
+        return alloc_around(r, shared);
+    }
+    r->base = VirtualAlloc(NULL, front, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    return r->base != NULL;
+}
+
+bool ni_region_protect(const ni_region_t *r) {
+    DWORD before;
+    return VirtualProtect(r->base, r->front, PAGE_READONLY, &before) &&
+           (!r->shared || VirtualProtect(r->base + r->front + r->shared, r->back, PAGE_READONLY, &before));
+}
+
+void ni_region_free(ni_region_t *r) {
+    if (r->base) {
+        free_part(r->base, r->front);
+    }
+    if (r->base && r->shared) {
+        UnmapViewOfFile(r->base + r->front);
+        free_part(r->base + r->front + r->shared, r->back);
+    }
+    *r = (ni_region_t){0};
+}
+
+/* ---- the versions ---- */
+
+static void free_version(void *version) {
+    ni_memory_t *m = version;
+    atomic_fetch_sub(&all_bytes, m->region.front + m->region.back);
+    ni_region_free(&m->region);
+    if (m->shared.section) {
+        CloseHandle(m->shared.section);
+    }
     free(m->description);
     free(m->path);
     free(m);
@@ -91,7 +167,11 @@ ni_memory_t *ni_memory_take(const wchar_t *path) {
 }
 
 const char *ni_memory_base(const ni_memory_t *m) {
-    return m->base;
+    return m->region.base;
+}
+
+ni_shared_t ni_memory_shared(const ni_memory_t *m) {
+    return m->shared;
 }
 
 void ni_memory_release(ni_memory_t *m) {
@@ -111,7 +191,8 @@ static void forget(const wchar_t *path) {
     ReleaseSRWLockExclusive(&lock);
 }
 
-bool ni_memory_publish(const wchar_t *path, uint64_t file, uint64_t changed, char *base, uint64_t size) {
+bool ni_memory_publish(const wchar_t *path, uint64_t file, uint64_t changed, const ni_region_t *region,
+                       const ni_shared_t *shared) {
     static uint64_t versions; /* below the lock */
     ni_memory_t *m = calloc(1, sizeof(*m));
     wchar_t *copy = m ? _wcsdup(path) : NULL;
@@ -119,6 +200,12 @@ bool ni_memory_publish(const wchar_t *path, uint64_t file, uint64_t changed, cha
         free(m);
         return false;
     }
+    ni_shared_t own = shared ? *shared : (ni_shared_t){0};
+    HANDLE self = GetCurrentProcess(), handle = NULL;
+    if (own.section && !DuplicateHandle(self, own.section, self, &handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        own = (ni_shared_t){0}; /* the next version is a whole one again */
+    }
+    own.section = handle;
     forget(path);
     AcquireSRWLockExclusive(&lock);
     *m = (ni_memory_t){.next = first,
@@ -126,11 +213,11 @@ bool ni_memory_publish(const wchar_t *path, uint64_t file, uint64_t changed, cha
                        .file = file,
                        .version = file ^ (++versions * 0x9E3779B97F4A7C15ull),
                        .changed = changed,
-                       .base = base,
-                       .size = size,
+                       .region = *region,
+                       .shared = own,
                        .users = 1};
     first = m;
-    atomic_fetch_add(&all_bytes, size);
+    atomic_fetch_add(&all_bytes, region->front + region->back);
     ReleaseSRWLockExclusive(&lock);
     return true;
 }

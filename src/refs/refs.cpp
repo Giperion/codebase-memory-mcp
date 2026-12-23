@@ -100,8 +100,9 @@ class Question {
 
     struct Node { // of a chain
         Place place;
-        uint32_t symbol;
+        uint32_t symbol; // NONE: file level
         int level, next, places;
+        bool ends = false; // no function: nobody calls it
     };
     // By level, and the targets themselves in front: scope, name and "is it a macro?" -> number of the node, or -1.
     typedef std::map<std::pair<uint64_t, bool>, int> Seen;
@@ -109,7 +110,7 @@ class Question {
     static std::pair<uint64_t, bool> key_of(const ni_decl_t &d) {
         return {uint64_t(d.scope) << 32 | d.name, d.kind == CBM_SYM_MACRO};
     }
-    void add_node(Seen &seen, uint32_t symbol, const Place &place, int level, int next);
+    void add_node(Seen &seen, uint32_t symbol, const Place &place, int level, int next, bool ends = false);
     void add_callers(Seen &seen, const std::vector<int> &from, int level);
     void add_callees(Seen &seen, const std::vector<int> &from, int level);
 };
@@ -168,7 +169,11 @@ const cbm_ref_symbol_t *Question::made_symbol(const Use &use) {
 void Question::find_targets() {
     uint32_t first, end;
     find_files(query->declared_in, first, end);
-    targets = engine.find(query->name ? query->name : "", query->kinds, first, end);
+    if (query->declared_at) { // Spirv.hpp, not Spirv.hpp11
+        first = query->declared_in ? ix.find_file(query->declared_in) : uint32_t(NONE);
+        end = first == NONE ? first : first + 1;
+    }
+    targets = engine.find(query->name ? query->name : "", {query->kinds, first, end, query->declared_at});
     if (engine.classes_without && !targets.empty()) {
         incomplete("another class of this name has no such operator in the sources: a macro may write it");
     }
@@ -183,8 +188,9 @@ void Question::find_targets() {
             auto rank = [&](uint32_t x) {
                 const ni_decl_t &d = ix.decls[x];
                 bool aside = (ix.file_marks[d.file] & FILE_ASIDE) || (ix.files[d.file].flags & CBM_FILEF_THIRD_PARTY);
-                return ((d.flags & CBM_SYMF_FORWARD) ? 0 : 8) + (aside ? 0 : 4) +
-                       ((d.flags & CBM_SYMF_DEFINITION) ? 2 : 0) +
+                return ((d.flags & CBM_SYMF_FORWARD) ? 0 : 16) +
+                       (d.kind == CBM_SYM_TEST ? 0 : 8) + // a method that has its name from a test of the fixture
+                       (aside ? 0 : 4) + ((d.flags & CBM_SYMF_DEFINITION) ? 2 : 0) +
                        ((ix.file_marks[d.file] & FILE_OTHER_PLATFORM) ? 0 : 1);
             };
             best = rank(s) > rank(best) ? s : best;
@@ -194,7 +200,7 @@ void Question::find_targets() {
         made.made = t.name;
         made.owner = best;
         memory->targets.push_back({*(t.generated ? made_symbol(made) : member(best, t.as_class)), int(t.symbols.size()),
-                                   t.is_virtual, t.as_class != NONE || t.generated, 0});
+                                   t.is_virtual, t.as_class != NONE || t.generated, 0, 0});
     }
 }
 
@@ -202,6 +208,17 @@ void Question::find_targets() {
 
 void Question::incomplete(const std::string &why) {
     memory->reason += (memory->reason.empty() ? "" : "; ") + why;
+}
+
+// Of thousands of places some take too much work or not, depending on what was asked before: no digits that would
+// change with the next question.
+static std::string about(uint64_t n) {
+    enum { EXACT = 1000 };
+    uint64_t unit = 1;
+    while (n / unit >= EXACT / 10) {
+        unit *= 10;
+    }
+    return n < EXACT ? std::to_string(n) : "about " + std::to_string((n + unit / 2) / unit * unit);
 }
 
 // What this way of asking cannot find at all.
@@ -240,10 +257,10 @@ void Question::finish() {
         incomplete(std::to_string(ix.truncated_files) + " files have too many names and are not fully indexed");
     }
     if (limited) {
-        incomplete(std::to_string(limited) + " places were given up: too much work");
+        incomplete(about(limited) + " places were given up: too much work");
     }
     if (signs) {
-        incomplete(std::to_string(signs) + " places with this operator sign have operands of unknown type");
+        incomplete(about(signs) + " places with this operator sign have operands of unknown type");
     }
     if (changed) {
         incomplete(std::to_string(changed) + " places are in files that have changed since they were indexed");
@@ -366,7 +383,12 @@ void Question::count(const Answer &answer) {
     out->likely += answer.likely;
     out->left_out += answer.left_out;
     out->unlikely += answer.unlikely;
-    out->other += answer.other;
+    out->other += answer.other.all;
+    out->own += answer.other.own;
+    out->in_text += answer.other.in_text;
+    out->annotation += answer.other.annotation;
+    out->local += answer.other.local;
+    out->made += answer.other.made;
     out->files += answer.files;
     limited += answer.limited;
     signs += answer.signs;
@@ -390,6 +412,8 @@ void Question::uses(bool calls_only) {
     for (const Place &p : answer.places) {
         if (p.target >= 0) {
             memory->targets[size_t(p.target)].places++;
+            memory->targets[size_t(p.target)].likely += p.use.likely;
+            out->likely_through_base += p.use.likely && p.certainty == CBM_REF_THROUGH_BASE;
         }
     }
     // To tell the targets apart the class of a function was enough; those that are listed get their overload.
@@ -492,12 +516,16 @@ void Question::overrides(bool up) {
 
 // ---- chains ----
 
-void Question::add_node(Seen &seen, uint32_t s, const Place &place, int level, int next) {
-    auto it = seen.emplace(key_of(ix.decls[s]), int(nodes.size()));
+void Question::add_node(Seen &seen, uint32_t s, const Place &place, int level, int next, bool ends) {
+    enum : uint64_t { FILE_LEVEL = 1ull << 63 };
+    auto key = s == NONE ? std::pair<uint64_t, bool>(FILE_LEVEL | place.file, false) : key_of(ix.decls[s]);
+    auto it = seen.emplace(key, int(nodes.size()));
     if (it.second) {
-        nodes.push_back({place, s, level, next, 1});
+        nodes.push_back({place, s, level, next, 1, ends});
     } else if (it.first->second >= 0 && nodes[size_t(it.first->second)].level == level) {
         nodes[size_t(it.first->second)].places++;
+    } else {
+        out->again++;
     }
 }
 
@@ -530,13 +558,12 @@ void Question::add_callers(Seen &seen, const std::vector<int> &from, int level) 
         Answer answer = engine.uses(n.second.first, all);
         count(answer);
         for (const Place &p : answer.places) {
-            if (p.around == NONE || !calls(p.use)) {
+            if (!calls(p.use)) {
                 continue;
             }
-            const ni_decl_t &d = ix.decls[p.around];
-            if (is_function_kind(d.kind) || d.kind == CBM_SYM_MACRO) { // who uses the macro calls it, too
-                add_node(seen, p.around, p, level, n.second.second[size_t(p.target)]);
-            }
+            uint8_t kind = p.around == NONE ? 0 : ix.decls[p.around].kind; // who uses a macro calls it, too
+            bool goes_on = is_function_kind(kind) || kind == CBM_SYM_MACRO;
+            add_node(seen, p.around, p, level, n.second.second[size_t(p.target)], !goes_on);
         }
     }
 }
@@ -571,11 +598,15 @@ void Question::chain(int levels, bool down) {
         size_t before = nodes.size();
         down ? add_callees(seen, from, level) : add_callers(seen, from, level);
         from.clear();
-        for (size_t i = before; i < nodes.size() && from.size() < most; i++) {
-            from.push_back(int(i));
+        size_t functions = 0;
+        for (size_t i = before; i < nodes.size(); i++) {
+            functions += !nodes[i].ends;
+            if (!nodes[i].ends && from.size() < most) {
+                from.push_back(int(i));
+            }
         }
-        if (nodes.size() - before > most && level < levels) {
-            incomplete("only " + std::to_string(most) + " of the " + std::to_string(nodes.size() - before) +
+        if (functions > most && level < levels) {
+            incomplete("only " + std::to_string(most) + " of the " + std::to_string(functions) +
                        " functions of level " + std::to_string(level) + " were followed");
         }
         if ((stopped |= limits.is_over())) {

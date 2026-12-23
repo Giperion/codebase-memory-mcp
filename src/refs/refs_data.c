@@ -10,6 +10,10 @@ const char *const cbm_refs_platform_folders[] = {"/Mac/",        "/Linux/",    "
 const char *const cbm_refs_source_tails[] = {".c", ".cpp", ".cc", ".cxx", ".m", ".mm", ".ispc", ".c++", NULL};
 const char *const cbm_refs_dialect_tails[] = {".ispc", ".isph", NULL};
 const char cbm_refs_core_folder[] = "Engine/Source/Runtime/Core/Public/";
+const char cbm_refs_generated_tail[] = ".generated.h";
+const char cbm_refs_generated_includes[] = "Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectMacros.h "
+                                           "Engine/Source/Runtime/CoreUObject/Public/UObject/ReflectedTypeAccessors.h "
+                                           "Engine/Source/Runtime/CoreUObject/Public/UObject/ScriptMacros.h";
 
 const char cbm_refs_defined_1[] =
     "WITH_EDITOR WITH_EDITORONLY_DATA WITH_ENGINE WITH_COREUOBJECT WITH_UNREAL_DEVELOPER_TOOLS "
@@ -26,9 +30,17 @@ const char cbm_refs_defined_0[] =
     "WITH_VERSE_VM NO_CVARS NO_LOGGING __UNREAL__ HLSL __HLSL_VERSION __INTELLISENSE__ __APPLE__ __linux__ "
     "__ANDROID__ __GNUC__ __MINGW32__ __EMSCRIPTEN__ __cplusplus_cli __ORBIS__ __CYGWIN__ __INTEL_LLVM_COMPILER "
     "__arm__ __aarch64__ _M_ARM _M_ARM64 _M_ARM64EC _M_IX86 __i386__ __ppc64__ __LP64__ _MANAGED _M_CEE";
+const char cbm_refs_predefined[] =
+    "__FUNCTION__ __FUNCDNAME__ __FUNCSIG__ __PRETTY_FUNCTION__ __func__ __FILE__ __LINE__ __DATE__ __TIME__ "
+    "__COUNTER__ __cplusplus __STDC__ __STDC_VERSION__ __has_include __has_attribute __has_cpp_attribute "
+    "__has_builtin __has_feature __has_extension __has_warning __declspec __attribute__";
 const char cbm_refs_api_tail[] = "_API";
 const char cbm_refs_text_macros[] = "TEXT TEXTVIEW";
 const char cbm_refs_same_macros[] = "ensure LIKELY UNLIKELY";
+
+const char cbm_refs_specifier_macros[] =
+    "UCLASS USTRUCT UENUM UINTERFACE UPROPERTY UFUNCTION UDELEGATE UMETA UPARAM RIGVM_METHOD";
+const char cbm_refs_function_specifiers[] = "ReplicatedUsing BlueprintGetter BlueprintSetter Getter Setter";
 
 const char cbm_refs_signs[] = "<=> <<= >> << == != <= >= += -= *= /= %= &= |= ^= ++ -- && || -> [] () "
                               "+ - * / % & | ^ ~ ! < > =";
@@ -49,6 +61,19 @@ const cbm_refs_transform_t cbm_refs_transforms[] = {
     {"TConditional conditional conditional_t", 1, 0, true},
     {NULL, 0, 0, false},
 };
+
+const cbm_refs_number_t cbm_refs_numbers[] = {
+    {"int8_t", 1, true},
+    {"uint8_t", 1, false},
+    {"int16_t", 2, true},
+    {"uint16_t", 2, false},
+    {"int32_t", 4, true},
+    {"uint32_t", 4, false},
+    {"int64_t intptr_t ptrdiff_t ssize_t intmax_t", 8, true},
+    {"uint64_t uintptr_t size_t uintmax_t", 8, false},
+    {NULL, 0, false},
+};
+const char cbm_refs_standard_scope[] = "std";
 
 const char cbm_refs_pointer_classes[] =
     "TSharedPtr TSharedRef TUniquePtr TObjectPtr TWeakObjectPtr TStrongObjectPtr TRefCountPtr TNonNullPtr "
@@ -90,5 +115,7 @@ const cbm_refs_names_t cbm_refs_names = {
     .make_and_assign = "SAssignNew",
     .made = "TSharedRef",
 };
+
+const cbm_refs_method_t cbm_refs_method = {"_Execute", "ExecuteContext", "FRigVMExecuteContext", "ExecuteContext"};
 
 const char cbm_refs_body_tails[] = "_Implementation _Validate";

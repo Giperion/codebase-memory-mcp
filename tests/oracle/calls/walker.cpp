@@ -119,6 +119,9 @@ static const char *kind_name(CXCursor c) {
         return "conversion";
     case CXCursor_MacroDefinition:
         return "macro";
+    case CXCursor_Namespace:
+    case CXCursor_NamespaceAlias:
+        return "namespace";
     default:
         return "other";
     }
@@ -591,6 +594,8 @@ class Walker {
             kind = access(c, &f);
         } else if (is_type(r.kind)) {
             kind = "type";
+        } else if (r.kind == CXCursor_Namespace || r.kind == CXCursor_NamespaceAlias) {
+            kind = "namespace";
         }
         if (kind) {
             int id = symbol(r);
@@ -882,7 +887,7 @@ class Walker {
             call(c, *up);
         } else if (up && ((c.kind >= CXCursor_TypeRef && c.kind <= CXCursor_VariableRef) ||
                           c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_MemberRefExpr)) {
-            if (c.kind != CXCursor_NamespaceRef && c.kind != CXCursor_LabelRef && c.kind != CXCursor_CXXBaseSpecifier) {
+            if (c.kind != CXCursor_LabelRef && c.kind != CXCursor_CXXBaseSpecifier) {
                 use(c, *up);
             }
         }

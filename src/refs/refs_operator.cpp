@@ -85,8 +85,8 @@ Resolver::NameIs Resolver::name_is(const View &v, uint32_t i) {
     case USE_CALL:
     case USE_FUNCTION:
         return IS_TEMPLATE;
-    case USE_VALUE:
-        return IS_VALUE;
+    case USE_VALUE: // "template <class T> constexpr bool TIsPod_V"
+        return use.symbol != NONE && ix.decls[use.symbol].flags & CBM_SYMF_TEMPLATE ? IS_TEMPLATE : IS_VALUE;
     case USE_MACRO:
         return use.symbol != NONE && takes_arguments(use.symbol) ? IS_TEMPLATE : IS_UNKNOWN;
     default:
@@ -324,6 +324,56 @@ bool Resolver::takes_everything(uint32_t function, const std::vector<Type> &type
     return true;
 }
 
+const std::vector<uint32_t> &Resolver::needs_of(uint32_t function) {
+    if (const std::vector<uint32_t> *known = shared.needs.find(function)) {
+        return *known;
+    }
+    std::vector<uint32_t> out, names;
+    const ni_decl_t &d = ix.decls[function];
+    View v = file_view(d.file);
+    Function f = this->function(function);
+    for (uint32_t i = f.open + 1; f.known && i < f.close; i++) {
+        if (v.is_name(i) && (v.at(i + 1) == ',' || i + 1 == f.close)) {
+            names.push_back(v.name(i));
+        }
+    }
+    for (uint32_t i = d.body_token; d.body_token != NONE && i + 3 < d.end_token; i++) {
+        if (v.is_name(i) && v.t[i + 1] == '.' && v.is_name(i + 2) && v.t[i + 3] == '(' && v.t[i - 1] != '.' &&
+            std::find(names.begin(), names.end(), v.name(i)) != names.end()) {
+            out.push_back(v.name(i + 2));
+        }
+    }
+    return *shared.needs.store(function, std::move(out));
+}
+
+bool Resolver::is_meant(uint32_t function, const std::vector<Type> &types, const Context &c) {
+    std::vector<Type> own;
+    const std::vector<Type> &all = parameters(function, Type(), own);
+    if (all.empty() ||
+        !std::all_of(all.begin(), all.end(), [](const Type &t) { return t.kind == T_PARAM && !t.pointers; })) {
+        return true;
+    }
+    uint32_t scope = ix.decls[function].scope;
+    bool seen = is_within(c.scope, scope), has_class = false, fits = needs_of(function).empty();
+    for (const Type &t : types) {
+        fits |= t.kind != T_CLASS && t.kind != T_BUILTIN && !t.pointers; // unknown: it may have them
+        if (!is_object(t) || is_enum(t)) {
+            continue;
+        }
+        has_class = true;
+        seen |= is_within(ix.decls[t.symbol].scope, scope);
+        for (uint32_t name : needs_of(function)) {
+            Found f;
+            fits |= find_member(t, name, WANT_FUNCTION, c.file, f);
+        }
+    }
+    read_usings(c.file);
+    for (const Using &u : usings) {
+        seen |= u.name == NONE && u.scope == scope && is_within(c.scope, u.within);
+    }
+    return has_class && seen && fits;
+}
+
 // ---- which function ----
 
 uint32_t Resolver::operator_key(uint32_t symbol, size_t parameter) {
@@ -387,6 +437,9 @@ Resolver::Candidate Resolver::find_operator(uint32_t name, const std::vector<Typ
                     return; // no enumeration is converted to another one: many are called "Type"
                 }
             }
+            if (owner.kind != T_CLASS && !is_meant(s, types, c)) {
+                return;
+            }
             int fit = judge_arguments(s, wanted, types.data() + first, given);
             if (fit <= HOPELESS) {
                 return;
@@ -439,9 +492,9 @@ Resolver::Candidate Resolver::find_operator(uint32_t name, const std::vector<Typ
     auto consider_all = [&](const std::vector<uint32_t> &symbols, bool vague) {
         for (uint32_t s : symbols) {
             uint32_t there = ix.decls[s].file;
-            if (wanted(s, WANT_FUNCTION, c.file) &&
-                (!vague || sees(c.file, there) || is_core(ix.path(there)))) { // a template that takes everything
-                consider(s, Type(), sees(c.file, there) ? 0 : is_core(ix.path(there)) ? -FIT : -3 * FIT, 0);
+            bool known = knows(c.file, there); // else no template that takes everything
+            if (wanted(s, WANT_FUNCTION, c.file) && (known || (!vague && is_around(c.file, there)))) {
+                consider(s, Type(), sees(c.file, there) ? 0 : known ? -FIT : -3 * FIT, 0);
             }
         }
     };
@@ -557,8 +610,11 @@ Use Resolver::resolve_sign_once(Body &b, uint32_t i, uint32_t wanted) {
         return type.kind == T_PARAM || type.kind == T_AUTO ? WHY_DEPENDENT : type.why ? type.why : WHY_TYPE_UNKNOWN;
     };
     if (!i || before == K_OPERATOR || (i > 1 && v.t[i - 2] == K_OPERATOR && (before == '>' || before == '(')) ||
-        b.symbol == NONE || ix.decls[b.symbol].kind == CBM_SYM_MACRO) {
-        return use; // "operator==" itself
+        b.symbol == NONE || ix.decls[b.symbol].kind == CBM_SYM_MACRO || b.origin[i] == ix.decls[b.symbol].name_token) {
+        return use; // "operator==" and "~FType" themselves
+    }
+    if (t == TK_ARROW && is_trailing(b, v, i)) {
+        return use;
     }
     bool behind = ends_operand(v, i - 1);
     std::vector<Type> types;
@@ -681,7 +737,8 @@ Use Resolver::resolve_sign_once(Body &b, uint32_t i, uint32_t wanted) {
     use.symbol = chosen.symbol;
     use.owner = chosen.owner.kind == T_CLASS ? chosen.owner.symbol : uint32_t(NONE);
     use.decided = use.called = true;
-    use.likely = types[0].likely;
+    use.likely = types[0].likely ||
+                 (chosen.owner.kind != T_CLASS && !knows(c.file, ix.decls[chosen.symbol].file)); // of a namespace
     return use;
 }
 

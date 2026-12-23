@@ -134,7 +134,18 @@ typedef struct {
     cbm_third_party_t third_party;
     bool rescan, in_memory;
     const atomic_int *cancelled;
+    cbm_name_cache_t *cache; /* see cbm_names_run_in_memory() */
 } stage_choice_t;
+
+typedef struct {
+    cbm_name_cache_t *cache;
+    const char *project;
+} holder_t;
+
+static void let_go(void *context) {
+    const holder_t *holder = context;
+    cbm_name_cache_outdated(holder->cache, holder->project);
+}
 
 static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, stage_choice_t choice) {
     char index_path[CBM_SZ_4K];
@@ -147,6 +158,7 @@ static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, stag
     (void)cbm_mkdir_p(directory, 0755);
     bool is_auto = _stricmp(run->project.uproject, "auto") == 0;
     bool is_none = _stricmp(run->project.uproject, "none") == 0;
+    holder_t holder = {choice.cache, run->project.name};
     cbm_name_stage_opts_t opts = {
         .root = run->project.root,
         .index_path = index_path,
@@ -157,6 +169,8 @@ static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, stag
                  same_path(last->root, run->project.root),
         .cancelled = choice.cancelled,
         .in_memory = choice.in_memory,
+        .on_new = let_go,
+        .on_new_context = &holder,
     };
     long workers = 0;
     if (cbm_env_long("CBM_WORKERS", &workers) && workers > 0) {
@@ -187,7 +201,8 @@ static void take_report(cbm_name_project_t *p, const cbm_name_report_t *r) {
     take_reported_files(p, r);
 }
 
-void cbm_names_run_in_memory(cbm_names_run_t *run, const cbm_name_project_t *last, const atomic_int *cancelled) {
+void cbm_names_run_in_memory(cbm_names_run_t *run, const cbm_name_project_t *last, const atomic_int *cancelled,
+                             cbm_name_cache_t *cache) {
     *run = (cbm_names_run_t){0};
     cbm_name_project_t *p = &run->project;
     p->name = _strdup(last->name);
@@ -197,7 +212,7 @@ void cbm_names_run_in_memory(cbm_names_run_t *run, const cbm_name_project_t *las
     p->uproject = _strdup(last->uproject && last->uproject[0] ? last->uproject : "auto");
     p->third_party = _strdup(last->third_party && last->third_party[0] ? last->third_party : "used");
     set_time(p);
-    stage_choice_t choice = {.in_memory = true, .cancelled = cancelled};
+    stage_choice_t choice = {.in_memory = true, .cancelled = cancelled, .cache = cache};
     if (!p->name || !p->root || !p->mode || !p->program || !p->uproject || !p->third_party) {
         run->report.error = "out of memory";
     } else if (!cbm_third_party_parse(p->third_party, &choice.third_party)) {
@@ -391,6 +406,27 @@ void cbm_name_cache_drop(cbm_name_cache_t *cache) {
     }
 }
 
+static void close_in_background(void *refs) {
+    cbm_refs_close(refs);
+    cbm_mem_collect();
+}
+
+/* Millions of pieces: that takes a second or two. */
+static void close_refs_later(cbm_name_cache_t *cache) {
+    cbm_refs_t *refs = cache->refs;
+    cache->refs = NULL;
+    if (refs && !cbm_pool_start(close_in_background, refs)) {
+        close_in_background(refs);
+    }
+}
+
+void cbm_name_cache_outdated(cbm_name_cache_t *cache, const char *project) {
+    if (cache && same_path(cache->project.name, project)) {
+        close_refs_later(cache);
+        cbm_name_cache_drop(cache);
+    }
+}
+
 void cbm_name_cache_free(cbm_name_cache_t *cache) {
     cbm_name_cache_drop(cache);
     free(cache);
@@ -413,6 +449,7 @@ static const cbm_name_index_t *open_index(cbm_name_cache_t *cache, const char *p
     uint64_t version = cbm_name_index_version(path), project_version = cbm_name_project_version(project);
     bool other = !cache->index || !same_path(cache->project.name, project) || cache->version != version;
     if (other) {
+        close_refs_later(cache);
         cbm_name_cache_drop(cache);
     }
     cache->checked = true;
@@ -463,21 +500,12 @@ void cbm_name_cache_close_refs(cbm_name_cache_t *cache) {
     cache->refs = NULL;
 }
 
-static void close_in_background(void *refs) {
-    cbm_refs_close(refs);
-    cbm_mem_collect();
-}
-
 void cbm_name_cache_trim(cbm_name_cache_t *cache) {
     static const size_t MOST = (size_t)2 << 30; /* what is known about classes only grows */
     PROCESS_MEMORY_COUNTERS memory = {0};
     if (cache && cache->refs && GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)) &&
         memory.PagefileUsage > MOST + cbm_name_index_memory()) {
-        cbm_refs_t *refs = cache->refs; /* millions of pieces: that takes a second or two */
-        cache->refs = NULL;
-        if (!cbm_pool_start(close_in_background, refs)) {
-            close_in_background(refs);
-        }
+        close_refs_later(cache);
     }
 }
 

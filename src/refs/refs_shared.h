@@ -1,9 +1,11 @@
 // What all resolvers share: facts about declarations once they are found out, and names with a special meaning.
 #pragma once
+#include "refs/refs_data.h"
 #include "refs/refs_resolve.h"
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -75,15 +77,27 @@ struct Shared {
     Facts<std::unordered_map<uint32_t, Made>> made_members;              // by name
     Facts<std::unordered_set<uint32_t>> imported;                        // names of using-declarations
     Facts<int8_t> macro_values;                                          // by name
-    Facts<uint32_t> member_parameters;                                   // by symbol, see Resolver
+    std::mutex reach_locks[256];
+    Facts<std::vector<Using>> usings;                   // by file
+    Facts<std::vector<uint32_t>> needs;                 // by operator, see Resolver
+    Facts<uint32_t> member_parameters, text_parameters; // by symbol, see Resolver
     // by file
-    Facts<std::vector<Span>> inactive[2];           // see Resolver::macro_value
-    Facts<std::vector<uint32_t>> includes;          // files, only those in branches that count
+    Facts<std::vector<Span>> inactive[2];            // see Resolver::macro_value
+    Facts<std::vector<uint32_t>> includes;           // files, only those in branches that count
+    Facts<Reach> reaches;                            // who knows the file, see Resolver::reach_of
+    std::vector<uint32_t> includers, first_includer; // of all files: who includes them, in any branch
+    std::vector<uint32_t> generated_includes;        // see cbm_refs_generated_includes
+    // "#include <Eigen/Dense>": the index has no file without a tail. Folders, "/Eigen/", and who includes from there.
+    std::vector<std::pair<std::string, std::vector<uint32_t>>> outside;
     std::vector<std::atomic<int8_t>> strangers;     // see Resolver::is_stranger; 0 = not asked yet, 1 = yes, 2 = no
     std::vector<std::atomic<uint32_t>> scope_class; // the class that a scope belongs to
 
+    std::unordered_map<uint32_t, Type> numbers; // size_t
+    std::unordered_set<uint32_t> predefined;    // macros
+    uint32_t n_standard;
     std::unordered_map<uint32_t, Transform> transforms;
-    std::unordered_set<uint32_t> pointer_classes, array_classes, map_classes, text_macros, makers;
+    std::unordered_set<uint32_t> pointer_classes, array_classes, map_classes, text_macros, makers, function_specifiers;
+    std::vector<uint32_t> specifier_macros;
     std::vector<uint32_t> delegates[2][2];                          // base classes: dynamic, several
     std::unordered_map<uint32_t, std::vector<uint32_t>> more_bases; // see cbm_refs_delegate_t.specialized
     std::unordered_map<uint32_t, int> values;                       // macros of the command line
@@ -99,6 +113,17 @@ struct Shared {
     uint32_t n_defined, n_va_args, n_va_opt, n_pair_first, n_pair_second;
 
     explicit Shared(const RefIndex &ix);
+    bool is_generated(uint32_t include) const { // "Actor.generated.h"
+        return ix.name(include).ends_with(cbm_refs_generated_tail);
+    }
+    bool is_foreign(uint32_t file) const {
+        return (ix.file_marks[file] & FILE_THIRD_PARTY) != 0;
+    }
+    // The #include may mean a file of another library as well, none is nearer.
+    bool is_guess(uint32_t file, const ni_link_t &link) const;
+    Range included_by(uint32_t file) const {
+        return {includers.data() + first_includer[file], includers.data() + first_includer[file + 1]};
+    }
     // The first token of a call of the operator, 0 if the name is no operator that is called with a sign.
     uint16_t sign_token(uint32_t name) const;
     // The token of a name that the scanner takes for a keyword, else 0.
@@ -113,6 +138,9 @@ struct Shared {
     std::vector<uint32_t> classes(const char *names) const; // at file level, with a body
     uint32_t real_class(const char *name) const;            // not a copy for a code generator
     void read_delegates();
+    void read_includers();
+    void read_libraries();
+    std::vector<std::pair<uint64_t, uint32_t>> library_files; // hash of the name without folders, file; sorted
 };
 
 } // namespace refs

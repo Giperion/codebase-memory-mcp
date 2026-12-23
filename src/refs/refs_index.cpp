@@ -86,7 +86,8 @@ bool RefIndex::open(const char *path, const char **why) {
         file_marks[i] = uint8_t((is_header(text) ? FILE_HEADER : 0) | (known ? FILE_CPP : 0) |
                                 (is_in(text, cbm_refs_platform_folders) ? FILE_OTHER_PLATFORM : 0) |
                                 (has_tail(text, cbm_refs_dialect_tails) ? FILE_DIALECT : 0) |
-                                (is_in(text, cbm_refs_aside_folders) ? FILE_ASIDE : 0));
+                                (is_in(text, cbm_refs_aside_folders) ? FILE_ASIDE : 0) |
+                                (files[i].flags & CBM_FILEF_THIRD_PARTY ? FILE_THIRD_PARTY : 0));
         truncated_files += (files[i].marks & NI_FILE_TRUNCATED) != 0;
     }
     return true;

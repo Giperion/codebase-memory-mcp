@@ -5,7 +5,7 @@
 | Global file extension mapping | `%APPDATA%\codebase-memory-mcp\config.json` | JSON, see below. |
 | Per-project file extension mapping | `<repo>\.codebase-memory.json` | Wins over the global file. |
 | Settings of the `config` command | `<cache>\_config.db` | Written by `codebase-memory-mcp config set/reset`. |
-| Index of C and C++ | `<cache>\<project>.names` | Symbols and tokens; one memory-mapped file per project, 1.1 to 1.4 GB for Unreal Engine. After a few edits a server keeps a newer version in its memory instead of writing this file; `index_status` shows that under `update`. |
+| Index of C and C++ | `<cache>\<project>.names` | Symbols and tokens; one memory-mapped file per project, 1.1 to 1.4 GB for Unreal Engine. After a few edits a server keeps what differs in its memory instead of writing this file, and reads the rest from it; `index_status` shows that under `update`. |
 | Description of it | `<cache>\<project>.names.json` | Remembered options, counts, files that could not be read or broke a stage. |
 | Graph of C# and Rust | `<cache>\<project>.db` | One SQLite database per project, 0.5 GB for Unreal Engine; missing after `mode=symbols`. |
 | Index logs | `<cache>\logs\` | Coverage reports, and the worker log of a failed or profiled index. |

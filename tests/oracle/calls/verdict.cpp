@@ -9,9 +9,10 @@ struct Check {
     const char *name;
     bool at_least; // otherwise: at most
     double limit, value;
-    size_t cases; // 0: not measured, which is a failure
+    size_t cases;         // 0: not measured, which is a failure
+    bool skipped = false; // the reference is too old for it
     bool ok() const {
-        return cases > 0 && (at_least ? value >= limit : value <= limit);
+        return skipped || (cases > 0 && (at_least ? value >= limit : value <= limit));
     }
 };
 using Checks = std::vector<Check>;
@@ -28,7 +29,10 @@ enum {
     SUPERFLUOUS,
     MACRO_PLACES,
     OBJECTS,
-    WRITTEN_OPERATORS
+    WRITTEN_OPERATORS,
+    QUALIFYING_NAMES,
+    ARGUMENTS,
+    EXTRA_OPERATORS
 };
 
 struct Tool { // everything it said
@@ -42,12 +46,23 @@ template <typename Value> static Value row_of(const std::map<std::string, Value>
     return it == rows.end() ? Value() : it->second;
 }
 
-static Checks check(const Report &report, const Scores &scores) {
+static double percent(size_t part, size_t whole) {
+    return whole ? 100.0 * (double)part / (double)whole : 0;
+}
+
+static Checks check(const Report &report, const Scores &scores, bool has_namespaces) {
     Counts named = row_of(report.calls, NAMED_CALLS), declared = row_of(report.calls, DECLARED_OBJECTS),
-           operators = row_of(report.calls, OPERATORS), macros = row_of(report.uses, MACROS);
+           operators = row_of(report.calls, OPERATORS), macros = row_of(report.uses, MACROS),
+           qualifiers = row_of(report.uses, QUALIFIERS), arguments = row_of(report.uses, IN_ARGUMENTS),
+           called = row_of(report.calls, IN_ARGUMENTS);
+    Extra written = row_of(report.extra, OPERATORS);
     Score callers = row_of(scores, "callers"), overrides = row_of(scores, "overrides");
     double any_overload = named.percent(RIGHT) + named.percent(OVERLOAD),
            wrong = named.percent(WRONG) + named.percent(RELATIVE);
+    arguments.judged += called.judged;
+    for (int verdict : {RIGHT, OVERLOAD}) {
+        arguments.targets[verdict] += called.targets[verdict];
+    }
     return {
         {"named calls: right function and overload", true, 93, named.percent(RIGHT), named.judged},
         {"named calls: right function, any overload", true, 98, any_overload, named.judged},
@@ -59,6 +74,11 @@ static Checks check(const Report &report, const Scores &scores) {
         {"macros: right definition", true, 95, macros.percent(RIGHT), macros.judged},
         {"constructors: FFoo Name(...)", true, 90, declared.percent(RIGHT), declared.judged},
         {"written operators", true, 90, operators.percent(RIGHT), operators.judged},
+        {"names before \"::\": right", true, 98.5, qualifiers.percent(RIGHT) + qualifiers.percent(OVERLOAD),
+         qualifiers.judged, !has_namespaces},
+        {"names in macro arguments: right", true, 97, arguments.percent(RIGHT) + arguments.percent(OVERLOAD),
+         arguments.judged},
+        {"operators where there is none", false, 0.5, percent(written.nothing, written.judged), written.judged},
     };
 }
 
@@ -66,7 +86,8 @@ static void print_checks(const Checks &checks) {
     printf("\n%-44s %9s %11s %9s\n", "", "value", "limit", "cases");
     for (const Check &c : checks) {
         printf("%-44s %8.2f%% %3s %6.2f%% %9zu  %s\n", c.name, c.value, c.at_least ? ">=" : "<=", c.limit, c.cases,
-               c.ok()    ? "ok"
+               c.skipped ? "not checked"
+               : c.ok()  ? "ok"
                : c.cases ? "FAILED"
                          : "FAILED, nothing to judge");
     }
@@ -76,7 +97,6 @@ static void print_scores(const Scores &scores) {
     printf("\n%-29s %6s %7s %8s %9s | %8s %8s %10s | %8s %8s | %8s %8s\n", "questions", "asked", "silent", "unknown",
            "limit hit", "places", "found", "undecided", "answers", "right", "complete", "no error");
     for (const auto &[kind, s] : scores) {
-        auto percent = [](size_t part, size_t whole) { return whole ? 100.0 * (double)part / (double)whole : 0; };
         printf("%-29s %6zu %7zu %8zu %9zu | %8zu %7.2f%% %9.2f%% | %8zu %7.2f%% | %7.2f%% %7.2f%%\n", kind.c_str(),
                s.questions, s.unanswered, s.unknown, s.incomplete, s.wanted, s.found_percent(),
                percent(s.undecided, s.wanted), s.given, s.right_percent(), percent(s.complete, s.questions),
@@ -108,13 +128,17 @@ int calls_verdict(const Options &options) {
     references.print_summary();
     Report report = judge_places(references, tool.places, false);
     Scores scores = QuestionBook(references).judge(questions, again[0], report.details);
-    Checks checks = check(report, scores);
+    Checks checks = check(report, scores, !references.without_namespaces);
     print_scores(scores);
     print_checks(checks);
     bool pass = std::all_of(checks.begin(), checks.end(), [](const Check &c) { return c.ok(); });
     Counts named = row_of(report.calls, NAMED_CALLS);
     printf("\nthe list is silent on %zu files; more than one candidate for %.2f%% of the named calls\n", report.silent,
            named.wanted ? 100.0 * (double)named.several / (double)named.wanted : 0);
+    if (references.without_namespaces) {
+        printf("not checked: names before \"::\", the reference of %zu files has an old format (collect it again)\n",
+               references.without_namespaces);
+    }
     if (again.size() < 2) {
         printf("not checked: do the answers depend on the order of the questions? (give --answers twice)\n");
     }
@@ -222,6 +246,20 @@ static void mix_answers(Tool &tool, const char *kind, size_t n) {
     }
 }
 
+// Behind every n-th call an operator that is not there.
+static void invent_operators(Tool &tool, size_t n) {
+    for (auto &[path, file] : tool.places) {
+        for (size_t i = 0, count = file.rows.size(); i < count; i++) {
+            if (is_named_call(file.rows[i]) && every(n, text_of(file.rows[i]))) {
+                Row row = file.rows[i];
+                row.column += (int)row.name.size();
+                row.name = "operator()";
+                file.add(std::move(row));
+            }
+        }
+    }
+}
+
 static void forget_most_called(Tool &tool) {
     Answer *most = nullptr;
     for (auto &[question, answer] : answers_about(tool, "callers")) {
@@ -300,6 +338,26 @@ int calls_selftest(const Options &options) {
          [](Tool &t) { change_places(t, [](Row &r) { return !(is_noted(r, "ctor vp") && every(8, text_of(r))); }); }},
         {"every 8th operator is missing", WRITTEN_OPERATORS,
          [](Tool &t) { change_places(t, [](Row &r) { return !(is_noted(r, "operator") && every(8, text_of(r))); }); }},
+        {"every 8th type or namespace is called a variable", QUALIFYING_NAMES,
+         [](Tool &t) {
+             change_places(t, [](Row &r) {
+                 bool changes = (r.kind == "type" || r.kind == "namespace") && every(8, text_of(r));
+                 r.kind = changes ? "read" : r.kind;
+                 return true;
+             });
+         }},
+        {"every 8th name in a macro argument leads to line 1", ARGUMENTS,
+         [](Tool &t) {
+             change_places(t, [](Row &r) {
+                 std::string flags = r.note.substr(std::min(r.note.find(' ') + 1, r.note.size()));
+                 if (flags.find('a') != std::string::npos && r.kind != "macro" && every(8, text_of(r))) {
+                     r.callee_line = 1;
+                 }
+                 return true;
+             });
+         }},
+        {"behind every 40th call an operator that is not there", EXTRA_OPERATORS,
+         [](Tool &t) { invent_operators(t, 40); }},
         {"no callers for the function with the most", CALLERS, forget_most_called},
         {"for every 30th caller one of another function", CALLERS_RIGHT,
          [](Tool &t) { mix_answers(t, "callers", 30); }},
@@ -313,14 +371,15 @@ int calls_selftest(const Options &options) {
         damage.apply(tool);
         Report report = judge_places(references, tool.places, false);
         Scores scores = book.judge(questions, tool.answers, report.details);
-        Checks checks = check(report, scores);
+        Checks checks = check(report, scores, !references.without_namespaces);
         std::string failed;
         for (const Check &c : checks) {
             char value[32];
             snprintf(value, sizeof value, " %.2f%%", c.value);
             failed += c.ok() ? "" : (failed.empty() ? "" : "; ") + std::string(c.name) + value;
         }
-        bool as_expected = damage.expected < 0 ? failed.empty() : !checks[(size_t)damage.expected].ok();
+        const Check *wanted = damage.expected < 0 ? nullptr : &checks[(size_t)damage.expected];
+        bool as_expected = wanted ? wanted->skipped || !wanted->ok() : failed.empty();
         if (damage.expected < 0) {
             print_scores(scores);
             print_checks(checks);

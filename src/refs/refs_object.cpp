@@ -93,6 +93,9 @@ bool Resolver::declares_object(const View &v, uint32_t &name) const {
 }
 
 Use Resolver::resolve_object(Body &b, uint32_t token) {
+    if (is_specifier(b.file, token)) {
+        return Use();
+    }
     reload_large(b, token);
     uint32_t i = b.index_of(token);
     return i == NONE ? Use() : resolve_with(b, [&] { return resolve_object_once(b, i); });
@@ -119,7 +122,8 @@ Use Resolver::resolve_object_once(Body &b, uint32_t i) {
         return use;
     };
     bool in_macro = b.symbol != NONE && ix.decls[b.symbol].kind == CBM_SYM_MACRO;
-    if (!v.is_name(i) || before == '.' || before == TK_ARROW || before == '~' || before == K_OPERATOR) {
+    if (!v.is_name(i) || before == '.' || (before == TK_ARROW && !is_trailing(b, v, i - 1)) || before == '~' ||
+        before == K_OPERATOR) {
         return use;
     }
     bool is_function = b.symbol != NONE && is_function_kind(ix.decls[b.symbol].kind);

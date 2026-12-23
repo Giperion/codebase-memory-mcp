@@ -3,7 +3,8 @@
 
 static const char *const VERDICT_NAMES[] = {"none", "wrong", "relative", "overload", "right"};
 const char *const NAMED_CALLS = "NAMED CALLS", *const DECLARED_OBJECTS = "ctor T x(...)", *const OPERATORS = "operator",
-                  *const MACROS = "macro";
+                  *const MACROS = "macro", *const QUALIFIERS = "names before ::",
+                  *const IN_ARGUMENTS = "  in macro arguments";
 
 double Counts::percent(int verdict) const {
     return judged ? 100.0 * (double)targets[verdict] / (double)judged : 0;
@@ -68,6 +69,7 @@ bool References::load(const Options &options) {
             unusable++;
         } else {
             clean += all[i].errors == 0;
+            without_namespaces += !all[i].has_namespaces;
             files.push_back(std::move(all[i]));
         }
     }
@@ -122,9 +124,36 @@ std::vector<Place> References::places(const Symbol &s) const {
     return out;
 }
 
+Verdict References::target_namespace(const Symbol &s, const Row &t) {
+    const NamedSymbol *there = index.locate(t.callee_file, t.callee_line, last_name(s.name));
+    Place given{t.callee_file, t.callee_line, 0};
+    for (const Place &p : {s.decl, s.def}) {
+        if (same_file(p, given) && p.line == given.line) {
+            return RIGHT;
+        }
+    }
+    if (!there) {
+        return WRONG;
+    }
+    // One of the names may lack what a macro opens: "absl::lts_2024::strings".
+    std::string found = plain_scope(there->scope.empty() ? there->name : there->scope + "::" + there->name);
+    Strings some = split(found, ':'), all = split(plain_scope(s.name), ':');
+    if (some.size() > all.size()) {
+        std::swap(some, all);
+    }
+    size_t next = 0;
+    for (const std::string &part : all) {
+        next += next < some.size() && some[next] == part;
+    }
+    return next == some.size() ? RIGHT : WRONG;
+}
+
 Verdict References::target(const CallFile &r, const Symbol &s, const Row &t, bool any_overload) {
     if (t.callee_file.empty()) {
         return NONE;
+    }
+    if (s.kind == "namespace") {
+        return target_namespace(s, t);
     }
     std::string name = normal_name(s.name), scope = plain_scope(scope_of(s.name));
     const NamedSymbol *there = index.locate(t.callee_file, t.callee_line, last_name(s.name));
@@ -293,8 +322,8 @@ class FileJudge {
     }
 
     static bool fits(const std::string &tool_kind, const std::string &ref_kind) {
-        if (tool_kind == "usage" || tool_kind == ref_kind) {
-            return true;
+        if (tool_kind == "usage" || tool_kind == ref_kind || (ref_kind == "namespace" && tool_kind == "type")) {
+            return true; // "namespace A = B;" is an alias like others
         }
         bool access = ref_kind == "read" || ref_kind == "write" || ref_kind == "rw" || ref_kind == "addr";
         return access && (tool_kind == "read" || tool_kind == "write");
@@ -307,6 +336,16 @@ class FileJudge {
             out.push_back(normal_name(u.via));
         }
         return out;
+    }
+
+    bool is_qualifier(const Use &u) {
+        const Strings &lines = judge_.index.lines(ref_.path);
+        const std::string &text = u.line <= (int)lines.size() ? lines[(size_t)u.line - 1] : u.name;
+        size_t at = (size_t)u.column - 1 + u.name.size();
+        for (int depth = 0; at < text.size() && (depth || text[at] == '<' || text[at] == ' '); at++) {
+            depth += (text[at] == '<') - (text[at] == '>');
+        }
+        return text.compare(std::min(at, text.size()), 2, "::") == 0;
     }
 
     static bool any_column(const Use &u) {
@@ -347,7 +386,7 @@ class FileJudge {
         return out;
     }
 
-    Strings groups(const Use &u, bool call) const {
+    Strings groups(const Use &u, bool call) {
         const Symbol *s = symbol(u.symbol);
         if (u.has('m')) {
             return {"~ inside a macro"};
@@ -369,6 +408,13 @@ class FileJudge {
             if (u.kind == "write" || u.kind == "rw") {
                 out.push_back(out[0] + " written");
             }
+            const NamedSymbol *own = u.has('a') ? judge_.index.locate(ref_.path, u.line, u.name) : nullptr;
+            if (u.has('a') && u.kind != MACROS && !(own && own->line == u.line)) { // or the macro declares it
+                out.push_back(IN_ARGUMENTS);
+            }
+            if ((u.kind == "type" || u.kind == "namespace") && is_qualifier(u)) {
+                out.push_back(QUALIFIERS);
+            }
             return out;
         }
         if (u.kind == "operator" && s && s->has('G')) {
@@ -382,8 +428,7 @@ class FileJudge {
         if (u.function < 0) {
             out.push_back("  outside of functions");
         }
-        for (auto [flag, name] :
-             {std::pair{'a', "  in macro arguments"}, {'l', "  in lambdas"}, {'t', "  in templates"}}) {
+        for (auto [flag, name] : {std::pair{'a', IN_ARGUMENTS}, {'l', "  in lambdas"}, {'t', "  in templates"}}) {
             if (u.has(flag)) {
                 out.push_back(name);
             }
@@ -575,6 +620,15 @@ class FileJudge {
         }
     }
 
+    // libclang would have it: not in templates, and "a != b" that becomes "!(a == b)" is a thing it does not show.
+    bool is_known_operator(const Row &row) const {
+        std::string name = normal_name(row.name);
+        return name.rfind(OPERATORS, 0) == 0 && name != "operator!=" &&
+               std::none_of(ref_.functions.begin(), ref_.functions.end(), [&](const Function &f) {
+                   return f.flags.find('T') != std::string::npos && row.line >= f.first && row.line <= f.last;
+               });
+    }
+
     void judge_row(const Row &row) {
         Extra &e = report_.extra[row.kind];
         e.rows++;
@@ -587,6 +641,11 @@ class FileJudge {
         }
         e.judged++;
         bool call = is_call(row), judged = false;
+        Extra *operators = call && is_known_operator(row) ? &report_.extra[OPERATORS] : nullptr;
+        if (operators) {
+            operators->rows++;
+            operators->judged++;
+        }
         Verdict best = NONE;
         const std::vector<Use> &own = call ? ref_.calls : ref_.uses, &other = call ? ref_.uses : ref_.calls;
         const char *result;
@@ -607,6 +666,9 @@ class FileJudge {
             result = "other caller";
         } else {
             e.nothing++;
+            if (operators) {
+                operators->nothing++;
+            }
             result = "nothing there";
         }
         report_.details += "tool: " + std::string(result) + "\t" + row.kind + "\t\t\t" + row.file + ":" +

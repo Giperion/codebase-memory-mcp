@@ -357,6 +357,8 @@ static const cpp_macro_t macros[] = {
     NAME("SLATE_ITEMS_SOURCE_ARGUMENT", FIELD, 1, DEFINED),
     NAME("SLATE_NAMED_SLOT", FIELD, 1, DEFINED),
     NAME("SLATE_DEFAULT_SLOT", FIELD, 1, DEFINED),
+    NAME("SLATE_PRIVATE_*_FUNCTION", METHOD, 1, DEFINED),
+    NAME("SLATE_PRIVATE_*_VARIABLE", FIELD, 1, DEFINED),
 
     /* --- Unreal: functions, modules --- */
     NAME("DECLARE_FUNCTION", METHOD, 0, CBM_SYMF_STATIC),
@@ -372,6 +374,9 @@ static const cpp_macro_t macros[] = {
     NAME("DEFINE_SPEC*", TEST, 0, DEFINED),
     BLOCK("*TEST_CLASS*", CLASS_BRACE, TEST, 0),
     NAME("TEST_METHOD*", TEST, 0, DEFINED),
+    SCOPED("IMPLEMENT_*TEST_WITH_FIXTURE", TEST, 0, ARG_STRING, DEFINED), /* the body is a method of the fixture */
+    SCOPED("*TEST_CASE_METHOD*", TEST, 0, ARG_STRING, DEFINED),
+    SCOPED("*TEST_CASE_FIXTURE*", TEST, 0, ARG_STRING, DEFINED),
     NAME("IMPLEMENT_*TEST*", TEST, 0, DEFINED),
     NAME("IMPLEMENT_*TEST*", TEST, ARG_STRING, DEFINED),
     NAME("TEST_CASE_NAMED", TEST, 0, DEFINED),
@@ -482,6 +487,21 @@ static uint32_t macro_hash(const char *text, uint32_t len) {
 
 static bool same_text(const char *pattern, const char *text, uint32_t len) {
     return strncmp(pattern, text, len) == 0 && pattern[len] == 0;
+}
+
+const char *cpp_include_format(const char *text, uint32_t len) {
+    static const struct {
+        const char *name, *format;
+    } known[] = {
+        {"COMPILED_PLATFORM_HEADER", "Windows/Windows$0"},
+        {"COMPILED_PLATFORM_HEADER_WITH_PREFIX", "$0/Windows/Windows$1"},
+    };
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++) {
+        if (same_text(known[i].name, text, len)) {
+            return known[i].format;
+        }
+    }
+    return NULL;
 }
 
 bool cpp_macro_uses_names(const char *text, uint32_t len) {

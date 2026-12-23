@@ -8,7 +8,8 @@
 #include <stddef.h>
 #include <stdlib.h>
 
-enum { IDLE_MS = 10000 }; /* a thread without work for so long ends */
+enum { IDLE_MS = 5000 };                /* a thread without work for so long ends */
+enum { STACK_BYTES = 8 * 1024 * 1024 }; /* what a deep source needs; only the part that is used takes memory */
 
 /* Work for one or more threads. It belongs to the caller of cbm_pool_for(), or to the thread that does it. */
 typedef struct task {
@@ -61,15 +62,19 @@ static void leave_task(task_t *task) {
     }
 }
 
-static void *thread_main(void *unused) {
+static DWORD WINAPI thread_main(LPVOID unused) {
+    cbm_thread_reserve_handler_stack();
     AcquireSRWLockExclusive(&lock);
     for (;;) {
-        while (!first_task) {
-            if (!SleepConditionVariableSRW(&work_added, &lock, IDLE_MS, 0) && !first_task) {
+        /* When one of them gives up waiting, Windows wakes the others, too: so the time is counted here. */
+        for (ULONGLONG idle = GetTickCount64(); !first_task;) {
+            ULONGLONG waited = GetTickCount64() - idle;
+            if (waited >= IDLE_MS) {
                 waiting--;
                 ReleaseSRWLockExclusive(&lock);
-                return NULL;
+                return 0;
             }
+            (void)SleepConditionVariableSRW(&work_added, &lock, (DWORD)(IDLE_MS - waited) + 1, 0);
         }
         task_t *task = join_task();
         ReleaseSRWLockExclusive(&lock);
@@ -78,6 +83,14 @@ static void *thread_main(void *unused) {
         AcquireSRWLockExclusive(&lock);
         leave_task(task);
     }
+}
+
+static bool start_thread(void) {
+    HANDLE thread = CreateThread(NULL, STACK_BYTES, thread_main, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread) {
+        CloseHandle(thread);
+    }
+    return thread != NULL;
 }
 
 /* Queues the task and starts threads if too few are waiting. */
@@ -96,8 +109,8 @@ static void add_task(task_t *task) {
     for (int i = missing; i < count; i++) {
         WakeConditionVariable(&work_added);
     }
-    for (cbm_thread_t thread; missing && cbm_thread_create(&thread, 0, thread_main, NULL) == 0; missing--) {
-        cbm_thread_detach(&thread);
+    while (missing && start_thread()) {
+        missing--;
     }
     if (missing) {
         AcquireSRWLockExclusive(&lock);

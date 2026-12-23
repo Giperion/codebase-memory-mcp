@@ -18,6 +18,7 @@ enum { PLATFORM_MKDTEMP_THREADS = 8, PLATFORM_MKDTEMP_ITERATIONS = 32 };
 
 #include <stdio.h>
 #include <string.h>
+#include <psapi.h>
 
 /* Store DB paths embed full repo-path-derived project names; deep repo or
  * runner paths overflow the legacy 260-char limit. The compat file layer must
@@ -176,6 +177,39 @@ TEST(platform_mkdtemp_is_thread_safe) {
         }
     }
     ASSERT_TRUE(all_ok);
+    PASS();
+}
+
+static void *platform_wait_for_event(void *event) {
+    (void)WaitForSingleObject((HANDLE)event, INFINITE);
+    return NULL;
+}
+
+static size_t platform_own_memory(void) {
+    PROCESS_MEMORY_COUNTERS memory = {0};
+    (void)GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory));
+    return memory.PagefileUsage;
+}
+
+/* A thread may use a deep stack, but takes no memory for it before that. */
+TEST(platform_thread_takes_no_memory_for_an_unused_stack) {
+    enum { THREADS = 32, MOST_EACH = 1024 * 1024 };
+    cbm_thread_t threads[THREADS];
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ASSERT_NOT_NULL(go);
+    size_t before = platform_own_memory();
+    int started = 0;
+    while (started < THREADS && cbm_thread_create(&threads[started], 0, platform_wait_for_event, go) == 0) {
+        started++;
+    }
+    size_t taken = platform_own_memory() - before;
+    SetEvent(go);
+    for (int i = 0; i < started; i++) {
+        (void)cbm_thread_join(&threads[i]);
+    }
+    CloseHandle(go);
+    ASSERT_EQ(started, THREADS);
+    ASSERT_LT(taken, (size_t)THREADS * MOST_EACH);
     PASS();
 }
 
@@ -849,6 +883,7 @@ SUITE(platform) {
     RUN_TEST(platform_mkstemp_and_mkdtemp_survive_non_ascii_directory);
     RUN_TEST(platform_mkstemp_retained_files_exceed_crt_namespace);
     RUN_TEST(platform_mkdtemp_is_thread_safe);
+    RUN_TEST(platform_thread_takes_no_memory_for_an_unused_stack);
     RUN_TEST(platform_counter_scaling_avoids_intermediate_overflow);
     RUN_TEST(platform_counter_scaling_preserves_monotonic_deadlines);
     RUN_TEST(platform_now_ns_concurrent_first_call);

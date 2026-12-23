@@ -242,18 +242,22 @@ Use Resolver::resolve_keyword(uint32_t file, uint32_t token, uint32_t wanted) {
     if (!shared.is_macro(name) || (wanted != NONE && name != wanted) || declared) {
         return use;
     }
-    use.kind = USE_MACRO;
-    use.symbol = macro_definition(name, file);
-    use.decided = true;
-    use.called = file_view(file).at(token + 1) == '(' && use.symbol != NONE && takes_arguments(use.symbol);
-    use.likely = use.symbol != NONE && !reaches_macro(use.symbol, file);
+    uint32_t macro = macro_definition(name, file);
+    if (macro != NONE) {
+        use.kind = USE_MACRO;
+        use.symbol = macro;
+        use.decided = true;
+        use.called = file_view(file).at(token + 1) == '(' && takes_arguments(macro);
+        use.likely = !knows_macro(macro, file);
+    }
     return use;
 }
 
 // ---- expansion ----
 
-// The one that counts at a place in the file: from an included header, or from the core, which every file gets. If
-// there is none, the nearest.
+// The one that counts at a place in the file: from an included header, or from the core, which every file gets. One
+// that a condition switches off, or that "#undef" ends, is still better than one that the file does not know. NONE: it
+// knows none.
 uint32_t Resolver::macro_definition(uint32_t name, uint32_t file, bool *ambiguous) {
     Range all = group(0, name);
     CachedChoice &c = choice(all, file, WANT_MACRO);
@@ -267,6 +271,13 @@ uint32_t Resolver::macro_definition(uint32_t name, uint32_t file, bool *ambiguou
     bool tie = false;
     int best_score = INT_MIN;
     uint8_t own = ix.file_marks[file];
+    bool any_known = false;
+    for (uint32_t s : all) {
+        any_known |= ix.decls[s].kind == CBM_SYM_MACRO && knows(file, ix.decls[s].file);
+    }
+    if (!any_known && (shared.values.count(name) || shared.predefined.count(name))) {
+        all.last = all.first; // the compiler or the build defines it
+    }
     for (uint32_t s : all) {
         const ni_decl_t &sym = ix.decls[s];
         uint8_t marks = ix.file_marks[sym.file];
@@ -275,17 +286,16 @@ uint32_t Resolver::macro_definition(uint32_t name, uint32_t file, bool *ambiguou
             continue;
         }
         bool general = is_default(s); // the special ones come first: "Clang/...", "Windows/..."
-        bool core = is_core(ix.path(sym.file)) && gets_core(file);
+        if (any_known ? !knows(file, sym.file) : !is_around(file, sym.file)) {
+            continue;
+        }
         int score = common_folders(ix.path(sym.file), ix.path(file)) * 4 - (general ? 300 : 0) -
                     (marks & FILE_ASIDE && !(own & FILE_ASIDE) ? 500 : 0) -
                     (is_inactive(sym.file, sym.name_token) ? 8000 : 0);
         if (sym.file == file) {
             score += 4000;
         } else {
-            score += (sees(file, sym.file) ? 2000 + !general
-                      : core               ? 2000
-                                           : 0) -
-                     (marks & FILE_OTHER_PLATFORM ? 6000 : 0);
+            score += (sees(file, sym.file) ? !general : 0) - (marks & FILE_OTHER_PLATFORM ? 6000 : 0);
         }
         tie = score == best_score ? tie || ix.decls[best].file != sym.file : tie && score < best_score;
         if (score > best_score) {
@@ -304,14 +314,11 @@ bool Resolver::takes_arguments(uint32_t macro) const {
     return file_view(ix.decls[macro].file).at(ix.decls[macro].name_token + 1) == TK_MACRO_PARAMETERS;
 }
 
-uint32_t Resolver::member_parameters(uint32_t macro) {
+template <class F> uint32_t Resolver::judge_parameters(uint32_t macro, bool all, F fits) {
     enum { MOST = 32 };
-    if (const uint32_t *known = shared.member_parameters.find(macro)) {
-        return *known;
-    }
     const ni_decl_t &def = ix.decls[macro];
     View v = file_view(def.file);
-    uint32_t i = def.name_token + 1, found = 0;
+    uint32_t i = def.name_token + 1, good = 0, bad = 0;
     if (!takes_arguments(macro)) {
         return 0;
     }
@@ -327,15 +334,14 @@ uint32_t Resolver::member_parameters(uint32_t macro) {
         }
     }
     struct Call { // of another macro
-        uint32_t argument, members;
+        uint32_t argument, macro;
     };
     std::vector<Call> calls;
     for (i++; i < v.count && v.t[i] != TK_LINE_END; i++) {
         uint16_t t = v.t[i], before = v.t[i - 1];
         if (t == '(' || t == '[') {
             bool other = t == '(' && v.name(i - 1) != def.name && shared.is_macro(v.name(i - 1));
-            uint32_t called = other ? macro_definition(v.name(i - 1), def.file) : uint32_t(NONE);
-            calls.push_back({0, called == NONE ? 0 : member_parameters(called)});
+            calls.push_back({0, other ? macro_definition(v.name(i - 1), def.file) : uint32_t(NONE)});
         } else if ((t == ')' || t == ']') && !calls.empty()) {
             calls.pop_back();
         } else if (t == ',' && !calls.empty()) {
@@ -346,45 +352,72 @@ uint32_t Resolver::member_parameters(uint32_t macro) {
             continue;
         }
         bool passed = (before == '(' || before == ',') && !calls.empty() && calls.back().argument < MOST;
-        if (before == '.' || before == TK_ARROW || before == TK_SCOPE ||
-            (passed && (calls.back().members >> calls.back().argument & 1))) {
-            found |= 1u << k;
-        }
+        bool alone = v.t[i + 1] == ',' || v.t[i + 1] == ')';
+        bool fit = fits(before, passed && (alone || !all) ? calls.back().macro : uint32_t(NONE),
+                        passed ? calls.back().argument : 0);
+        (fit ? good : bad) |= 1u << k;
     }
     macros.pop_back();
+    return all ? good & ~bad : good;
+}
+
+uint32_t Resolver::member_parameters(uint32_t macro) {
+    if (const uint32_t *known = shared.member_parameters.find(macro)) {
+        return *known;
+    }
+    uint32_t found = judge_parameters(macro, false, [&](uint16_t before, uint32_t called, uint32_t argument) {
+        return before == '.' || before == TK_ARROW || before == TK_SCOPE ||
+               (called != NONE && (member_parameters(called) >> argument & 1));
+    });
     bool sound = !macro_circle;
     macro_circle &= !macros.empty();
     return sound ? *shared.member_parameters.store(macro, found) : found;
 }
 
+uint32_t Resolver::text_parameters(uint32_t macro) {
+    if (const uint32_t *known = shared.text_parameters.find(macro)) {
+        return *known;
+    }
+    uint32_t found = judge_parameters(macro, true, [&](uint16_t before, uint32_t called, uint32_t argument) {
+        return before == '#' || (called != NONE && (text_parameters(called) >> argument & 1));
+    });
+    bool sound = !macro_circle;
+    macro_circle &= !macros.empty();
+    return sound ? *shared.text_parameters.store(macro, found) : found;
+}
+
+uint32_t Resolver::macro_around(Body &b, uint32_t i, uint32_t &argument, uint32_t &open) {
+    const View &v = b.view;
+    open = bracket_around(v, i, argument);
+    if (open == NONE || v.t[open] != '(') {
+        open = 0;
+        return NONE;
+    }
+    bool here = open && v.is_name(open - 1) && macro_here(v.name(open - 1), b.file);
+    return here ? macro_definition(v.name(open - 1), b.file) : uint32_t(NONE);
+}
+
 // Is the name at i the start of an argument that ends up behind "." or "->"?
 bool Resolver::is_member_argument(Body &b, uint32_t i) {
     enum { MOST = 32 };
-    const View &v = b.view;
-    uint32_t number = 0, k = i - 1;
-    for (; k && v.t[k] != '('; k--) {
-        uint16_t t = v.t[k];
-        if (t == ';' || t == '{' || t == '[') {
-            return false;
-        }
-        number += t == ',';
-        if (t == ')' || t == ']' || t == '}') {
-            if (v.match[k] == NONE || !v.match[k]) {
-                return false;
-            }
-            k = v.match[k];
+    uint32_t argument, open, macro = macro_around(b, i, argument, open);
+    return macro != NONE && argument < MOST && (member_parameters(macro) >> argument & 1);
+}
+
+bool Resolver::is_text_argument(Body &b, uint32_t i) {
+    enum { MOST = 32, LEVELS = 6 };
+    for (uint32_t level = 0, argument, open = i; level < LEVELS && open; level++) {
+        uint32_t macro = macro_around(b, open, argument, open);
+        if (macro != NONE && argument < MOST && (text_parameters(macro) >> argument & 1)) {
+            return true;
         }
     }
-    if (!k || !v.is_name(k - 1) || number >= MOST || !macro_here(v.name(k - 1), b.file)) {
-        return false;
-    }
-    return member_parameters(macro_definition(v.name(k - 1), b.file)) >> number & 1;
+    return false;
 }
 
 bool Resolver::reaches_macro(uint32_t macro, uint32_t file) {
     uint32_t there = ix.decls[macro].file;
-    return !is_inactive(there, ix.decls[macro].name_token) &&
-           ((is_core(ix.path(there)) && gets_core(file)) || sees(file, there));
+    return !is_inactive(there, ix.decls[macro].name_token) && knows_macro(macro, file);
 }
 
 bool Resolver::is_core(std::string_view path) {
@@ -401,7 +434,9 @@ bool Resolver::macro_here(uint32_t name, uint32_t file, bool sure) {
 }
 
 // Appends what the macro at token i of `in` becomes. Returns the index behind the call, or i if nothing was done.
-size_t Resolver::expand(const std::vector<Token> &in, size_t i, uint32_t file, std::vector<Token> &out, int level) {
+// `from`: the file of the macro that `in` comes from; it may know more macros than the file with the call.
+size_t Resolver::expand(const std::vector<Token> &in, size_t i, uint32_t file, uint32_t from, std::vector<Token> &out,
+                        int level) {
     enum { DEEPEST = 8, LONGEST = 20000 };
     uint32_t name = in[i].name;
     if (level > DEEPEST || out.size() > LONGEST || !shared.is_macro(name)) {
@@ -411,6 +446,7 @@ size_t Resolver::expand(const std::vector<Token> &in, size_t i, uint32_t file, s
         return i;
     }
     uint32_t s = macro_definition(name, file);
+    s = s == NONE && in[i].origin == NONE && from != file ? macro_definition(name, from) : s;
     if (s == NONE) {
         return i;
     }
@@ -515,7 +551,7 @@ size_t Resolver::expand(const std::vector<Token> &in, size_t i, uint32_t file, s
     }
     for (size_t k = 0; k < body.size() && out.size() < LONGEST;) {
         if (body[k].name != NONE && body[k].name != name) {
-            size_t next = expand(body, k, file, out, level + 1);
+            size_t next = expand(body, k, file, def.file, out, level + 1);
             if (next != k) {
                 k = next;
                 continue;
@@ -536,7 +572,7 @@ std::unique_ptr<Expansion> Resolver::expansion(const View &v, uint32_t i, uint32
     for (uint32_t k = i; k < last && k < v.count; k++) {
         in.push_back({v.t[k] >= CBM_FIRST_NAME ? uint16_t(CBM_FIRST_NAME) : v.t[k], v.name(k), k});
     }
-    size_t used = expand(in, 0, file, out, 0);
+    size_t used = expand(in, 0, file, file, out, 0);
     if (!used) {
         return nullptr;
     }
@@ -662,6 +698,25 @@ std::vector<Type> Resolver::made_bases(uint32_t symbol, const Context &c) {
     return out;
 }
 
+// The other names that the macro which declares a member makes of it: "_Text", "Text_Lambda".
+std::vector<uint32_t> Resolver::made_names(uint32_t member) {
+    std::vector<uint32_t> out;
+    const ni_decl_t &d = ix.decls[member];
+    if (d.parent == NONE || !is_class_kind(ix.decls[d.parent].kind)) {
+        return out;
+    }
+    try_hard([&] { made_member(d.parent, d.name); });
+    if (const auto *all = shared.made_members.find(d.parent)) {
+        for (auto &[name, made] : *all) {
+            if (made.symbol == member && name != d.name) {
+                out.push_back(name);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 // What the macro calls in a class declare beyond what the scanner knows: Text_Lambda of SLATE_ATTRIBUTE.
 const Made *Resolver::made_member(uint32_t cls, uint32_t name) {
     const auto *known = shared.made_members.find(cls);
@@ -674,15 +729,27 @@ const Made *Resolver::made_member(uint32_t cls, uint32_t name) {
         const ni_file_t &f = ix.files[c.file];
         View file = file_view(c.file);
         std::vector<Made> calls;
+        std::vector<std::pair<uint32_t, uint32_t>> inner; // classes in this one
         for (uint32_t s = cls + 1; s < f.first + f.count && ix.decls[s].decl_token < c.end_token; s++) {
             const ni_decl_t &sym = ix.decls[s];
             if (sym.parent == cls && (sym.flags & CBM_SYMF_VIA_MACRO) && file.at(sym.decl_token) == '(' &&
                 (calls.empty() || calls.back().open != sym.decl_token)) {
                 calls.push_back({s, sym.decl_token, false});
             }
+            if (sym.parent == cls && is_class_kind(sym.kind) && sym.end_token > sym.decl_token) {
+                inner.push_back({sym.decl_token, sym.end_token}); // SLATE_BEGIN_ARGS() opens one without a brace
+            }
         }
+        size_t next_inner = 0;
         for (uint32_t i = c.body_token == NONE ? c.end_token : c.body_token + 1;
              i + 1 < c.end_token && i + 1 < file.count; i++) {
+            while (next_inner < inner.size() && inner[next_inner].second <= i) {
+                next_inner++;
+            }
+            if (next_inner < inner.size() && inner[next_inner].first <= i) {
+                i = inner[next_inner].second - 1;
+                continue;
+            }
             uint16_t t = file.t[i];
             if (t == '{' || t == '(' || t == TK_DEFINE) {
                 i = t == TK_DEFINE ? i : skip_group(file, i);
@@ -699,6 +766,15 @@ const Made *Resolver::made_member(uint32_t cls, uint32_t name) {
         }
         for (Made call : calls) {
             std::unique_ptr<Expansion> e = made_by(c.file, call.open);
+            std::vector<uint32_t>
+                members; // "ATTRIBUTE_ACCESSORS(UMySet, Health)": what is made of a field belongs to it
+            for (uint32_t i = call.open, end = skip_group(file, i); call.symbol == NONE && i < end; i++) {
+                for (uint32_t s : file.is_name(i) ? group(c.inner, file.name(i)) : Range()) {
+                    if (ix.decls[s].parent == cls && ix.decls[s].kind == CBM_SYM_FIELD) {
+                        members.push_back(s);
+                    }
+                }
+            }
             for (uint32_t i = 1; e && i < e->view.count; i++) {
                 const View &v = e->view;
                 uint16_t before = v.t[i - 1], after = v.at(i + 1);
@@ -706,8 +782,13 @@ const Made *Resolver::made_member(uint32_t cls, uint32_t name) {
                              (before >= K_VOID && before <= K_CONST);
                 if (v.is_name(i) && v.name(i) != NONE && typed &&
                     (after == '(' || after == ';' || after == '=' || after == TK_END)) {
-                    call.function = after == '(';
-                    found.emplace(v.name(i), call);
+                    Made made = call;
+                    made.function = after == '(';
+                    for (uint32_t s : members) {
+                        bool part = ix.name(v.name(i)).find(ix.name(ix.decls[s].name)) != std::string_view::npos;
+                        made.symbol = part ? s : made.symbol;
+                    }
+                    found.emplace(v.name(i), made);
                 } else if (v.t[i] == '{') {
                     i = skip_group(v, i);
                 }

@@ -28,7 +28,9 @@ char *cbm_mcp_result_text(const char *result);
  * index_repository with the options of the last run. A few changes stay in the memory of this process;
  * for many the index file is written, in a worker process where index_repository has one. Returns a
  * tool result. `written`: files of the index were. */
-char *cbm_mcp_run_names_stage(const char *project, const atomic_int *cancel_requested, bool *written);
+struct cbm_name_cache;
+char *cbm_mcp_run_names_stage(const char *project, const atomic_int *cancel_requested, struct cbm_name_cache *cache,
+                              bool *written);
 
 /* Map an internal resolver strategy (as recorded on a CALLS edge by
  * pass_calls.c) to the CLOSED public class published by trace_path's

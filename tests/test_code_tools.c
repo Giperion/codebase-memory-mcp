@@ -16,6 +16,7 @@
 #include "mcp/mcp.h"
 #include "mcp/mcp_code.h"
 #include "mcp/mcp_names.h"
+#include "mcp/mcp_refs.h"
 #include "names/name_index.h"
 #include "names/name_internal.h"
 #include "names/name_project.h"
@@ -218,13 +219,13 @@ TEST(references_callees_overrides_and_chains) {
          "\ntotal: 2\nWorld.h\n  8 AActor::Tick\n  15 APawn::Tick\n");
     REFS("\"name\":\"APawn::Tick\",\"relation\":\"overridden\"", "World.h\n  8 AActor::Tick\n  4 UObject::Tick\n");
     REFS("\"name\":\"FTimer\",\"relation\":\"overrides\"", "asks about a function, but FTimer is a class");
-    REFS("\"name\":\"FTimer::Tick\",\"relation\":\"callers\",\"depth\":3", "\nfunctions: 3\n");
+    REFS("\"name\":\"FTimer::Tick\",\"relation\":\"callers\",\"depth\":3", "\ncallers: 3\n");
     REFS("\"name\":\"FTimer::Tick\",\"relation\":\"callers\",\"depth\":3",
-         "[level 1: 1 functions]\nUse.cpp\n  5 Run\n"
-         "[level 2: 1 functions]\nUse.cpp\n  9 Outer -> Run\n"
-         "[level 3: 1 functions]\nUse.cpp\n  10 Top -> Outer\n");
+         "[level 1: 1 callers]\nUse.cpp\n  5 Run\n"
+         "[level 2: 1 callers]\nUse.cpp\n  9 Outer -> Run\n"
+         "[level 3: 1 callers]\nUse.cpp\n  10 Top -> Outer\n");
     REFS("\"name\":\"Top\",\"relation\":\"callees\",\"depth\":2",
-         "[level 1: 1 functions]\nUse.cpp\n  9 Outer\n[level 2: 1 functions]\nUse.cpp\n  2 Run <- Outer\n");
+         "[level 1: 1 callees]\nUse.cpp\n  9 Outer\n[level 2: 1 callees]\nUse.cpp\n  2 Run <- Outer\n");
     /* Paging a chain keeps the names of functions on other pages. */
     REFS("\"name\":\"FTimer::Tick\",\"relation\":\"callers\",\"depth\":3,\"limit\":1,\"offset\":1",
          "shown: \"2-2 of 3\"\nnext_offset: 2\n");
@@ -246,7 +247,11 @@ TEST(references_ask_back_when_the_name_is_ambiguous) {
     REFS("\"name\":\"World.h:15\",\"relation\":\"callees\"", "target: \"APawn::Tick");
     REFS("\"name\":\"World.cpp:6\",\"relation\":\"callees\"", "target: \"APawn::Tick");
     REFS("\"name\":\"World.cpp:7:14\",\"relation\":\"callers\"", "target: \"FTimer::Tick");
-    REFS("\"name\":\"World.h:21\"", "ambiguous: 3\n");
+    /* Of several symbols on a line the one around them is meant, and the others are named. */
+    REFS("\"name\":\"World.h:21\"", "target: \"EMode enum World.h:21\"\nsame_line: \"EMode::Walk, EMode::Swim\"\n");
+    REFS("\"name\":\"World.h:21\",\"kind\":\"enum_member\"", "ambiguous: 2\n");
+    REFS("\"name\":\"World.h:21\",\"kind\":\"enum_member\"",
+         "\n  EMode::Walk enum_member World.h:21 1\n  EMode::Swim enum_member World.h:21 1\n");
     REFS("\"name\":\"World.h:900\"", "No symbol stands at World.h:900");
     REFS("\"name\":\"Nowhere.h:1\"", "not in the index");
 
@@ -254,13 +259,11 @@ TEST(references_ask_back_when_the_name_is_ambiguous) {
     put(&fx, "Twin.h", "int Twin(int a);\nstruct FTwins { int Twin(int a); };\n");
     put(&fx, "TwinUse.cpp",
         "#include \"Twin.h\"\nint a() { return Twin(1); }\nint b(FTwins &t) { return t.Twin(2); }\n");
-    REFS("\"name\":\"Twin\"",
-         "same_name: \"1 more symbols have this name and are not part of this answer: FTwins::Twin method "
-         "Twin.h:2 (1 places)\"");
+    REFS("\"name\":\"Twin\"", "same_name: \"1 other, not counted here: FTwins::Twin method Twin.h:2 (1 places)\"");
     REFS("\"name\":\"Twin\"", "[exact]\nTwinUse.cpp\n  2 a\n");
     REFS("\"name\":\"::Twin\"", "[exact]\nTwinUse.cpp\n  2 a\n");
     REFS("\"name\":\"Twin\"", "\ntotal: 1\n");
-    REFS("\"name\":\"Twin\",\"relation\":\"callers\",\"depth\":2", "[level 1: 1 functions]\nTwinUse.cpp\n  2 a\n");
+    REFS("\"name\":\"Twin\",\"relation\":\"callers\",\"depth\":2", "[level 1: 1 callers]\nTwinUse.cpp\n  2 a\n");
     REFS("\"name\":\"FTwins::Twin\"", "[exact]\nTwinUse.cpp\n  3 b\n");
     put(&fx, "TwinMacro.h", "#define Twin(a) (a)\n");
     REFS("\"name\":\"Twin\"", "[exact]\nTwinUse.cpp\n  2 a\n"); /* nobody uses the macro */
@@ -290,7 +293,8 @@ TEST(references_of_a_word_of_the_language) {
 TEST(references_of_a_place_show_that_place) {
     fixture_t fx;
     ASSERT_TRUE(open_empty(&fx));
-    put(&fx, "A/Own.h", "#include \"Z/Traits.h\"\nstruct FOwn {};\n\ntemplate <> struct TTraits<FOwn> {\n    int Own; };\n");
+    put(&fx, "A/Own.h",
+        "#include \"Z/Traits.h\"\nstruct FOwn {};\n\ntemplate <> struct TTraits<FOwn> {\n    int Own; };\n");
     put(&fx, "Z/Traits.h", "#pragma once\n\n\n\n\n\ntemplate <typename T> struct TTraits {\n    int A; };\n");
     put(&fx, "N/Other.h", "namespace Other {\ntemplate <typename T> struct TTraits {\n    int B; }; }\n");
     put(&fx, "Use.cpp", "#include \"A/Own.h\"\nTTraits<int> X;\n");
@@ -339,7 +343,7 @@ TEST(references_take_the_most_used_symbol_on_every_page) {
         "void i(Math::FBox &b);\nvoid j(Math::FBox &b);\nMath::FBox *k() { return new Math::FBox(1); }\n");
     ASSERT_TRUE(index_tree(&fx, SYMBOLS));
     REFS("\"name\":\"FBox\"", "target: \"Math::FBox struct Math/Box.h:1\"");
-    REFS("\"name\":\"FBox\"", "same_name: \"1 more symbols have this name and are not part of this answer: FBox");
+    REFS("\"name\":\"FBox\"", "same_name: \"1 other, not counted here: FBox");
     REFS("\"name\":\"ThirdParty/Fwd.h:1\"", "target: \"FBox forward class ThirdParty/Fwd.h:1\"");
     REFS("\"name\":\"::FBox\"", "target: \"FBox forward class ThirdParty/Fwd.h:1\"");
 
@@ -371,12 +375,257 @@ TEST(references_take_the_most_used_symbol_on_every_page) {
     PASS();
 }
 
+/* A place that is only likely says nothing about which symbol a bare name means. */
+TEST(references_likely_places_have_no_vote) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    /* An #include that only another platform has. */
+    put(&fx, "ThirdParty/lib/Thing.h", "struct FThing { int A; };\n");
+    put(&fx, "ThirdParty/lib/Lib.cpp",
+        "#if PLATFORM_MAC\n#include \"Thing.h\"\n#endif\nvoid a(FThing &t);\nvoid b(FThing &t);\nvoid c(FThing &t);\n"
+        "void d(FThing &t);\nvoid e(FThing &t);\nvoid f(FThing &t);\nvoid g(FThing &t);\nvoid h(FThing &t);\n");
+    put(&fx, "Own/Thing.h", "#pragma once\nstruct FThing { int B; };\n");
+    put(&fx, "Own/Use.cpp", "#include \"Thing.h\"\nvoid Own(FThing &t) { t.B = 1; }\nvoid Two(FThing &t);\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"FThing\"", "ambiguous: 2\nplaces: 2\nlikely: 8\n");
+    REFS("\"name\":\"FThing\"", "\n  FThing struct Own/Thing.h:2 2 0\n  FThing struct ThirdParty/lib/Thing.h:1 0 8\n");
+    REFS("\"name\":\"Own/Thing.h:2\"", "\nexact: 2\nunresolved: 0\ndeclarations: 1\n"); /* not that of the other one */
+    /* Asked for the one that has them, they are a section and a number of their own. */
+    REFS("\"name\":\"ThirdParty/lib/Thing.h:1\"", "\nexact: 0\nlikely: 8\nunresolved: 0\n");
+    REFS("\"name\":\"ThirdParty/lib/Thing.h:1\"", "\n[likely: several candidates");
+    REFS("\"name\":\"ThirdParty/lib/Thing.h:1\"", "![exact]");
+    REFS("\"name\":\"ThirdParty/lib/Thing.h:1\"", "!~");
+    close_fixture(&fx);
+    PASS();
+}
+
+static cbm_ref_hit_t a_hit(uint8_t certainty, bool likely, uint32_t line) {
+    return (cbm_ref_hit_t){.certainty = certainty, .likely = likely, .line = line};
+}
+
+TEST(references_certain_places_come_first) {
+    cbm_ref_hit_t hits[] = {a_hit(CBM_REF_UNRESOLVED, false, 1),   a_hit(CBM_REF_EXACT, true, 2),
+                            a_hit(CBM_REF_EXACT, false, 3),        a_hit(CBM_REF_THROUGH_BASE, true, 4),
+                            a_hit(CBM_REF_THROUGH_BASE, false, 5), a_hit(CBM_REF_EXACT, false, 6)};
+    const uint32_t wanted[] = {3, 6, 5, 2, 4, 1};
+    cbm_refs_sort_page(hits, 6);
+    for (int i = 0; i < 6; i++) {
+        ASSERT_EQ(hits[i].line, wanted[i]);
+    }
+    cbm_refs_sort_page(hits, 0);
+    PASS();
+}
+
+/* Own declarations, local names and other symbols are three different things. */
+TEST(references_tell_apart_what_is_left_out) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    put(&fx, "Gate.h",
+        "#pragma once\nstruct FGate { FGate(); ~FGate(); void Open(); int Width; };\nstruct FLid { void Open(); };\n");
+    put(&fx, "Gate.cpp",
+        "#include \"Gate.h\"\nFGate::FGate() {}\nFGate::~FGate() {}\nvoid FGate::Open() {}\n"
+        "void FLid::Open() {}\nvoid Go(FGate &g) { g.Open(); }\n"
+        "int Wide(int Width) { return Width + Width; }\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"FGate::Open\"",
+         "\ntotal: 1\nexact: 1\nunresolved: 0\ndeclarations: 2\nnot_it: \"2 places: other symbols\"\n");
+    REFS("\"name\":\"Go\"", "\ntotal: 0\nexact: 0\nunresolved: 0\ndeclarations: 1\n");
+    REFS("\"name\":\"Go\"", "!not_it");
+    REFS("\"name\":\"Width\"", "\ndeclarations: 1\nnot_it: \"3 places: local names\"\n");
+    /* with constructors and destructors: only the parameter and the scopes in Gate.cpp are uses */
+    REFS("\"name\":\"FGate\"", "!not_it");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* The candidates instead of an answer: but nobody must take them for all there is. */
+TEST(references_ask_back_with_what_is_not_resolved) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    put(&fx, "A.h", "struct FA { void Pour(int a); };\nstruct FB { void Pour(int a); };\n");
+    put(&fx, "A.cpp",
+        "#include \"A.h\"\nvoid Run() { Unknown->Pour(1); Unknown->Pour(2);\n    Unknown->Pour(3); }\n"
+        "int Local() { int Pour = 1; return Pour; }\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"Pour\"", "ambiguous: 2\nplaces: 0\nunresolved: 3\nwhy_unresolved: \"3: ");
+    REFS("\"name\":\"Pour\"", "\nnot_counted: \"2 places: local names\"\n");
+    REFS("\"name\":\"Pour\"", "![unresolved");
+    REFS("\"name\":\"Pour\",\"unresolved\":true", "[unresolved: may or may not mean it]\nA.cpp\n  2 Run (");
+    REFS("\"name\":\"Pour\",\"unresolved\":true,\"limit\":1,\"offset\":2",
+         "shown: \"3-3 of 3\"\n[unresolved: may or may not mean it]\nA.cpp\n  3 Run (");
+    REFS("\"name\":\"Pour\",\"unresolved\":true,\"format\":\"json\"", "\"places\":0,");
+    REFS("\"name\":\"Pour\",\"unresolved\":true,\"format\":\"json\"",
+         "\"unresolved_places\":[{\"path\":\"A.cpp\",\"line\":2,");
+    REFS("\"name\":\"Pour\",\"unresolved\":true,\"format\":\"json\"", "!\"places\":[");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* The same full name in two files, but C++ puts the members of a plain enum into the scope around it. */
+TEST(references_by_place_are_about_that_place) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    put(&fx, "Old/Spv.h", "namespace spv {\nenum Op {\n    OpAdd,\n};\n}\n");
+    put(&fx, "Old/Use.cpp", "#include \"Spv.h\"\nint A = spv::OpAdd;\n");
+    put(&fx, "New/Spv.hpp", "namespace spv {\n\nenum class Op {\n    OpAdd,\n};\n}\n");
+    put(&fx, "New/Spv.hpp11", "namespace spv {\n\n\nenum Op { X, OpAdd };\n}\n"); /* its path starts like the other */
+    put(&fx, "New/Use.cpp", "#include \"Spv.hpp\"\nspv::Op B = spv::Op::OpAdd;\nspv::Op C = spv::Op::OpAdd;\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"Old/Spv.h:3\"", "target: \"spv::Op::OpAdd enum_member Old/Spv.h:3\"");
+    REFS("\"name\":\"Old/Spv.h:3\"", "\ntotal: 1\nexact: 1\n");
+    REFS("\"name\":\"New/Spv.hpp:4\"", "target: \"spv::Op::OpAdd enum_member New/Spv.hpp:4\"");
+    REFS("\"name\":\"New/Spv.hpp:4\"", "\ntotal: 2\nexact: 2\n");
+    REFS("\"name\":\"spv::Op::OpAdd\"", "New/Spv.hpp:4\"\n"); /* the place that is shown is that of the answer */
+    REFS("\"name\":\"spv::Op::OpAdd\"", "\ntotal: 2\nexact: 2\n");
+    /* A definition stands for the whole symbol. */
+    put(&fx, "New/Fn.h", "namespace a { void Swap(int); }\nstruct Swap { void Swap2(); };\nvoid Swap(int);\n");
+    put(&fx, "New/Fn.cpp",
+        "#include \"Fn.h\"\nvoid a::Swap(int) {}\nvoid Go() { a::Swap(1); ::Swap(2); ::Swap(3); }\n");
+    REFS("\"name\":\"New/Fn.cpp:2\"", "\ntotal: 1\nexact: 1\nunresolved: 0\ndeclarations: 2\n");
+    REFS("\"name\":\"New/Fn.h:3\"", "\ntotal: 2\nexact: 2\n");
+    /* A copy for the header tool stands for the real one. */
+    put(&fx, "New/Real.h", "struct FReal { int Size; };\n");
+    put(&fx, "New/Mirror.h", "#if !CPP\nstruct FReal\n{\n    int Size;\n};\n#endif\n");
+    put(&fx, "New/Real.cpp", "#include \"Real.h\"\nint Get(FReal &R) { return R.Size; }\n");
+    REFS("\"name\":\"New/Mirror.h:4\"", "target: \"FReal::Size field New/Real.h:1\"");
+    REFS("\"name\":\"New/Mirror.h:4\"", "\ntotal: 1\nexact: 1\n");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* A test calls functions, and a method of its fixture can have the same name. */
+TEST(references_of_tests) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    put(&fx, "Fix.cpp",
+        "void Help();\nstruct FFix { void Save(); void Load(); };\n"
+        "TEST_CASE_METHOD(FFix, \"Save\") { Save(); }\nTEST_CASE_METHOD(FFix, \"All\") { Load(); Help(); }\n"
+        "void FFix::Save() {}\nvoid FFix::Load() {}\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"FFix::Save\",\"relation\":\"callers\"", "target: \"FFix::Save method Fix.cpp:");
+    REFS("\"name\":\"FFix::Save\",\"relation\":\"callers\"", "\nrelation: callers\ntotal: 1\nexact: 1\n");
+    REFS("\"name\":\"Fix.cpp:4\",\"relation\":\"callees\"",
+         "\nrelation: callees\ntotal: 3\nexact: 2\nunresolved: 1\n"); /* the macro */
+    close_fixture(&fx);
+    PASS();
+}
+
+/* The namespace around a declaration on the same line is not what a question about the line means. */
+TEST(references_of_a_line_with_namespaces) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    put(&fx, "Net.h", "namespace UE::Net { class FBlob; }\nnamespace UE::Net {\nclass FBlob { };\nFBlob *Make();\n}\n");
+    put(&fx, "Net.cpp", "#include \"Net.h\"\nUE::Net::FBlob *Blob = UE::Net::Make();\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"Net.h:1\"", "target: \"UE::Net::FBlob class ");
+    REFS("\"name\":\"Net.h:1\"", "\nsame_line: \"UE, UE::Net\"\n");
+    REFS("\"name\":\"Net.h:2\"", "target: \"UE::Net namespace Net.h:");
+    REFS("\"name\":\"Net.h:2\"", "\nsame_line: UE\n");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* The answer about a name that a macro puts together says whose places it shows. */
+TEST(references_of_a_name_that_a_macro_makes) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    put(&fx, "Args.cpp",
+        "#define SLATE_ATTRIBUTE(Type, Name) Type _##Name; FArgs &Name##_Lambda(int F) { _##Name = F; return *this; }\n"
+        "struct FArgs {\n    SLATE_ATTRIBUTE(int, Text)\n};\nvoid Run() { FArgs().Text_Lambda(2); }\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"Text_Lambda\"", "target: \"FArgs::Text ");
+    REFS("\"name\":\"Text_Lambda\"", "\nasked_for: \"Text_Lambda is what a macro or the header tool makes of this "
+                                     "name; the places of both are counted\"\n");
+    REFS("\"name\":\"Text_Lambda\"", "\ntotal: 1\nexact: 1\n");
+    REFS("\"name\":\"FArgs::Text\"", "!asked_for");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* A name that nothing declares is not one that does not exist. */
+TEST(references_of_a_name_without_a_declaration) {
+    fixture_t fx;
+    ASSERT_TRUE(open_fixture(&fx, SYMBOLS));
+    put(&fx, "Api.h", "class SMALL_API FOne {};\nclass SMALL_API FTwo {};\n");
+    put(&fx, "Api/More.h", "class SMALL_API FThree {};\n#if SMALL_API\n#endif\n");
+    REFS("\"name\":\"SMALL_API\"",
+         "undeclared: \"no declaration of SMALL_API found, but the name is written 4 times in 2 files.");
+    REFS("\"name\":\"SMALL_API\"", "\nApi.h\n  1,2\nApi/More.h\n  1,2\n"); /* so few are shown at once */
+    REFS("\"name\":\"SMALL_API\",\"path\":\"Api/\"", "written 2 times in 1 files");
+    REFS("\"name\":\"SMALL_API\",\"unresolved\":true,\"limit\":1,\"offset\":2,\"code\":true",
+         "shown: \"3-3 of 4\"\nnext_offset: 3\nApi/More.h\n  1 | class SMALL_API FThree {};\n");
+    REFS("\"name\":\"SMALL_API\",\"format\":\"json\",\"code\":true",
+         "{\"path\":\"Api.h\",\"line\":2,\"code\":\"class SMALL_API FTwo {};\"}");
+    char text[4096] = "", line[64];
+    for (int i = 0; i < 20; i++) {
+        snprintf(line, sizeof(line), "class MANY_API FMany%d {};\n", i);
+        strcat_s(text, sizeof(text), line);
+    }
+    put(&fx, "Many.h", text);
+    REFS("\"name\":\"MANY_API\"", "\nhint: \"unresolved=true lists the places");
+    REFS("\"name\":\"MANY_API\"", "!Many.h");
+    REFS("\"name\":\"MANY_API\",\"unresolved\":true", "\nMany.h\n  1,2,3,4,");
+    /* It exists, but not there or not as this. */
+    REFS("\"name\":\"FNone::Owner\"", "'FNone::Owner' is not declared in this scope; there are 2 declarations of "
+                                      "Owner: AActor::Owner method World.cpp:4");
+    REFS("\"name\":\"AActor::Owner\",\"kind\":\"macro\"",
+         "is not declared as this kind; there are 2 declarations of AActor::Owner: ");
+    ASSERT_TRUE(answers(&fx, "trace_path", "{\"project\":\"small\",\"function_name\":\"SMALL_API\"}",
+                        "undeclared: \"no declaration of SMALL_API"));
+    close_fixture(&fx);
+    PASS();
+}
+
+/* Every file defines the macro for itself: no answer holds for all of them. */
+TEST(references_of_a_name_that_every_file_has) {
+    enum { FILES = 120 };
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    char path[64], text[256];
+    for (int i = 0; i < FILES; i++) {
+        snprintf(path, sizeof(path), "Part/P%d.cpp", i);
+        snprintf(text, sizeof(text), "#define SPACE \"P%d\"\nconst char *Of%d() { return %s; }\n", i, i,
+                 i < 6 ? "SPACE" : "0");
+        put(&fx, path, text);
+    }
+    put(&fx, "Part/P0.cpp",
+        "#define SPACE \"P\"\nconst char *A[] = {SPACE, SPACE, SPACE, SPACE, SPACE, SPACE, SPACE, SPACE};\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"SPACE\"", "ambiguous: 120\nplaces: 13\nhint: \"So many separate symbols have this very name");
+    REFS("\"name\":\"SPACE\"", "candidates: 3 ");
+    REFS("\"name\":\"SPACE\"", "others: \"117 more symbols with together 3 places\"");
+    REFS("\"name\":\"SPACE\",\"path\":\"Part/P3.cpp\"", "target: \"SPACE macro Part/P3.cpp:1\"");
+    REFS("\"name\":\"SPACE\",\"path\":\"Part/P50.cpp\"", "target: \"SPACE macro Part/P50.cpp:1\"");
+    REFS("\"name\":\"SPACE\",\"path\":\"Part/P50.cpp\"", "\ntotal: 0\n");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* Only the initial value of a variable calls it: that is no function, but "none" would be wrong. */
+TEST(references_chain_without_a_function) {
+    fixture_t fx;
+    ASSERT_TRUE(open_empty(&fx));
+    put(&fx, "V.cpp",
+        "int Make() { return 1; }\nint Value = Make();\nint Never() { return 1; }\n"
+        "int Round(int a) { return a ? Round(a - 1) : 0; }\n");
+    ASSERT_TRUE(index_tree(&fx, SYMBOLS));
+    REFS("\"name\":\"Make\",\"relation\":\"callers\",\"depth\":2",
+         "\ncallers: 1\n[level 1: 1 callers]\nV.cpp\n  2 Value\n");
+    REFS("\"name\":\"Round\",\"relation\":\"callers\",\"depth\":2",
+         "\ncallers: 0\nagain: \"1 calls lead to one of these");
+    REFS("\"name\":\"Round\",\"relation\":\"callers\",\"depth\":2", "!none in");
+    REFS("\"name\":\"Never\",\"relation\":\"callers\",\"depth\":2", "none in 1 C and C++ files");
+    close_fixture(&fx);
+    PASS();
+}
+
 TEST(references_say_what_was_searched_and_cut_off) {
     fixture_t fx;
     ASSERT_TRUE(open_fixture(&fx, SYMBOLS));
     REFS("\"name\":\"Unused\",\"relation\":\"callers\"", "\ntotal: 0\n");
     REFS("\"name\":\"Unused\",\"relation\":\"callers\"", "none in 3 C and C++ files. Not visible here: Blueprints");
-    REFS("\"name\":\"Unuse\"", "'Unuse' is not in the index of C and C++. Similar: Unused (World.cpp:9)");
+    REFS("\"name\":\"Unuse\"",
+         "'Unuse' is not in the index of C and C++: nothing declares it or names it. Similar: Unused (World.cpp:9)");
     REFS("\"name\":\"AActor::Tick\",\"relation\":\"callers\",\"limit\":2", "shown: \"1-2 of 5\"\nnext_offset: 2\n");
     REFS("\"name\":\"AActor::Tick\",\"relation\":\"callers\",\"limit\":2,\"offset\":3", "shown: \"4-5 of 5\"\n[exact]");
     REFS("\"name\":\"AActor::Tick\",\"relation\":\"callers\",\"limit\":2,\"offset\":3", "!next_offset");
@@ -548,7 +797,9 @@ TEST(code_tools_answer_for_cpp_without_a_graph) {
         "source: |\n      void Tick(float Delta);\n");
     ASK("get_code_snippet", "\"qualified_name\":\"Nothing\"", "find_symbol(name=...)");
 
-    ASK("get_file_outline", "\"file_path\":\"World.h\",\"labels\":[\"macro\"]", "TWICE macro 22-22");
+    ASK("get_file_outline", "\"file_path\":\"World.h\",\"labels\":[\"macro\"]", "TWICE macro 22\n");
+    ASK("get_file_outline", "\"file_path\":\"World.h\"",
+        "(cols: qn label lines)\n  UObject class 2-5\n  UObject::Tick method 4\n");
     ASK("check_index_coverage", "\"paths\":[\"World.h\",\"Missing.h\"]", "status: indexed\n");
     ASK("check_index_coverage", "\"paths\":[\"World.h\",\"Missing.h\"]", "status: not_indexed\n");
     ASK("check_index_coverage", "\"scopes\":[\".\"]", "c_cpp_files");
@@ -604,12 +855,13 @@ TEST(graph_has_only_csharp_and_rust) {
     put(&fx, "Mill/Both.cs", "class Pair { public void Free() { } public void Tick() { } }\n");
     ASSERT_TRUE(index_tree(&fx, ""));
     ASK("find_references", "\"name\":\"Free\"",
-        "csharp_rust: \"C# or Rust has this name, too (1 declarations), not part of this answer: small.Mill.");
-    ASK("find_references", "\"name\":\"Free\",\"format\":\"json\"", "\"csharp_rust\":\"C# or Rust has");
+        "\ncsharp_rust: \"1 in C# or Rust, not counted here: small.Mill.Both.Pair.Free Method line 1; ask trace_path");
+    ASK("find_references", "\"name\":\"Free\"", "with the qualified name\"\n[exact]\n"); /* the end of the head */
+    ASK("find_references", "\"name\":\"Free\",\"format\":\"json\"", "\"csharp_rust\":\"1 in C# or Rust");
     ASK("find_references", "\"name\":\"AActor::Tick\"", "!csharp_rust"); /* another class */
     ASK("find_references", "\"name\":\"Run\"", "!csharp_rust");
-    ASK("trace_path", "\"function_name\":\"Free\"", "c_cpp: \"C or C++ has this name, too (2 declarations)");
-    ASK("get_code_snippet", "\"qualified_name\":\"Free\"", "csharp_rust: \"C# or Rust has");
+    ASK("trace_path", "\"function_name\":\"Free\"", "c_cpp: \"2 in C or C++, not counted here: ");
+    ASK("get_code_snippet", "\"qualified_name\":\"Free\"", "csharp_rust: \"1 in C# or Rust");
     /* A target that only its name speaks for is marked, and an edge from the language is not. */
     put(&fx, "Mill/Loose.cs",
         "class Loose { public void Drop() { } }\n"
@@ -945,6 +1197,17 @@ SUITE(code_tools) {
     RUN_TEST(references_uses_of_every_kind_of_symbol);
     RUN_TEST(references_callees_overrides_and_chains);
     RUN_TEST(references_ask_back_when_the_name_is_ambiguous);
+    RUN_TEST(references_likely_places_have_no_vote);
+    RUN_TEST(references_certain_places_come_first);
+    RUN_TEST(references_tell_apart_what_is_left_out);
+    RUN_TEST(references_ask_back_with_what_is_not_resolved);
+    RUN_TEST(references_by_place_are_about_that_place);
+    RUN_TEST(references_of_tests);
+    RUN_TEST(references_of_a_line_with_namespaces);
+    RUN_TEST(references_of_a_name_that_a_macro_makes);
+    RUN_TEST(references_of_a_name_without_a_declaration);
+    RUN_TEST(references_of_a_name_that_every_file_has);
+    RUN_TEST(references_chain_without_a_function);
     RUN_TEST(references_of_a_word_of_the_language);
     RUN_TEST(references_of_a_place_show_that_place);
     RUN_TEST(references_end_with_the_deadline_of_the_call);

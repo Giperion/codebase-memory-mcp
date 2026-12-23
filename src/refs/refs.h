@@ -38,16 +38,17 @@ typedef enum {
 } cbm_ref_use_t;
 
 typedef struct {
-    const char *name;               /* "AActor::Tick", "MoveTemp", "bReplicates", "UE_LOG" */
-    uint32_t kinds;                 /* of the symbol asked for: bit mask 1u << cbm_sym_kind_t, 0 = all */
-    const char *declared_in;        /* only symbols declared in files whose path starts like this, or NULL */
-    const char *path_prefix;        /* only places in files whose path starts like this, or NULL */
-    uint32_t uses;                  /* only these uses: bit mask 1u << cbm_ref_use_t, 0 = all that fit the question */
-    bool no_unresolved;             /* count the unresolved places but do not list them */
-    bool source;                    /* also read the source files, for `column` and `text` of the listed hits */
-    int offset, limit;              /* the part of the hits to list; limit 0 = numbers only */
-    int most_per_level;             /* chains: functions followed per level, 0 = 300 */
-    int time_limit_ms;              /* 0 = none */
+    const char *name;        /* "AActor::Tick", "MoveTemp", "bReplicates", "UE_LOG" */
+    uint32_t kinds;          /* of the symbol asked for: bit mask 1u << cbm_sym_kind_t, 0 = all */
+    const char *declared_in; /* only symbols declared in files whose path starts like this, or NULL */
+    uint32_t declared_at;    /* 0, or a line in the file declared_in: only the symbol whose declaration this is */
+    const char *path_prefix; /* only places in files whose path starts like this, or NULL */
+    uint32_t uses;           /* only these uses: bit mask 1u << cbm_ref_use_t, 0 = all that fit the question */
+    bool no_unresolved;      /* count the unresolved places but do not list them */
+    bool source;             /* also read the source files, for `column` and `text` of the listed hits */
+    int offset, limit;       /* the part of the hits to list; limit 0 = numbers only */
+    int most_per_level;      /* chains: functions followed per level, 0 = 300 */
+    int time_limit_ms;       /* 0 = none */
     const volatile long *cancelled; /* stops when it is not 0; or NULL */
     bool operators; /* callees: also what operators call, as "==" and "->"; else `left_out` counts them */
     bool writes;    /* cbm_refs_uses(): only places that write the value; `left_out` counts the others */
@@ -76,6 +77,7 @@ typedef struct {
     bool is_virtual;
     bool renamed;    /* the source says it with another name: FString::Len() stands in "class UE_STRING_CLASS" */
     uint64_t places; /* cbm_refs_uses() and cbm_refs_callers(): how many of all hits mean this one */
+    uint64_t likely; /* of these: those with cbm_ref_hit_t.likely */
 } cbm_ref_target_t;
 
 typedef enum {
@@ -129,7 +131,16 @@ typedef struct {
      */
     const cbm_ref_reason_t *reasons;
     int reason_count;
-    uint64_t likely; /* of all resolved hits: those with cbm_ref_hit_t.likely, listed or not */
+    uint64_t likely;              /* of all resolved hits: those with cbm_ref_hit_t.likely, listed or not */
+    uint64_t likely_through_base; /* of these: those with CBM_REF_THROUGH_BASE */
+    /* Parts of `other`; the rest means other symbols, or declares them. */
+    uint64_t own;        /* the declarations of the targets themselves, of a class also its constructors */
+    uint64_t in_text;    /* names in the arguments of a macro that only makes a string of them */
+    uint64_t local;      /* no symbol of the index: local variables, parameters */
+    uint64_t annotation; /* words in UPROPERTY(...), UFUNCTION(...) and [[...]] */
+    uint64_t made;       /* members of other classes that a macro declares, or the header tool */
+    /* Chains: calls that lead to a function of the answer once more, or to the target: a circle or a second way. */
+    uint64_t again;
     void *memory;
 } cbm_ref_result_t;
 
@@ -154,10 +165,11 @@ bool cbm_refs_overriders(cbm_refs_t *refs, const cbm_ref_query_t *query, cbm_ref
 /* Functions of base classes that the target overrides, the nearest class first. */
 bool cbm_refs_overridden(cbm_refs_t *refs, const cbm_ref_query_t *query, cbm_ref_result_t *out);
 /* Callers of callers, `levels` deep: one hit per function, `around` is the calling function and the place its first
- * call. With `down` what the target calls, what that calls and so on: then `to` is the function of the hit. Hits are
- * ordered by level. Operators are followed only from the target itself, up: `incomplete_reason` says so where it
- * matters. A function that is only named, as for a delegate, counts as called. Unresolved calls are counted in
- * `by_certainty`, but they are no hits. */
+ * call. With `down` what the target calls, what that calls and so on: then `to` is the function of the hit. A call
+ * that stands outside of functions, as in the initialiser of a variable or a field, is a hit where the chain ends:
+ * `around` is the variable, or NULL at file level. Hits are ordered by level. Operators are followed only from the
+ * target itself, up: `incomplete_reason` says so where it matters. A function that is only named, as for a delegate,
+ * counts as called. Unresolved calls are counted in `by_certainty`, but they are no hits. */
 bool cbm_refs_chain(cbm_refs_t *refs, const cbm_ref_query_t *query, int levels, bool down, cbm_ref_result_t *out);
 
 void cbm_ref_result_free(cbm_ref_result_t *result);

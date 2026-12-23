@@ -60,15 +60,29 @@ void Resolver::add_candidates(const Found &f, int args, uint32_t file, std::vect
     for (uint32_t s : f.group) {
         inside |= is_function_kind(ix.decls[s].kind) && !(ix.decls[s].marks & CBM_PLACE_QUALIFIED);
     }
+    size_t before = out.size(), unknown = 0;
+    bool of_class = f.owner.kind == T_CLASS; // whoever knows the class knows all of it
     for (uint32_t s : f.group) {
         const ni_decl_t &sym = ix.decls[s];
         if (!is_function_kind(sym.kind) || (inside && (sym.marks & CBM_PLACE_QUALIFIED)) ||
             !wanted(s, WANT_FUNCTION, file)) {
             continue;
         }
+        if (!of_class && !knows(file, sym.file)) {
+            unknown++;
+            continue;
+        }
         Function fn = function(s);
         bool fits = args < 0 || !fn.known || (args >= fn.min_args && args <= fn.max_args);
         out.push_back({s, f.owner, fits, 0});
+    }
+    for (uint32_t s : unknown &&out.size() == before ? f.group : Range()) {
+        const ni_decl_t &sym = ix.decls[s];
+        if (is_function_kind(sym.kind) && wanted(s, WANT_FUNCTION, file) && is_around(file, sym.file)) {
+            Function fn = function(s);
+            bool fits = args < 0 || !fn.known || (args >= fn.min_args && args <= fn.max_args);
+            out.push_back({s, f.owner, fits, 0});
+        }
     }
 }
 
@@ -392,7 +406,7 @@ Resolver::Candidate Resolver::choose_overload(const Found &f, const View &v, uin
         (any && fit && f.owner.kind == T_CLASS && !elsewhere)) {
         return first_fit != list.end() ? *first_fit : list[0];
     }
-    if (f.owner.kind != T_CLASS && fit > 1) { // declarations in headers that are not included do not count
+    if (f.owner.kind != T_CLASS && fit > 1) { // what is included is better than what every file gets anyway
         size_t visible = 0;
         for (Candidate &x : list) {
             visible += x.fits && sees(c.file, ix.decls[x.symbol].file);

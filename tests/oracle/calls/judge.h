@@ -2,10 +2,10 @@
 //
 // Tool format, one line per answer, fields separated by tabs, "-" or nothing for what the tool does not know:
 //   caller file, line, column, callee name, callee file, callee line, kind [, caller name, caller line [, note]]
-// Kinds: call; override (caller = the overriding method, callee = an overridden one); read, write, type, enum, funcref,
-// macro, or usage for a use of unknown kind. Several lines for one place are candidates. The callee line may be that of
-// its declaration or its definition, and of the name or of the start of the declaration. The note is only repeated in
-// the --details file.
+// Kinds: call; override (caller = the overriding method, callee = an overridden one); read, write, type, namespace,
+// enum, funcref, macro, or usage for a use of unknown kind. Several lines for one place are candidates. The callee line
+// may be that of its declaration or its definition, and of the name or of the start of the declaration. The note is
+// only repeated in the --details file.
 //   Operators are called "operator==" and so on, at the place of the operator. A constructor is called like its class
 // or like the alias that is written there; for "FFoo Name(1)" the column may be that of the type or that of the name.
 //
@@ -23,6 +23,7 @@
 //   none       the tool names no target
 // Targets outside of the source tree (system headers, generated code) and functions declared by a macro are not judged,
 // and neither are calls in templates that libclang cannot resolve; those with candidates want one of that name.
+// For a namespace any place that opens it is right.
 // Superfluous answers are counted only in files without errors, and not in code that the preprocessor switched off.
 #pragma once
 #include "links.h"
@@ -67,7 +68,8 @@ struct Report {
     size_t silent = 0;
 };
 // Names of the rows that have a limit.
-extern const char *const NAMED_CALLS, *const DECLARED_OBJECTS, *const OPERATORS, *const MACROS;
+extern const char *const NAMED_CALLS, *const DECLARED_OBJECTS, *const OPERATORS, *const MACROS, *const QUALIFIERS,
+                                                                                                    *const IN_ARGUMENTS;
 
 // The reference files of a list, and what can be said about a symbol with the help of all of them.
 class References {
@@ -83,6 +85,7 @@ class References {
     std::string root;
     std::vector<CallFile> files; // the usable ones
     size_t listed = 0, clean = 0, unusable = 0, missing = 0;
+    size_t without_namespaces = 0; // of an old format
 
   private:
     using Relation = std::unordered_map<std::string, std::set<std::string>>;
@@ -92,6 +95,7 @@ class References {
     std::unordered_map<std::string, std::string> methods_; // any place of a method -> that of its declaration
 
     void learn(const CallFile &r);
+    Verdict target_namespace(const Symbol &s, const Row &t);
     bool is_other_one(const Symbol &s, const std::vector<Place> &good, const NamedSymbol &there);
     bool is_other_class(const Symbol &s, const std::vector<Place> &good, const NamedSymbol &there);
     bool has_macro_name(const std::vector<Place> &type);

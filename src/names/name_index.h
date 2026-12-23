@@ -28,8 +28,8 @@ bool cbm_name_builder_is_same(const cbm_name_builder_t *b, const cbm_name_index_
 /* Writes a temporary file next to `path` and renames it over `path`; readers of the old file are not disturbed. */
 bool cbm_name_builder_finish(cbm_name_builder_t *b, const char *path);
 /* Writes nothing: from now on cbm_name_index_open(path) in this process gives the new version, until
- * cbm_name_index_forget(). `file`: cbm_name_index_file_version() before the builder got its first file; if it is another
- * one later, somebody has replaced the file. `changed`: see cbm_name_index_changed(). */
+ * cbm_name_index_forget(). `file`: cbm_name_index_file_version() before the builder got its first file; if it is
+ * another one later, somebody has replaced the file. `changed`: see cbm_name_index_changed(). */
 bool cbm_name_builder_finish_in_memory(cbm_name_builder_t *b, const char *path, uint64_t file, uint64_t changed);
 void cbm_name_builder_free(cbm_name_builder_t *b);
 /* An index can be read as soon as it is finished; it gets to the disk in the background. Waits for that. Happens by
@@ -47,14 +47,14 @@ bool cbm_name_index_verify(const cbm_name_index_t *ix);
 void cbm_name_index_close(cbm_name_index_t *ix);
 /* Deletes the file even while other processes have it open; they keep what they see. True if there is none. */
 bool cbm_name_index_delete(const char *path);
-/* Other numbers mean another version. The first is that of what cbm_name_index_open() would give, the second that of the
- * file; 0 if there is none. */
+/* Other numbers mean another version. The first is that of what cbm_name_index_open() would give, the second that of
+ * the file; 0 if there is none. */
 uint64_t cbm_name_index_version(const char *path);
 uint64_t cbm_name_index_file_version(const char *path);
 /* How many bytes of sources differ from what the file has seen, at most; 0 if this is the file itself. */
 uint64_t cbm_name_index_changed(const cbm_name_index_t *ix);
-void cbm_name_index_forget(const char *path); /* the version in memory: the file counts again */
-uint64_t cbm_name_index_memory(void);         /* bytes that all versions in memory take */
+void cbm_name_index_forget(const char *path);                /* the version in memory: the file counts again */
+uint64_t cbm_name_index_memory(void);                        /* bytes that all versions in memory take */
 const char *cbm_name_index_root(const cbm_name_index_t *ix); /* the folder that was indexed */
 size_t cbm_name_index_symbol_count(const cbm_name_index_t *ix);
 size_t cbm_name_index_file_count(const cbm_name_index_t *ix);
@@ -85,6 +85,21 @@ typedef struct {
     uint64_t total; /* symbols that match at all */
     void *memory;
 } cbm_name_result_t;
+
+/* Every place where a name is written in code, whatever it means there; not in texts, comments and #include lines. */
+typedef struct {
+    const char *path; /* belongs to the index */
+    uint32_t line;
+} cbm_name_place_t;
+typedef struct {
+    uint64_t places, files;  /* all of them */
+    cbm_name_place_t *items; /* those from `offset` on, by path and line */
+    int count;
+} cbm_name_places_t;
+/* `path_prefix`: only files whose path starts like this, or NULL. False when out of memory. */
+bool cbm_name_index_places(const cbm_name_index_t *ix, const char *name, const char *path_prefix, int offset, int limit,
+                           cbm_name_places_t *out);
+void cbm_name_places_free(cbm_name_places_t *places);
 
 /* All symbols of one file in their order there, forward declarations included. `total` is 0 both for a file without
  * symbols and for one that the index does not have. */

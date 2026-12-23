@@ -8,7 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { NAMED = 3 };
+/* So many are named: qualified names of C# are long. */
+enum { NAMED_GRAPH = 1, NAMED_CODE = 2 };
 
 /* The last part of "A::f<int>(x)" or "A.f"; free() it. `*scope`: "A", or NULL. */
 static char *last_part(const char *name, char **scope) {
@@ -63,7 +64,7 @@ static bool is_within(const cbm_node_t *node, const char *scope) {
     return at[-1] == '.' && memcmp(at, scope, len) == 0 && at[len] == '.';
 }
 
-static char *finish(cbm_sb_t *list, int count, const char *what, const char *advice) {
+static char *finish(cbm_sb_t *list, int count, int named, const char *what, const char *advice) {
     char *names = cbm_sb_finish(list);
     if (!count || !names) {
         free(names);
@@ -72,17 +73,18 @@ static char *finish(cbm_sb_t *list, int count, const char *what, const char *adv
     size_t size = strlen(names) + strlen(what) + strlen(advice) + 128;
     char *text = malloc(size);
     if (text) {
-        snprintf(text, size, "%s has this name, too (%d declarations), not part of this answer: %s%s; %s", what, count,
-                 names, count > NAMED ? ", ..." : "", advice);
+        snprintf(text, size, "%d in %s, not counted here: %s%s; %s", count, what, names, count > named ? ", ..." : "",
+                 advice);
     }
     free(names);
     return text;
 }
 
+/* `path` may be NULL. */
 static void add_place(cbm_sb_t *list, int before, const char *name, const char *kind, const char *path, unsigned line) {
-    char number[16];
-    snprintf(number, sizeof(number), ":%u", line);
-    const char *const parts[] = {before ? ", " : "", name, " ", kind, " ", path, number};
+    char number[24];
+    snprintf(number, sizeof(number), path ? ":%u" : "line %u", line);
+    const char *const parts[] = {before ? ", " : "", name, " ", kind, " ", path ? path : "", number};
     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
         cbm_sb_append(list, parts[i]);
     }
@@ -97,9 +99,10 @@ char *cbm_same_name_in_graph(const char *db_path, const char *project, const cha
     cbm_sb_init(&list);
     if (store && cbm_store_find_nodes_by_name(store, project, last, &nodes, &count) == CBM_STORE_OK) {
         for (int i = 0; i < count; i++) {
-            if (is_symbol(&nodes[i]) && is_within(&nodes[i], scope) && found++ < NAMED) {
-                add_place(&list, found - 1, nodes[i].qualified_name, nodes[i].label ? nodes[i].label : "",
-                          nodes[i].file_path ? nodes[i].file_path : "", (unsigned)nodes[i].start_line);
+            if (is_symbol(&nodes[i]) && is_within(&nodes[i], scope) && found++ < NAMED_GRAPH) {
+                /* the qualified name says where it is */
+                add_place(&list, found - 1, nodes[i].qualified_name, nodes[i].label ? nodes[i].label : "", NULL,
+                          (unsigned)nodes[i].start_line);
             }
         }
         cbm_store_free_nodes(nodes, count);
@@ -109,7 +112,7 @@ char *cbm_same_name_in_graph(const char *db_path, const char *project, const cha
     }
     free(scope);
     free(last);
-    return finish(&list, found, "C# or Rust", "trace_path with this qualified name answers for them");
+    return finish(&list, found, NAMED_GRAPH, "C# or Rust", "ask trace_path with the qualified name");
 }
 
 char *cbm_same_name_in_code(const cbm_name_index_t *ix, const char *name) {
@@ -124,7 +127,7 @@ char *cbm_same_name_in_code(const cbm_name_index_t *ix, const char *name) {
     int total = 0;
     if (full && ix) {
         snprintf(full, size, "%s%s%s", scope ? scope : "", scope ? "::" : "", last);
-        if (cbm_symbol_lookup(ix, full, 0, NAMED, &found)) {
+        if (cbm_symbol_lookup(ix, full, 0, NAMED_CODE, &found)) {
             for (int i = 0; i < found.count; i++) {
                 char *shown = cbm_symbol_full_name(&found.items[i]);
                 add_place(&list, i, shown ? shown : "", cbm_sym_kind_name((cbm_sym_kind_t)found.items[i].kind),
@@ -138,7 +141,17 @@ char *cbm_same_name_in_code(const cbm_name_index_t *ix, const char *name) {
     free(full);
     free(scope);
     free(last);
-    return finish(&list, total, "C or C++", "find_references answers for them");
+    return finish(&list, total, NAMED_CODE, "C or C++", "ask find_references");
+}
+
+/* Where a note goes in the text of an answer: behind its head, before the "[exact]" of the places. Other answers have
+ * it in front. */
+static size_t end_of_head(const char *text) {
+    if (strncmp(text, "target:", 7) != 0 && strncmp(text, "ambiguous:", 10) != 0) {
+        return 0;
+    }
+    const char *places = strstr(text, "\n[");
+    return places ? (size_t)(places - text) + 1 : strlen(text);
 }
 
 char *cbm_mcp_add_note(char *result, const char *key, char *note) {
@@ -165,8 +178,10 @@ char *cbm_mcp_add_note(char *result, const char *key, char *note) {
         cbm_sb_t whole;
         cbm_sb_init(&whole);
         char *json = cbm_mcp_doc_to_str(doc), *line = json ? cbm_json_to_tree(json) : NULL;
+        size_t head = end_of_head(text);
+        cbm_sb_append_n(&whole, text, head);
         cbm_sb_append(&whole, line);
-        cbm_sb_append(&whole, text);
+        cbm_sb_append(&whole, text + head);
         free(json);
         free(line);
         noted = cbm_sb_finish(&whole);

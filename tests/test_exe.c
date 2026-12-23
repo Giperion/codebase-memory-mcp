@@ -908,7 +908,8 @@ TEST(exe_large_change_after_a_small_one) {
     bool is_error = false, clean = false;
     char *text = session_call(&session, "find_references", callers, &is_error);
     ASSERT_NOT_NULL(text);
-    ASSERT_TRUE(is_error); /* nothing declares it any more */
+    ASSERT_FALSE(is_error);
+    ASSERT_NOT_NULL(strstr(text, "undeclared: \"no declaration of make7 found, but the name is written 1 times"));
     free(text);
     ASSERT_EQ(session_end(&session, &clean), 0);
     ASSERT_TRUE(clean);

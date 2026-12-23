@@ -4,7 +4,8 @@
 //   callers    <TAB> <qualified name>   which places call this function
 //   overrides  <TAB> <qualified name>   which methods override it, directly or not; some are not virtual at all
 //   uses       <TAB> <qualified name>   where is this field read, written or its address taken
-// The name stands for all overloads of the function in that class or namespace. Unnamed namespaces and those that only
+// The name stands for all overloads of the function in that class or namespace, and for the names that the macro which
+// declares it makes of it: "Text_Lambda" of "Text". Unnamed namespaces and those that only
 // a macro opens are left out.
 //
 // answers.tsv, for every question one line Q and then as many lines P as there are places:
@@ -78,6 +79,7 @@ class QuestionBook {
 
     void choose_from(const Wanted &names, size_t count, size_t top, uint64_t seed, std::set<std::string> &chosen) const;
     void collect_uses(uint32_t file);
+    std::string made_from(const Symbol &s);
     void collect_overrides(uint32_t file);
     void ancestors(const CallFile &r, const Symbol &s, Strings &names, bool &uncertain);
     Wanted wanted_through_base(const Strings &questions);

@@ -4,6 +4,7 @@
  * Comments are gone, literals are reduced to their kind. */
 #include "lang/cpp_tokens.h"
 
+enum { MADE_TEXT = 2048 }; /* bytes for names that do not stand in the source */
 enum { NAME_SLOTS = 1 << 17, LEAST_NAME_SLOTS = 1 << 10, BYTES_PER_SLOT = 16 };
 
 typedef struct {
@@ -14,6 +15,8 @@ typedef struct {
 /* Kept from file to file. */
 typedef struct {
     uint32_t stamp; /* of this file: slots with another one are empty */
+    uint32_t made_used; /* bytes of `made` */
+    char made[MADE_TEXT];
     name_slot_t slots[NAME_SLOTS];
 } name_table_t;
 
@@ -274,6 +277,35 @@ static const char *take_condition(tokenizer_t *t, const char *p, bool first) {
     return p;
 }
 
+/* "COMPILED_PLATFORM_HEADER(PlatformFile.h)" as the file that it means: one more "#include". `open` is its '('. */
+static void include_made(tokenizer_t *t, const char *format, const char *open, const char *stop) {
+    name_table_t *table = t->table;
+    char *out = table->made + table->made_used;
+    size_t room = MADE_TEXT - table->made_used;
+    size_t len = 0;
+    for (; *format; format++) {
+        const char *from = format;
+        const char *to = format + 1;
+        if (*format == '$') { /* argument "$1" */
+            from = skip_blanks(open + 1);
+            for (int skip = *++format - '0'; skip > 0 && from < stop; skip--) {
+                from = find_any(from, stop, ',', ')', ')');
+                from = *from == ',' ? skip_blanks(from + 1) : stop;
+            }
+            to = find_any(from, stop, ',', ')', ' ');
+        }
+        if (from >= to || (size_t)(to - from) > room - len) {
+            return;
+        }
+        memcpy(out + len, from, (size_t)(to - from));
+        len += (size_t)(to - from);
+    }
+    table->made_used += (uint32_t)len;
+    push(t, TK_INCLUDE, open);
+    push(t, add_name(t, out, (uint32_t)len, cbm_name_hash(out, len, true)), open);
+    push(t, TK_LINE_END, open);
+}
+
 static void take_include(tokenizer_t *t, const char *hash, const char *p, const char *stop) {
     enum { LONGEST_PATH = 4096 };
     if (is_name_char(*p) && !is_digit(*p)) {
@@ -285,6 +317,10 @@ static void take_include(tokenizer_t *t, const char *hash, const char *p, const 
             push(t, ')', end);
         }
         push(t, TK_LINE_END, end);
+        const char *format = cpp_include_format(p, (uint32_t)(end - p));
+        if (format && *end == '(') {
+            include_made(t, format, end, stop);
+        }
         return;
     }
     if ((*p != '"' && *p != '<') || p >= stop) {
@@ -515,6 +551,7 @@ static name_table_t *get_table(cbm_token_sink_t *out) {
         out->failed |= !table;
     }
     if (table) {
+        table->made_used = 0;
         clear_table(table);
     }
     return table;

@@ -537,9 +537,8 @@ Type Resolver::named(const View &v, uint32_t i, uint32_t end, const Context &c, 
     if (p.count > 1 || p.global) {
         Type outer = p.count > 1 ? type_of_path(v, p, p.count - 1, c) : Type();
         if (p.count == 1 || outer.kind == T_NAMESPACE) {
-            f.scope = p.count == 1 ? 0 : outer.symbol;
-            f.group = group(f.scope, name);
-            f.likely = outer.likely;
+            f = look_into(p.count == 1 ? 0 : outer.symbol, name, WANT_ANY, c.file);
+            f.likely |= outer.likely;
         } else if (outer.kind == T_CLASS) {
             outer.pointers = 0;
             find_member(outer, name, WANT_ANY, c.file, f);
@@ -603,30 +602,29 @@ Type Resolver::named(const View &v, uint32_t i, uint32_t end, const Context &c, 
         return unknown(f.why == WHY_NOT_FOUND || !f.why ? WHY_NAME_UNKNOWN : f.why);
     }
     bool call = v.at(next) == '(';
+    uint32_t want = best_known(f, WANT_ANY, c.file);
     if (f.made) {
         next = call ? skip_group(v, next) + 1 : next;
         return made_member_type(f.owner, *f.made, name);
     }
-    if (call && any_wanted(f.group, WANT_FUNCTION, c.file)) {
+    if (call && (want & WANT_FUNCTION) && any_wanted(f.group, WANT_FUNCTION, c.file)) {
         f.owner.constant |= p.count == 1 && c.constant;
         uint32_t open = next;
         next = skip_group(v, next) + 1;
         return call_result(f, args, arg_count, v, open, c);
     }
-    uint32_t type = choose(f.group, WANT_TYPE, c.file);
+    uint32_t type = want & WANT_TYPE ? choose(f.group, WANT_TYPE, c.file) : uint32_t(NONE);
     if (type != NONE) {
         if (call || v.at(next) == '{') {
             next = skip_group(v, next) + 1;
         }
         return type_from(f, name, args, arg_count, c);
     }
-    for (uint32_t s : f.group) {
-        if (is_value_kind(ix.decls[s].kind) && wanted(s, WANT_VALUE, c.file)) {
-            Type t = value_type(s, f.owner.kind == T_CLASS ? &f.owner : nullptr);
-            t.likely |= f.likely;
-            bool own = p.count == 1 && f.owner.kind == T_CLASS && !(ix.decls[s].flags & CBM_SYMF_STATIC);
-            return with_place(t, own && c.constant && !is_mutable(s));
-        }
+    if (uint32_t s = want & WANT_VALUE ? choose(f.group, WANT_VALUE, c.file) : uint32_t(NONE); s != NONE) {
+        Type t = value_type(s, f.owner.kind == T_CLASS ? &f.owner : nullptr);
+        t.likely |= f.likely;
+        bool own = p.count == 1 && f.owner.kind == T_CLASS && !(ix.decls[s].flags & CBM_SYMF_STATIC);
+        return with_place(t, own && c.constant && !is_mutable(s));
     }
     Type t = unknown(WHY_NO_RESULT);
     t.kind = T_FUNCTION;
@@ -652,13 +650,13 @@ Type Resolver::member_type(const Type &t, const View &v, uint32_t i, const Conte
         Type r;
         return local_member(t, v.name(p.parts[p.count - 1].at), r) ? r : unknown(WHY_NO_MEMBER);
     }
-    if (t.kind != T_CLASS) {
+    if (t.kind != T_CLASS && t.kind != T_UNNAMED) {
         Type r = unknown(t.kind == T_PARAM ? WHY_DEPENDENT : t.why ? t.why : WHY_EXPRESSION);
         r.name = t.name;
         return r;
     }
     const Path::Part &last = p.parts[p.count - 1];
-    if (t.symbol == shared.pair_class && t.arg_count == 2 && !call) {
+    if (t.kind == T_CLASS && t.symbol == shared.pair_class && t.arg_count == 2 && !call) {
         uint32_t field = v.name(last.at);
         if (field == shared.n_pair_first || field == shared.n_pair_second) {
             return t.args[field == shared.n_pair_second];
@@ -667,7 +665,8 @@ Type Resolver::member_type(const Type &t, const View &v, uint32_t i, const Conte
     uint32_t arg_count = 0;
     const Type *args = last.args ? parse_args(v, last, c, arg_count) : nullptr;
     Found f;
-    if (!find_member(t, v.name(last.at), WANT_ANY, c.file, f)) {
+    if (t.kind == T_UNNAMED ? !unnamed_member(t, v.name(last.at), f)
+                            : !find_member(t, v.name(last.at), WANT_ANY, c.file, f)) {
         return unknown(f.why == WHY_NOT_FOUND ? WHY_NO_MEMBER : f.why);
     }
     if (f.made) {
@@ -682,7 +681,7 @@ Type Resolver::member_type(const Type &t, const View &v, uint32_t i, const Conte
             if (call && (sym.flags & CBM_SYMF_VIA_MACRO)) { // SLATE_ARGUMENT(int32, Count): also a function
                 return made_type(sym.file, sym.decl_token, sym.name, true, context_of(s, &f.owner));
             }
-            Type r = value_type(s, &f.owner);
+            Type r = value_type(s, f.owner.kind == T_CLASS ? &f.owner : nullptr);
             r.constant |= t.constant && !r.pointers && !r.ref && !is_mutable(s);
             r.likely |= t.likely;
             if (call) {
@@ -812,8 +811,21 @@ uint32_t Resolver::call_open(const View &v, uint32_t i) const {
     return operand ? i + 2 : uint32_t(NONE);
 }
 
+// The name at i can only be a namespace or a type: "A::f", "A<int>::f", "namespace A", "using namespace A::B".
+bool Resolver::is_qualifier(const View &v, uint32_t i) const {
+    uint32_t behind = v.at(i + 1) == '<' ? skip_angles(v, i + 1) : i + 1, first = i;
+    if (behind && v.at(behind) == TK_SCOPE) {
+        return true;
+    }
+    while (first && v.t[first - 1] == TK_SCOPE) {
+        first -= first > 1 && v.is_name(first - 2) ? 2 : 1;
+    }
+    return first && v.t[first - 1] == K_NAMESPACE;
+}
+
 void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Context &c) {
     uint32_t behind = i + 1;
+    uint32_t want = best_known(f, is_qualifier(v, i) ? WANT_TYPE | WANT_NAMESPACE : WANT_ANY, c.file);
     if (v.at(behind) == '<') {
         Path p;
         parse_path(v, i, true, p);
@@ -847,11 +859,9 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
         }
         return;
     }
-    // Two programs can use one name, for a function and for a type.
-    bool is_type = f.owner.kind != T_CLASS && any_wanted(f.group, WANT_TYPE, c.file) &&
-                   (v.is_name(behind) || (visibility(f.group, WANT_TYPE, c.file) == VISIBLE &&
-                                          visibility(f.group, WANT_FUNCTION, c.file) != VISIBLE));
-    if (!is_type && any_wanted(f.group, WANT_FUNCTION, c.file)) {
+    bool is_type =
+        f.owner.kind != T_CLASS && (want & WANT_TYPE) && v.is_name(behind) && any_wanted(f.group, WANT_TYPE, c.file);
+    if (!is_type && (want & WANT_FUNCTION) && any_wanted(f.group, WANT_FUNCTION, c.file)) {
         if (Type &object = f.owner; object.kind == T_CLASS && (!i || !is_access(v.t[i - 1]))) { // this->f()
             object.constant = c.constant;
         }
@@ -862,12 +872,17 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
         use.called = call;
         return;
     }
-    uint32_t type = choose(f.group, WANT_TYPE, c.file);
+    uint32_t type = want & WANT_TYPE ? choose(f.group, WANT_TYPE, c.file) : uint32_t(NONE);
     if (type != NONE) {
         use.symbol = type;
         use.owner = NONE;
         use.kind = USE_TYPE;
-        if ((call || v.at(behind) == '{') && is_class_kind(ix.decls[type].kind)) {
+        uint32_t first = i;
+        while (first > 1 && v.t[first - 1] == TK_SCOPE && v.is_name(first - 2)) {
+            first -= 2;
+        }
+        bool body_follows = first && v.t[first - 1] == TK_ARROW && v.at(behind) == '{'; // auto f() -> FType {
+        if ((call || v.at(behind) == '{') && !body_follows && is_class_kind(ix.decls[type].kind)) {
             use.kind = USE_CONSTRUCT;
             use.called = true;
             uint32_t ignored; // a specialization has its own; and where those of FString are, see real_class()
@@ -885,13 +900,11 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
         }
         return;
     }
-    if (uint32_t s = choose(f.group, WANT_VALUE, c.file); s != NONE) {
-        {
-            use.symbol = s;
-            use.kind = call && (ix.decls[s].flags & CBM_SYMF_VIA_MACRO) ? USE_CALL : USE_VALUE;
-            use.called = call;
-            return;
-        }
+    if (uint32_t s = want & WANT_VALUE ? choose(f.group, WANT_VALUE, c.file) : uint32_t(NONE); s != NONE) {
+        use.symbol = s;
+        use.kind = call && (ix.decls[s].flags & CBM_SYMF_VIA_MACRO) ? USE_CALL : USE_VALUE;
+        use.called = call;
+        return;
     }
     for (uint32_t s : f.group) {
         if (ix.decls[s].kind == CBM_SYM_NAMESPACE) {
@@ -921,7 +934,64 @@ Use Resolver::resolve_sign(Body &b, uint32_t token, uint32_t wanted) {
     return i == NONE ? Use() : resolve_with(b, [&] { return resolve_sign_once(b, i, wanted); });
 }
 
+bool Resolver::is_specifier(uint32_t file, uint32_t token) {
+    if (specifiers_file != file) {
+        specifiers_file = file;
+        specifiers.clear();
+        const ni_file_t &f = ix.files[file];
+        const uint32_t *names = ix.local_names + f.names;
+        View v = file_view(file);
+        std::vector<uint32_t> places;
+        for (uint32_t macro : shared.specifier_macros) {
+            Range with = ix.files_with(macro);
+            if (std::binary_search(with.first, with.last, file)) {
+                uint32_t local = uint32_t(std::find(names, names + f.name_count, macro) - names);
+                uint16_t wanted = uint16_t(CBM_FIRST_NAME + local);
+                find_tokens(v.t, v.count, wanted, wanted, places);
+            }
+        }
+        for (uint32_t i : places) {
+            if (v.at(i + 1) == '(') {
+                specifiers.push_back({i + 1, skip_group(v, i + 1)});
+            }
+        }
+        std::sort(specifiers.begin(), specifiers.end());
+    }
+    auto it = std::upper_bound(specifiers.begin(), specifiers.end(), std::pair<uint32_t, uint32_t>(token, 0));
+    return it != specifiers.begin() && token < it[-1].second;
+}
+
+// "ReplicatedUsing = OnRep_Foo" names a function, all others mean something to the header tool only.
+Use Resolver::resolve_specifier(Body &b, uint32_t token) {
+    Use use;
+    View v = file_view(b.file);
+    if (token < 2 || v.t[token - 1] != '=' || !shared.function_specifiers.count(v.name(token - 2))) {
+        use.annotation = true;
+        return use;
+    }
+    use.kind = USE_UNKNOWN;
+    use.why = WHY_NO_MEMBER;
+    Type cls;
+    cls.kind = T_CLASS;
+    uint32_t around = enclosing(b.file, token);
+    cls.symbol = class_of_scope(around == NONE ? 0 : ix.decls[around].inner, b.file);
+    Found f;
+    if (cls.symbol != NONE && find_member(cls, v.name(token), WANT_FUNCTION, b.file, f)) {
+        use.kind = USE_FUNCTION;
+        use.why = WHY_NONE;
+        use.decided = true;
+        use.likely = f.likely;
+        use.owner = f.owner.symbol;
+        use.symbol = f.made ? f.made->symbol : *f.group.begin();
+        use.made = f.made ? v.name(token) : uint32_t(NONE);
+    }
+    return use;
+}
+
 Use Resolver::resolve(Body &b, uint32_t token) {
+    if (is_specifier(b.file, token)) {
+        return resolve_with(b, [&] { return resolve_specifier(b, token); });
+    }
     reload_large(b, token);
     uint32_t i = b.index_of(token);
     if (i == NONE) {
@@ -933,10 +1003,12 @@ Use Resolver::resolve(Body &b, uint32_t token) {
             k--;
         }
         if (k && ((file.t[k - 1] >= TK_IF && file.t[k - 1] <= TK_ELIF) || file.t[k - 1] == TK_INCLUDE_BY)) { // #if NAME
-            use.kind = USE_MACRO;
-            use.decided = true;
             use.called = file.at(token + 1) == '(';
             use.symbol = macro_definition(file.name(token), b.file);
+            use.decided = use.symbol != NONE || !shared.is_macro(file.name(token)); // or the build defines it
+            use.kind = use.decided ? USE_MACRO : USE_UNKNOWN;
+            use.why = use.decided ? WHY_NONE : WHY_NOT_FOUND;
+            use.likely = use.symbol != NONE && !knows_macro(use.symbol, b.file);
             return use;
         }
         use.kind = USE_UNKNOWN;
@@ -945,13 +1017,76 @@ Use Resolver::resolve(Body &b, uint32_t token) {
         return use;
     }
     Use use = resolve_with(b, [&] { return resolve_once(b, i); });
+    if (use.decided && use.symbol != NONE && ix.decls[use.symbol].name_token == token &&
+        ix.decls[use.symbol].file == b.file) {
+        use = Use(); // "int a, b;" and "DEFINE_LOG_CATEGORY(LogFoo)": the declaration itself
+        use.declares = true;
+        return use;
+    }
+    if (use.kind == USE_UNKNOWN && is_declared(b.symbol, token, true)) {
+        use = Use();
+        use.declares = true;
+        return use;
+    }
+    if (use.kind == USE_NONE && i && b.view.t[i - 1] == '~') { // its name starts with that
+        use.declares |= is_declared(b.symbol, token - 1, true);
+    }
     if (use.kind == USE_UNKNOWN) {
         use.called = b.view.at(i + 1) != ')' && call_open(b.view, i) != NONE; // "(HANDLE)(x)" is mostly a cast
     }
     return use;
 }
 
+// The name at `token` is what the declaration around it declares. A macro call can declare several. `made`: also if a
+// macro makes another name of it.
+bool Resolver::is_declared(uint32_t symbol, uint32_t token, bool made) const {
+    if (symbol == NONE) {
+        return false;
+    }
+    const ni_file_t &f = ix.files[ix.decls[symbol].file];
+    uint32_t start = ix.decls[symbol].decl_token, first = symbol;
+    while (first > f.first && ix.decls[first - 1].decl_token == start) {
+        first--;
+    }
+    for (uint32_t s = first; s < f.first + f.count && ix.decls[s].decl_token == start; s++) {
+        if (ix.decls[s].name_token == token && (made || !(ix.decls[s].marks & CBM_PLACE_MADE))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// "[[clang::noinline]]"
+static bool is_attribute(const View &v, uint32_t i) {
+    enum { LONGEST = 16 };
+    for (uint32_t k = i; k-- > 1 && i - k < LONGEST;) {
+        uint16_t t = v.t[k];
+        if (t == '[') {
+            return v.t[k - 1] == '[';
+        }
+        if (t < CBM_FIRST_NAME && t != TK_SCOPE && t != ',' && t != '(' && t != ')' && t != TK_STRING) {
+            return false;
+        }
+    }
+    return false;
+}
+
 Use Resolver::resolve_once(Body &b, uint32_t i) {
+    if (is_attribute(b.view, i)) {
+        Use use;
+        use.annotation = true;
+        return use;
+    }
+    if (is_declared(b.symbol, b.origin[i], false) && !(i && b.view.t[i - 1] == '~')) {
+        Use use;
+        use.declares = true;
+        return use;
+    }
+    if (is_text_argument(b, i)) { // SCOPED_EVENT(FFoo::Run)
+        Use use;
+        use.in_text = true;
+        return use;
+    }
     uint16_t left = i ? b.view.t[i - 1] : uint16_t(0), right = b.view.at(i + 1);
     if ((left == '(' || left == ',') && is_member_argument(b, i)) { // ASSERT_THAT(IsTrue(x)) is Assert.IsTrue(x)
         Use member = resolve_expanded(b, i, true);
@@ -1072,6 +1207,56 @@ bool Resolver::resolve_destructor(Body &b, const View &v, uint32_t i, Use &use) 
     return true;
 }
 
+// The '->' behind the parameters of a function or lambda, or in "requires { { A < B } -> CSame<bool>; }".
+bool Resolver::is_trailing(const Body &b, const View &v, uint32_t arrow) {
+    uint32_t i = arrow;
+    auto open_of = [&](uint32_t close) { return v.match && v.match[close] != NONE ? v.match[close] : 0; };
+    while (i-- > 0) {
+        uint16_t t = v.t[i];
+        if (t == ')' && open_of(i) && v.t[open_of(i) - 1] == K_NOEXCEPT) {
+            i = open_of(i) - 1;
+        } else if (t != K_CONST && t != K_MUTABLE && t != K_NOEXCEPT && t != '&' && t != TK_AND) {
+            break;
+        }
+    }
+    if (!arrow) {
+        return true; // outside of functions the text begins behind a brace: "requires { { A } -> CSame<B>; }"
+    }
+    if (i >= arrow || (v.t[i] != ')' && v.t[i] != '}' && v.t[i] != ']')) {
+        return false;
+    }
+    uint32_t open = open_of(i);
+    if (v.t[i] == ')') {
+        const ni_decl_t *d = b.symbol == NONE ? nullptr : &ix.decls[b.symbol];
+        if (!d || (!is_function_kind(d->kind) && !is_value_kind(d->kind) && d->kind != CBM_SYM_MACRO)) {
+            return true; // TFoo(T *) -> TFoo<T>;
+        }
+        if (Function f; v.t == b.view.t && is_function_kind(d->kind) && (f = function(b.symbol)).known &&
+                        b.origin[open] == f.open) {
+            return true;
+        }
+        i = open ? open - 1 : 0;
+        if (v.t[i] == '>') { // []<class T>(T A) -> int
+            i = angles_start(v, i);
+            i -= i != 0;
+        }
+        if (v.t[i] != ']') {
+            return false;
+        }
+        open = open_of(i);
+    }
+    return !open || (v.t[i] == '}' ? !v.is_name(open - 1) && v.t[open - 1] != '>' : !ends_operand(v, open - 1));
+}
+
+Type Resolver::offset_type(const View &v, uint32_t i, const Context &c) {
+    uint32_t commas, next, open = i && v.t[i - 1] == ',' ? bracket_around(v, i, commas) : uint32_t(NONE);
+    if (open == NONE || !open || v.t[open] != '(' || commas != 1 || !v.is_name(open - 1) ||
+        (v.name(open - 1) != n_offsetof && v.name(open - 1) != n_builtin_offsetof)) {
+        return Type();
+    }
+    return parse_type(v, open + 1, i - 1, c, next);
+}
+
 Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
     const Context &c = b.context;
     Use use;
@@ -1092,20 +1277,31 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
         use.symbol = macro;
         return true;
     };
-    if (v.t == b.view.t && b.symbol != NONE && ix.decls[b.symbol].name == name &&
-        ix.decls[b.symbol].name_token == b.origin[i]) {
-        return use; // the declaration itself
-    }
     if (before == '~' && resolve_destructor(b, v, i, use)) {
         return use;
     }
     if (before == K_TEMPLATE && i > 1) {
         before = v.t[i - 2];
     }
-    if (before == '.' || before == TK_ARROW) {
+    if (Type holder = before == ',' ? offset_type(v, i, c) : Type(); holder.kind == T_CLASS) {
+        Found f;
+        if (!find_member(holder, name, WANT_VALUE, c.file, f)) {
+            return undecided(f.why == WHY_NOT_FOUND ? WHY_NO_MEMBER : f.why);
+        }
+        f.likely |= holder.likely;
+        decide(use, f, v, i, c);
+        return use;
+    }
+    if (before == '.' || (before == TK_ARROW && !is_trailing(b, v, i - 1))) {
         uint32_t dot = i - 1 - (v.t[i - 1] == K_TEMPLATE);
         if (before == '.' && dot && (v.t[dot - 1] == '{' || v.t[dot - 1] == ',')) {
-            return undecided(WHY_EXPRESSION); // {.Name = 1}
+            Found f; // {.Name = 1}
+            Type t = braced_member(v, i, c, &f);
+            if (!f) {
+                return t.why || t.kind == T_UNKNOWN ? undecided(t.why) : use;
+            }
+            decide(use, f, v, i, c);
+            return use;
         }
         Type t = type_before(v, dot, c, nullptr);
         if (before == TK_ARROW) {
@@ -1114,6 +1310,14 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
         if (t.kind == T_LOCAL) {
             Type ignored;
             return local_member(t, name, ignored) ? use : undecided(WHY_NO_MEMBER); // nothing the index knows
+        }
+        if (t.kind == T_UNNAMED) {
+            Found f;
+            if (!unnamed_member(t, name, f)) {
+                return called_macro() ? use : undecided(WHY_NO_MEMBER);
+            }
+            decide(use, f, v, i, c);
+            return use;
         }
         if (t.kind != T_CLASS) {
             return called_macro() ? use
@@ -1174,9 +1378,8 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
             alias && alias->kind == LOCAL_ALIAS && parts == 1 ? local_type(*alias) : type_of_path(v, p, parts, c);
         Found f;
         if (outer.kind == T_NAMESPACE) {
-            f.group = group(outer.symbol, name);
-            f.scope = outer.symbol;
-            if (!any_wanted(f.group, WANT_ANY, c.file)) {
+            f = look_into(outer.symbol, name, is_qualifier(v, i) ? WANT_TYPE | WANT_NAMESPACE : WANT_ANY, c.file);
+            if (!f) {
                 return undecided(WHY_NOT_FOUND);
             }
         } else if (outer.kind == T_CLASS) {
@@ -1219,13 +1422,12 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
     }
     Found f;
     if (before == TK_SCOPE) {
-        f.group = group(0, name);
-        f.scope = 0;
-        if (!any_wanted(f.group, WANT_ANY, c.file)) {
+        f = look_into(0, name, is_qualifier(v, i) ? WANT_TYPE | WANT_NAMESPACE : WANT_ANY, c.file);
+        if (!f) {
             return undecided(WHY_NOT_FOUND);
         }
     } else {
-        f = lookup(name, v.at(i + 1) == TK_SCOPE ? WANT_TYPE | WANT_NAMESPACE : WANT_ANY, c);
+        f = lookup(name, is_qualifier(v, i) ? WANT_TYPE | WANT_NAMESPACE : WANT_ANY, c);
     }
     if (shared.is_macro(name)) { // the preprocessor comes first, if it is a macro here
         bool caps = is_caps(ix.name(name)), sure = f && !f.likely;
@@ -1237,7 +1439,7 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
             use.decided = true;
             use.called = v.at(i + 1) == '(';
             use.symbol = macro;
-            use.likely = !reaches_macro(use.symbol, c.file);
+            use.likely = !knows_macro(use.symbol, c.file);
             return use;
         }
     }
@@ -1258,13 +1460,15 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
         Reason why = f.why;
         uint32_t open = call_open(v, i);
         if (why == WHY_NOT_FOUND || open == NONE) {
-            f = lookup_anywhere(name, WANT_ANY, c, open != NONE ? int(count_arguments(v, open)) : -1);
+            f = lookup_anywhere(name, is_qualifier(v, i) ? WANT_TYPE | WANT_NAMESPACE : WANT_ANY, c,
+                                open != NONE ? int(count_arguments(v, open)) : -1);
         }
         uint32_t macro =
             !f && shared.is_macro(name) && is_caps(ix.name(name)) ? macro_definition(name, c.file) : uint32_t(NONE);
         if (macro != NONE) { // "#if PLATFORM_MAC": where it is defined and where it is used
             use.kind = USE_MACRO;
-            use.decided = use.likely = true;
+            use.decided = true;
+            use.likely = !knows_macro(macro, c.file);
             use.called = v.at(i + 1) == '(';
             use.symbol = macro;
             return use;

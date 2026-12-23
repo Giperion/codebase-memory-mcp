@@ -162,8 +162,8 @@ static bool is_sound(const char *base, uint64_t size) {
            ni_checksum(head, base) == head->checksum && texts_end(head, base) &&
            lengths_fit((const ni_length_t *)(base + head->span[NI_LENGTHS].offset), head->lengths, head->names,
                        head->span[NI_TEXT].size) &&
-           lengths_fit((const ni_length_t *)(base + head->span[NI_WORD_LENGTHS].offset), head->word_lengths, head->words,
-                       head->span[NI_WORD_TEXT].size) &&
+           lengths_fit((const ni_length_t *)(base + head->span[NI_WORD_LENGTHS].offset), head->word_lengths,
+                       head->words, head->span[NI_WORD_TEXT].size) &&
            head->words < UINT32_MAX - head->names;
 }
 
@@ -174,8 +174,8 @@ uint64_t ni_system_start(void) {
     return (((uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime) - GetTickCount64() * 10000) / UNIT;
 }
 
-/* After a power failure a file may have holes full of zeros. That is only possible if it was written before this start of
- * the system, and not known to be on the disk. */
+/* After a power failure a file may have holes full of zeros. That is only possible if it was written before this start
+ * of the system, and not known to be on the disk. */
 static bool is_whole(const cbm_name_index_t *ix) {
     enum { CLOCK_CHANGES = 120 };
     uint64_t written = ix->head->settled, now = ni_system_start();
@@ -219,16 +219,16 @@ static HANDLE open_shared(const wchar_t *path) {
     return file;
 }
 
-static const char *map_file(const char *path, uint64_t *size) {
+/* `section`: CloseHandle() it. */
+static const char *map_file(const char *path, uint64_t *size, HANDLE *section) {
     const char *base = NULL;
     wchar_t *wide = cbm_path_to_wide(path);
     HANDLE file = wide ? open_shared(wide) : INVALID_HANDLE_VALUE;
     LARGE_INTEGER bytes = {0};
     if (file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &bytes) && bytes.QuadPart > 0) {
-        HANDLE mapping = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
-        if (mapping) {
-            base = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, (SIZE_T)bytes.QuadPart);
-            CloseHandle(mapping);
+        *section = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
+        if (*section) {
+            base = MapViewOfFile(*section, FILE_MAP_READ, 0, 0, (SIZE_T)bytes.QuadPart);
         }
     }
     if (file != INVALID_HANDLE_VALUE) {
@@ -332,6 +332,7 @@ static cbm_name_index_t *open_in_memory(const char *path) {
     cbm_name_index_t *ix = memory ? new_index() : NULL;
     if (ix) {
         ix->memory = memory;
+        ix->shared = ni_memory_shared(memory);
         set_sections(ix, ni_memory_base(memory));
     } else if (memory) {
         ni_memory_release(memory);
@@ -347,15 +348,39 @@ cbm_name_index_t *cbm_name_index_open(const char *path) {
     return ix ? ix : ni_open_file(path);
 }
 
+/* The pages with the tokens and the lines, which stand next to each other. A small index is not worth it. */
+static ni_shared_t find_shared(const ni_header_t *head, HANDLE section) {
+    enum { STEP = 64 * 1024 };
+    const ni_span_t *tokens = &head->span[NI_TOKENS], *lines = &head->span[NI_LINES];
+    uint64_t from = tokens->offset / STEP * STEP;
+    uint64_t end = (lines->offset + lines->size + STEP - 1) / STEP * STEP;
+    if (end > head->file_size) {
+        return (ni_shared_t){0};
+    }
+    return (ni_shared_t){.section = section,
+                         .offset = from,
+                         .size = end - from,
+                         .tokens = tokens->offset - from,
+                         .lines = lines->offset - from,
+                         .token_count = tokens->size / sizeof(uint16_t),
+                         .line_count = lines->size};
+}
+
 cbm_name_index_t *ni_open_file(const char *path) {
     uint64_t size = 0;
-    const char *base = path ? map_file(path, &size) : NULL;
-    if (!base) {
-        return NULL;
+    HANDLE section = NULL;
+    const char *base = path ? map_file(path, &size, &section) : NULL;
+    cbm_name_index_t *ix = base && is_sound(base, size) ? new_index() : NULL;
+    if (ix) {
+        ix->shared = find_shared((const ni_header_t *)base, section);
     }
-    cbm_name_index_t *ix = is_sound(base, size) ? new_index() : NULL;
+    if (section && !(ix && ix->shared.section)) {
+        CloseHandle(section);
+    }
     if (!ix) {
-        UnmapViewOfFile(base);
+        if (base) {
+            UnmapViewOfFile(base);
+        }
         return NULL;
     }
     set_sections(ix, base);
@@ -372,6 +397,9 @@ void cbm_name_index_close(cbm_name_index_t *ix) {
             ni_memory_release(ix->memory);
         } else {
             UnmapViewOfFile(ix->head);
+            if (ix->shared.section) {
+                CloseHandle(ix->shared.section);
+            }
         }
         free((void *)ix->users);
     }
@@ -557,8 +585,8 @@ static HANDLE create_temporary(const wchar_t *target, wchar_t **name) {
     for (unsigned i = 0; i < 16 && file == INVALID_HANDLE_VALUE; i++) {
         free(*name);
         *name = sibling_name(target, L"tmp", i);
-        file = *name ? CreateFileW(*name, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL,
-                                   CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL)
+        file = *name ? CreateFileW(*name, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL, CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL, NULL)
                      : INVALID_HANDLE_VALUE;
         if (file == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_EXISTS) {
             break;
@@ -695,17 +723,22 @@ bool ni_output_open(ni_output_t *out, const char *path, uint64_t size) {
     return out->base != NULL;
 }
 
-bool ni_output_open_memory(ni_output_t *out, const char *path, uint64_t size) {
-    *out = (ni_output_t){.size = size, .file = INVALID_HANDLE_VALUE, .target = ni_full_path(path), .in_memory = true};
-    out->base = out->target ? VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : NULL;
+bool ni_output_open_memory(ni_output_t *out, const char *path, uint64_t front, const ni_shared_t *shared,
+                           uint64_t back) {
+    *out = (ni_output_t){.file = INVALID_HANDLE_VALUE, .target = ni_full_path(path)};
+    if (out->target && ni_region_alloc(&out->region, front, shared, back)) {
+        out->base = out->region.base;
+        out->size = front + out->region.shared + back;
+    }
     return out->base != NULL;
 }
 
-bool ni_output_publish_memory(ni_output_t *out, uint64_t file, uint64_t changed) {
-    DWORD before;
-    bool done = VirtualProtect(out->base, out->size, PAGE_READONLY, &before) &&
-                ni_memory_publish(out->target, file, changed, out->base, out->size);
-    out->base = done ? NULL : out->base;
+bool ni_output_publish_memory(ni_output_t *out, uint64_t file, uint64_t changed, const ni_shared_t *shared) {
+    bool done = ni_region_protect(&out->region) && ni_memory_publish(out->target, file, changed, &out->region, shared);
+    if (done) {
+        out->base = NULL;
+        out->region = (ni_region_t){0};
+    }
     return done;
 }
 
@@ -724,7 +757,8 @@ bool ni_output_publish(ni_output_t *out) {
     }
     if (renamed) {
         /* Opened again without the right to delete: programs that do not share that could not read the file. */
-        s->file = CreateFileW(out->target, GENERIC_WRITE | FILE_WRITE_ATTRIBUTES, SHARE_ALL, NULL, OPEN_EXISTING, 0, NULL);
+        s->file =
+            CreateFileW(out->target, GENERIC_WRITE | FILE_WRITE_ATTRIBUTES, SHARE_ALL, NULL, OPEN_EXISTING, 0, NULL);
         out->base = NULL;
         ni_run_later(settle, s);
     } else {
@@ -737,8 +771,8 @@ bool ni_output_publish(ni_output_t *out) {
 }
 
 void ni_output_drop(ni_output_t *out) {
-    if (out->base && out->in_memory) {
-        VirtualFree(out->base, 0, MEM_RELEASE);
+    if (out->region.base) {
+        ni_region_free(&out->region);
     } else if (out->base) {
         UnmapViewOfFile(out->base);
     }

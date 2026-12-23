@@ -27,7 +27,8 @@ typedef struct {
     symbol_row_t *symbols;
     uint32_t (*parts)[SYMBOL_PARTS]; /* per chunk of declarations: first how many, then where */
     uint32_t symbol_first[SYMBOL_PARTS + 1];
-    uint32_t *cursor; /* per name: where the next file goes in NI_POSTINGS */
+    uint32_t *cursor;          /* per name: where the next file goes in NI_POSTINGS */
+    const ni_shared_t *shared; /* a version in memory takes these pages from the file; or NULL */
 } writer_t;
 
 static int chunks(uint64_t count, uint32_t size) {
@@ -60,8 +61,62 @@ static const char *project_of(const ni_join_t *j) {
     return j->b->project ? j->b->project : "";
 }
 
+enum { PAGE = 64 * 1024 }; /* what Windows aligns addresses to */
+
+static uint64_t whole_pages(uint64_t size) {
+    return (size + PAGE - 1) / PAGE * PAGE;
+}
+
+/* A file that is taken over keeps its place in the shared pages, the others get one behind them. Returns the bytes that
+ * these take. */
+static uint64_t place_behind(ni_join_t *j, const ni_shared_t *s, bool write) {
+    uint64_t token = (s->size - s->tokens) / sizeof(uint16_t), first = token;
+    for (uint32_t i = 0; i < j->file_count; i++) {
+        const ni_new_file_t *in = j->files[i].in;
+        bool stays = in->taken_over && in->tokens + in->token_count < s->token_count;
+        if (write) {
+            j->placed[i].tokens = stays ? in->tokens : token;
+        }
+        token += stays ? 0 : in->token_count + 1ull; /* and a zero */
+    }
+    uint64_t line = s->size - s->lines + (token - first) * sizeof(uint16_t);
+    for (uint32_t i = 0; i < j->file_count; i++) {
+        const ni_new_file_t *in = j->files[i].in;
+        bool stays = in->taken_over && in->lines + in->line_count <= s->line_count;
+        if (write) {
+            j->placed[i].lines = stays ? in->lines : line;
+        }
+        line += stays ? 0 : in->line_count;
+    }
+    return line - (s->size - s->lines);
+}
+
+/* A version in memory: own sections, the shared pages, and behind them what is new. Tokens and lines then lie in one
+ * another, and their spans say only where they start and end. */
+static bool lay_out_shared(writer_t *w, const char *path, ni_header_t *head, const uint64_t *sizes) {
+    const ni_shared_t *s = w->shared;
+    uint64_t end = sizeof(*head);
+    for (int i = 0; i < NI_SECTION_COUNT; i++) {
+        if (i != NI_TOKENS && i != NI_LINES) {
+            head->span[i] = (ni_span_t){(end + NI_ALIGN - 1) / NI_ALIGN * NI_ALIGN, sizes[i]};
+            end = head->span[i].offset + sizes[i];
+        }
+    }
+    uint64_t front = whole_pages(end + CBM_NM_READABLE), more = place_behind(&w->join, s, false);
+    uint64_t back = whole_pages(more + CBM_NM_READABLE);
+    head->span[NI_TOKENS] = (ni_span_t){front + s->tokens, s->size - s->tokens + more};
+    head->span[NI_LINES] = (ni_span_t){front + s->lines, s->size - s->lines + more};
+    head->file_size = front + s->size + back;
+    if (!ni_output_open_memory(&w->out, path, front, s, back)) {
+        ni_output_drop(&w->out);
+        return false;
+    }
+    (void)place_behind(&w->join, s, true);
+    return true;
+}
+
 static bool lay_out(writer_t *w, const char *path, bool in_memory) {
-    const ni_join_t *j = &w->join;
+    ni_join_t *j = &w->join;
     uint64_t text, word_text;
     ni_header_t head = {.magic = NI_MAGIC,
                         .version = NI_VERSION,
@@ -104,16 +159,23 @@ static bool lay_out(writer_t *w, const char *path, bool in_memory) {
                                               [NI_LINES] = j->line_count,
                                               [NI_LOCAL_NAMES] = 4 * j->local_name_count,
                                               [NI_LINKS] = j->link_count * sizeof(ni_link_t)};
-    uint64_t end = sizeof(head);
-    for (int i = 0; i < NI_SECTION_COUNT; i++) {
-        head.span[i].offset = (end + NI_ALIGN - 1) / NI_ALIGN * NI_ALIGN;
-        head.span[i].size = sizes[i];
-        end = head.span[i].offset + sizes[i];
-    }
-    head.file_size = end + CBM_NM_READABLE;
-    if (j->local_name_count >= UINT32_MAX ||
-        !(in_memory ? ni_output_open_memory : ni_output_open)(&w->out, path, head.file_size)) {
+    if (j->local_name_count >= UINT32_MAX) {
         return false;
+    }
+    w->shared = in_memory && j->old && j->old->shared.section ? &j->old->shared : NULL;
+    if (!w->shared || !lay_out_shared(w, path, &head, sizes)) {
+        w->shared = NULL;
+        uint64_t end = sizeof(head);
+        for (int i = 0; i < NI_SECTION_COUNT; i++) {
+            head.span[i].offset = (end + NI_ALIGN - 1) / NI_ALIGN * NI_ALIGN;
+            head.span[i].size = sizes[i];
+            end = head.span[i].offset + sizes[i];
+        }
+        head.file_size = end + CBM_NM_READABLE;
+        if (!(in_memory ? ni_output_open_memory(&w->out, path, head.file_size, NULL, 0)
+                        : ni_output_open(&w->out, path, head.file_size))) {
+            return false;
+        }
     }
     memcpy(w->out.base, &head, sizeof(head));
     return true;
@@ -213,10 +275,12 @@ static void write_file(writer_t *w, uint32_t file) {
     memcpy((char *)section(w, NI_PATHS) + placed->path, row->in->path, strlen(row->in->path) + 1);
     write_decls(w, file, from.decls);
     write_links(w, file);
-    if (placed->token_count) {
+    bool in_place = w->shared && placed->tokens < w->shared->token_count;
+    if (placed->token_count && !in_place) {
         memcpy((uint16_t *)section(w, NI_TOKENS) + placed->tokens, from.tokens, placed->token_count * sizeof(uint16_t));
     }
-    if (placed->line_count) {
+    in_place = w->shared && placed->lines < w->shared->line_count;
+    if (placed->line_count && !in_place) {
         memcpy((uint8_t *)section(w, NI_LINES) + placed->lines, from.lines, placed->line_count);
     }
     const uint32_t *names = ni_names_of(j, row);
@@ -512,7 +576,7 @@ static bool write_index(writer_t *w) {
     }
     ((uint32_t *)section(w, NI_GROUPS))[j->name_count] = j->symbol_count;
     ni_header_t *head = (ni_header_t *)(void *)w->out.base;
-    head->body = w->out.in_memory ? 0 : ni_body_checksum(head, w->out.base);
+    head->body = w->out.region.base ? 0 : ni_body_checksum(head, w->out.base); /* nobody checks a version in memory */
     head->checksum = ni_checksum(head, w->out.base);
     return !j->failed;
 }
@@ -531,7 +595,8 @@ static bool finish(cbm_name_builder_t *b, const char *path, goal_t goal) {
     bool done = ni_join_begin(j, b) && ni_join_files(j) && ni_join_names(j) && ni_join_scopes(j);
     w->fame = done ? calloc(j->name_count + 1ull, sizeof(*w->fame)) : NULL;
     done = w->fame && lay_out(w, path, goal.in_memory) && write_index(w) &&
-           (goal.in_memory ? ni_output_publish_memory(&w->out, goal.file, goal.changed) : ni_output_publish(&w->out));
+           (goal.in_memory ? ni_output_publish_memory(&w->out, goal.file, goal.changed, w->shared)
+                           : ni_output_publish(&w->out));
     ni_output_drop(&w->out);
     ni_join_end(j);
     free(w->fame);

@@ -15,7 +15,7 @@
 enum {
     /* Raise it with every change of the layout, of the name order, of cbm_name_letters() or of what
      * the scanners report: unchanged files are never scanned again. */
-    NI_VERSION = 7,
+    NI_VERSION = 8,
     NI_MAX_NAME = 4096,
     NI_MAX_DEPTH = 200, /* deeper scopes are attached here: only broken code gets there */
     NI_ALIGN = 64,
@@ -24,8 +24,8 @@ enum {
 #define NI_NO_ID UINT32_MAX
 #define NI_SETTLED 1ull
 
-/* One file for the names and for the references: both need the same names, symbols and files, and an answer must not mix
- * two states of the project.
+/* One file for the names and for the references: both need the same names, symbols and files, and an answer must not
+ * mix two states of the project.
  *
  * Names are sorted by length, then case-insensitively, then by bytes. So a name needs no offset, and an exact name is
  * found by bisection. The symbols of one name are a group, best first, forward declarations last. Behind the names of
@@ -34,13 +34,13 @@ enum {
  *
  * A symbol has two numbers: its place in the group, and its place in the source, called declaration. */
 typedef enum {
-    NI_ROOT = 0,  /* char[]: the root folder, then the folder of the game project below it; "" if
-                     there is none */
-    NI_LANGS,     /* ni_lang_t[] */
-    NI_LENGTHS,   /* ni_length_t[]: one per length that occurs, plus an end marker */
+    NI_ROOT = 0,     /* char[]: the root folder, then the folder of the game project below it; "" if
+                        there is none */
+    NI_LANGS,        /* ni_lang_t[] */
+    NI_LENGTHS,      /* ni_length_t[]: one per length that occurs, plus an end marker */
     NI_WORD_LENGTHS, /* the same for the words, counted from 0 */
-    NI_LETTERS,   /* uint64_t[names]: cbm_name_letters() */
-    NI_TEXT,      /* the names, back to back */
+    NI_LETTERS,      /* uint64_t[names]: cbm_name_letters() */
+    NI_TEXT,         /* the names, back to back */
     NI_WORD_TEXT,
     NI_GROUPS,    /* uint32_t[names + 1]: first symbol */
     NI_VISIBLE,   /* uint32_t[names]: symbols of the group that are no forward declarations */
@@ -126,6 +126,25 @@ typedef struct {
     uint32_t file; /* NI_NO_ID = not in the index */
 } ni_link_t;
 
+/* The part of an index file that does not change with the numbers of names and files: NI_TOKENS and NI_LINES, 40 % of
+ * it. A version in memory maps these pages instead of copying them. */
+typedef struct {
+    HANDLE section;         /* of the file; NULL: nothing can be shared */
+    uint64_t offset, size;  /* of the pages in the file */
+    uint64_t tokens, lines; /* where both sections start in these pages, in bytes */
+    uint64_t token_count, line_count;
+} ni_shared_t;
+
+/* One range of addresses: own memory, then pages of the file, then own memory again. */
+typedef struct {
+    char *base;
+    uint64_t front, shared, back; /* bytes, all in whole pages if there is a shared part */
+} ni_region_t;
+/* `shared` may be NULL. False: no memory, or this Windows cannot do it with a shared part. */
+bool ni_region_alloc(ni_region_t *region, uint64_t front, const ni_shared_t *shared, uint64_t back);
+bool ni_region_protect(const ni_region_t *region); /* read only from now on */
+void ni_region_free(ni_region_t *region);
+
 struct cbm_name_index {
     const ni_header_t *head;
     const char *root;
@@ -148,6 +167,7 @@ struct cbm_name_index {
     const uint32_t *local_names;
     const ni_link_t *links;
     struct ni_memory *memory; /* where the data is, if not in the file */
+    ni_shared_t shared;       /* what a newer version can take from the file */
     long volatile *users;     /* of this data: several of these structures can share it */
 };
 
@@ -255,28 +275,33 @@ typedef struct {
     uint64_t size;
     HANDLE file;
     wchar_t *target, *temporary;
-    bool in_memory;
+    ni_region_t region; /* for a version in memory, else empty */
 } ni_output_t;
 bool ni_output_open(ni_output_t *out, const char *path, uint64_t size);
-/* The same for a version that stays in the memory of this process. */
-bool ni_output_open_memory(ni_output_t *out, const char *path, uint64_t size);
+/* The same for a version that stays in the memory of this process. `shared` may be NULL. */
+bool ni_output_open_memory(ni_output_t *out, const char *path, uint64_t front, const ni_shared_t *shared,
+                           uint64_t back);
 /* The file gets its name at once, and the header its NI_SETTLED later, when everything is on the disk. Closes it in any
  * case. */
 bool ni_output_publish(ni_output_t *out);
-bool ni_output_publish_memory(ni_output_t *out, uint64_t file, uint64_t changed); /* see ni_memory_publish() */
-uint64_t ni_system_start(void); /* for ni_header_t.settled */
+/* See ni_memory_publish(). */
+bool ni_output_publish_memory(ni_output_t *out, uint64_t file, uint64_t changed, const ni_shared_t *shared);
+uint64_t ni_system_start(void);            /* for ni_header_t.settled */
 void ni_close_later(cbm_name_index_t *ix); /* a large index takes a while; only for one whose file has been replaced */
-void ni_output_drop(ni_output_t *out);    /* the old file stays; also after ni_output_publish() */
+void ni_output_drop(ni_output_t *out);     /* the old file stays; also after ni_output_publish() */
 void ni_run_later(void (*run)(void *context), void *context); /* cbm_name_index_settle() waits for it */
 wchar_t *ni_full_path(const char *path);                      /* free() it */
 
 /* ---- versions that only this process has, see name_memory.c. `path`: ni_full_path() ---- */
 typedef struct ni_memory ni_memory_t;
 uint64_t ni_file_version(const wchar_t *path); /* 0 if there is no file */
-/* Takes over `base` (VirtualAlloc) as the version that stands for the file `path`, which has the version `file`. */
-bool ni_memory_publish(const wchar_t *path, uint64_t file, uint64_t changed, char *base, uint64_t size);
+/* Takes over the region as the version that stands for the file `path`, which has the version `file`. `shared`: what
+ * the region has from a file, or NULL. */
+bool ni_memory_publish(const wchar_t *path, uint64_t file, uint64_t changed, const ni_region_t *region,
+                       const ni_shared_t *shared);
 ni_memory_t *ni_memory_take(const wchar_t *path); /* NULL if there is none */
 const char *ni_memory_base(const ni_memory_t *memory);
+ni_shared_t ni_memory_shared(const ni_memory_t *memory); /* its handle belongs to `memory` */
 uint64_t ni_memory_file(const ni_memory_t *memory);
 void ni_memory_release(ni_memory_t *memory);
 /* The description of the project that belongs to it, see name_project.c. `path` as for cbm_name_index_open(). */
@@ -291,7 +316,7 @@ typedef struct {
     char *data;
     uint64_t used, committed; /* bytes */
 } ni_pile_t;
-bool ni_pile_init(ni_pile_t *pile); /* takes no memory yet */
+bool ni_pile_init(ni_pile_t *pile);                 /* takes no memory yet */
 void *ni_pile_add(ni_pile_t *pile, uint64_t bytes); /* NULL when out of memory */
 void ni_pile_free(ni_pile_t *pile);
 

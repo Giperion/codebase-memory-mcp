@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-static const char *const HEADER = "oracle-calls\t2";
+static const char *const HEADER = "oracle-calls\t3", *const OLD_HEADER = "oracle-calls\t2";
 
 bool CallFile::is_inactive(int line) const {
     for (auto [first, last] : inactive) {
@@ -105,7 +105,8 @@ bool CallFile::from_text(const std::string &text) {
             (f[0] == "C" ? calls : uses)
                 .push_back({number(1), number(2), number(3), f[4], f[5], number(6), f[7], f[8]});
         } else if (f[0] == "oracle-calls") {
-            ok = line == HEADER;
+            has_namespaces = line == HEADER;
+            ok = has_namespaces || line == OLD_HEADER;
         } else if (f[0] == "path") {
             path = f.at(1);
         } else if (f[0] == "module") {

@@ -9,8 +9,8 @@
 char *cbm_same_name_in_graph(const char *db_path, const char *project, const char *name);
 char *cbm_same_name_in_code(const cbm_name_index_t *ix, const char *name);
 
-/* Puts the note in front of the text of a tool result, or into the object if the text is JSON. Frees both and returns
- * the new result; without a note the old one. */
+/* Puts the note into the head of the text of a tool result, or into the object if the text is JSON. Frees both and
+ * returns the new result; without a note the old one. */
 char *cbm_mcp_add_note(char *result, const char *key, char *note);
 
 #endif

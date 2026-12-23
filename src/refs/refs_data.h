@@ -15,16 +15,24 @@ extern const char *const cbm_refs_aside_folders[];    /* repeats files of the re
 extern const char *const cbm_refs_platform_folders[]; /* for a platform other than the one of the conditions below */
 extern const char *const cbm_refs_source_tails[];     /* file names of sources that nobody includes, with the dot */
 extern const char *const cbm_refs_dialect_tails[];    /* of a related language: C and C++ never include them */
-extern const char cbm_refs_core_folder[]; /* start of the path of headers that every file gets, included or not */
+extern const char cbm_refs_core_folder[];    /* start of the path of headers that every file gets, included or not */
+extern const char cbm_refs_generated_tail[]; /* end of the names of headers that the header tool writes */
+extern const char cbm_refs_generated_includes[]; /* what all of those include */
 
 /* ---- the preprocessor ---- */
 
 /* What the compiler and the command line of the build define: an editor build for 64-bit Windows with clang. */
 extern const char cbm_refs_defined_1[];
 extern const char cbm_refs_defined_0[];
+extern const char cbm_refs_predefined[];  /* the compiler knows them, too: no header has to define them */
 extern const char cbm_refs_api_tail[];    /* end of the names of export macros: CORE_API */
 extern const char cbm_refs_text_macros[]; /* turn their argument into a string of wide characters */
 extern const char cbm_refs_same_macros[]; /* start of the names of macros with the value of their argument */
+
+/* Macros for the header tool: what stands in their parentheses is no C++. Only behind "=" of some words it names a
+ * function of the class. */
+extern const char cbm_refs_specifier_macros[];
+extern const char cbm_refs_function_specifiers[];
 
 /* Signs of the operators that a class can define; of two that start alike, the longer one first. */
 extern const char cbm_refs_signs[];
@@ -38,6 +46,15 @@ typedef struct {
     bool likely; /* it depends */
 } cbm_refs_transform_t;
 extern const cbm_refs_transform_t cbm_refs_transforms[]; /* ends with names == NULL */
+
+/* Numbers of the standard library. Every compiler has its own header for them, and the sources many copies of it. */
+typedef struct {
+    const char *names;
+    int bytes;
+    bool is_signed;
+} cbm_refs_number_t;
+extern const cbm_refs_number_t cbm_refs_numbers[]; /* ends with names == NULL */
+extern const char cbm_refs_standard_scope[];
 
 extern const char cbm_refs_pointer_classes[]; /* "->" gives their first argument */
 extern const char cbm_refs_array_classes[];   /* elements are of their first argument */
@@ -65,6 +82,13 @@ typedef struct {
     const char *make, *make_and_assign, *made; /* SNew(SType) and SAssignNew(Field, SType) give made<SType> */
 } cbm_refs_names_t;
 extern const cbm_refs_names_t cbm_refs_names;
+
+/* "FFoo_Execute() { ... }" defines a macro of the header tool: the body of a method that gets the members of FFoo and
+ * one parameter. The type of that stands behind "word = " in the annotation of the class or of a base class. */
+typedef struct {
+    const char *tail, *parameter, *type, *word;
+} cbm_refs_method_t;
+extern const cbm_refs_method_t cbm_refs_method;
 
 /* The header tool writes the body of a marked function Foo(), and that calls what the programmer writes. */
 extern const char cbm_refs_body_tails[];

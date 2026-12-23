@@ -3,7 +3,7 @@
 // One text file per source file, UTF-8, fields separated by tabs. Paths are relative to the engine root, or absolute
 // outside of it. Lines and columns are 1-based, columns count bytes. Ids are indices within the file.
 //
-//   oracle-calls 2
+//   oracle-calls 3
 //   path / module / variant ("plain" or "pch") / errors <n> <fatal>
 //   message  <line> <text>             the first errors
 //   inactive <first line> <last line>  switched off by the preprocessor
@@ -26,7 +26,7 @@
 //       dependent (in a template; <symbol> is the first candidate if there is one, <via> the number of candidates).
 //   R <function> <line> <col> <kind> <flags> <symbol> <name> <via>
 //       A use that is no call. Kinds: read, write, rw, addr (of fields and of variables that are not local), type,
-//       enum (a member), funcref (a function named without a call), macro,
+//       namespace (not in files of format 2), enum (a member), funcref (a function named without a call), macro,
 //       dependent (a member name that cannot be resolved in a template).
 //   Flags of C and R: i implicit, the name is not written there; m comes from the body of a macro, line and column are
 //       those of the macro name; a written in the arguments of a macro; l inside a lambda; t inside a template;
@@ -75,6 +75,7 @@ struct Use {
 struct CallFile {
     std::string path, module, variant, failure;
     int errors = 0, fatal = 0;
+    bool has_namespaces = true;
     std::vector<std::pair<int, std::string>> messages;
     std::vector<std::pair<int, int>> inactive;
     std::vector<Symbol> symbols;

@@ -19,6 +19,8 @@
 #include "names/pool.h"
 
 #include <direct.h>
+#include <psapi.h>
+#include <tlhelp32.h>
 #include <yyjson/yyjson.h>
 
 /* ---- a small tree and its own cache ---- */
@@ -520,6 +522,48 @@ static int check_broken_file(const char *kind) {
     return 0;
 }
 
+static int count_threads(void) {
+    THREADENTRY32 entry = {.dwSize = sizeof(entry)};
+    HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    int count = 0;
+    for (BOOL more = Thread32First(all, &entry); more; more = Thread32Next(all, &entry)) {
+        count += entry.th32OwnerProcessID == GetCurrentProcessId();
+    }
+    CloseHandle(all);
+    return count;
+}
+
+static size_t own_memory(void) {
+    PROCESS_MEMORY_COUNTERS memory = {0};
+    GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory));
+    return memory.PagefileUsage;
+}
+
+/* A server lives for days: threads that have nothing to do must neither stay nor take their whole stack. */
+TEST(names_pool_threads_take_little_and_end) {
+    enum { THREADS = 60, MOST_EACH = 1024 * 1024, WAIT_MS = 9000 };
+    static pool_test_t test;
+    memset(&test, 0, sizeof(test));
+    test.never = CreateEventW(NULL, TRUE, FALSE, NULL);
+    size_t before = own_memory();
+    for (int i = 0; i < THREADS; i++) {
+        ASSERT_TRUE(cbm_pool_start(pool_hangs, &test));
+    }
+    for (int wait = 0; atomic_load(&test.started) < THREADS && wait < 5000; wait++) {
+        Sleep(1);
+    }
+    int most = count_threads();
+    ASSERT_GTE(most, THREADS);
+    ASSERT_LT(own_memory(), before + (size_t)THREADS * MOST_EACH);
+    SetEvent(test.never);
+    for (int wait = 0; count_threads() > most - THREADS && wait < WAIT_MS / 10; wait++) {
+        Sleep(10);
+    }
+    ASSERT_LTE(count_threads(), most - THREADS);
+    CloseHandle(test.never);
+    PASS();
+}
+
 TEST(names_stage_survives_a_crash_in_the_scanner) {
     ASSERT_EQ(check_broken_file("crash"), 0);
     ASSERT_EQ(check_broken_file("overflow"), 0);
@@ -642,7 +686,7 @@ static bool run_in_memory(const fixture_t *fx, cbm_name_report_t *report) {
 
 /* Big enough that a few small files are few. */
 static void put_ballast(const fixture_t *fx) {
-    enum { FILES = 40, LINES = 400 };
+    enum { FILES = 40, LINES = 800 };
     char *text = malloc(LINES * 80), path[64];
     for (int f = 0; f < FILES; f++) {
         size_t used = 0;
@@ -655,12 +699,28 @@ static void put_ballast(const fixture_t *fx) {
     free(text);
 }
 
-/* Do both say the same, byte for byte? Only the head of a file has checksums. */
+/* Do both say the same, byte for byte? Only tokens and lines may stand somewhere else. */
 static bool same_index(const cbm_name_index_t *a, const cbm_name_index_t *b) {
-    ni_header_t x = *a->head, y = *b->head;
-    x.checksum = x.body = x.settled = y.checksum = y.body = y.settled = 0;
-    return memcmp(&x, &y, sizeof(x)) == 0 &&
-           memcmp(a->head + 1, b->head + 1, (size_t)x.file_size - sizeof(x)) == 0;
+    const char *x = (const char *)a->head, *y = (const char *)b->head;
+    for (int i = 0; i < NI_SECTION_COUNT; i++) {
+        const ni_span_t *in_x = &a->head->span[i], *in_y = &b->head->span[i];
+        bool apart = i == NI_TOKENS || i == NI_LINES || i == NI_FILES;
+        if (!apart && (in_x->size != in_y->size || memcmp(x + in_x->offset, y + in_y->offset, in_x->size) != 0)) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < a->head->files; i++) {
+        ni_file_t f = a->files[i], g = b->files[i];
+        const uint16_t *f_tokens = a->tokens + f.tokens, *g_tokens = b->tokens + g.tokens;
+        const uint8_t *f_lines = a->lines + f.lines, *g_lines = b->lines + g.lines;
+        f.tokens = f.lines = g.tokens = g.lines = 0;
+        if (memcmp(&f, &g, sizeof(f)) != 0 ||
+            memcmp(f_tokens, g_tokens, (f.token_count + (size_t)1) * sizeof(uint16_t)) != 0 ||
+            memcmp(f_lines, g_lines, f.line_count) != 0) {
+            return false;
+        }
+    }
+    return a->head->files == b->head->files;
 }
 
 TEST(names_version_in_memory_equals_a_fresh_index) {
@@ -678,8 +738,8 @@ TEST(names_version_in_memory_equals_a_fresh_index) {
     for (int i = 0; i < ROUNDS; i++) {
         char name[64], text[256], gone[CBM_SZ_2K];
         snprintf(name, sizeof(name), "Source/Edit%d.cpp", i % 5);
-        snprintf(text, sizeof(text), "#include \"World.h\"\nstruct FEdit%d { int Round; };\nint Run%d() { return Helper(); }\n",
-                 i % 3, i);
+        snprintf(text, sizeof(text),
+                 "#include \"World.h\"\nstruct FEdit%d { int Round; };\nint Run%d() { return Helper(); }\n", i % 3, i);
         put(&fx, name, text);
         if (i % 4 == 3) {
             snprintf(gone, sizeof(gone), "%s/Source/Edit%d.cpp", fx.root, (i + 2) % 5);
@@ -701,6 +761,10 @@ TEST(names_version_in_memory_equals_a_fresh_index) {
         ASSERT_TRUE(cbm_name_index_verify(mine));
         ASSERT_GT(cbm_name_index_changed(mine), 0);
         ASSERT_TRUE(same_index(mine, fresh));
+        /* The tokens of the ballast are still in the file, and take no memory. */
+        ASSERT_NOT_NULL(mine->shared.section);
+        ASSERT_LT(cbm_name_index_memory() - memory, mine->head->file_size - mine->shared.size + 1);
+        ASSERT_GT(mine->shared.token_count, 40 * 800 * 10);
         cbm_name_index_close(mine);
         cbm_name_index_close(fresh);
         snprintf(name, sizeof(name), "Run%d", i);
@@ -718,6 +782,65 @@ TEST(names_version_in_memory_equals_a_fresh_index) {
     ASSERT_EQ(cbm_name_index_memory(), memory);
     ASSERT_EQ(cbm_name_index_version(fx.index), file);
     ASSERT_STR_EQ(find(&fx, "FEdit0"), "");
+    close_fixture(&fx);
+    PASS();
+}
+
+/* The file that a version in memory shares may be replaced or deleted: what is open goes on. */
+TEST(names_version_in_memory_keeps_the_pages_of_a_file_that_is_gone) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    put_ballast(&fx);
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    put(&fx, "Source/New.cpp", "int Second() { return 1; }\n");
+    ASSERT_TRUE(run_in_memory(&fx, &r));
+    cbm_name_report_free(&r);
+    cbm_name_index_t *open = cbm_name_index_open(fx.index), *copy = NULL;
+    ASSERT_NOT_NULL(open->shared.section);
+    ASSERT_TRUE(cbm_name_index_delete(fx.index));
+    ASSERT_EQ(cbm_name_index_file_version(fx.index), 0);
+    snprintf(fx.index, sizeof(fx.index), "%s/other.names", fx.base);
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    copy = cbm_name_index_open(fx.index);
+    ASSERT_NOT_NULL(copy);
+    ASSERT_TRUE(same_index(open, copy));
+    cbm_name_index_close(open);
+    cbm_name_index_close(copy);
+    close_fixture(&fx);
+    PASS();
+}
+
+static void count_new(void *context) {
+    (*(int *)context)++;
+}
+
+/* Who has the old version open hears of a new one, but not when there will be none. */
+TEST(names_stage_tells_when_there_will_be_a_new_version) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    int told = 0;
+    ASSERT_TRUE(open_fixture(&fx));
+    put_ballast(&fx);
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    cbm_name_stage_opts_t opts = {.root = fx.root,
+                                  .index_path = fx.index,
+                                  .reuse = true,
+                                  .in_memory = true,
+                                  .on_new = count_new,
+                                  .on_new_context = &told};
+    ASSERT_TRUE(cbm_name_stage_run(&opts, &r));
+    ASSERT_FALSE(r.replaced);
+    cbm_name_report_free(&r);
+    ASSERT_EQ(told, 0);
+    put(&fx, "Source/New.cpp", "int Second() { return 1; }\n");
+    ASSERT_TRUE(cbm_name_stage_run(&opts, &r));
+    ASSERT_TRUE(r.replaced);
+    cbm_name_report_free(&r);
+    ASSERT_EQ(told, 1);
     close_fixture(&fx);
     PASS();
 }
@@ -1139,6 +1262,7 @@ TEST(graph_stage_goes_on_without_a_file_that_hangs_it) {
 
 SUITE(names_stage) {
     RUN_TEST(names_stage_scans_once_and_reuses_what_did_not_change);
+    RUN_TEST(names_pool_threads_take_little_and_end);
     RUN_TEST(names_pool_runs_everything_once_even_beside_hanging_threads);
     RUN_TEST(names_stage_sees_a_change_behind_a_restored_time);
     RUN_TEST(names_stage_takes_the_marks_of_unchanged_files_from_the_listing);
@@ -1154,6 +1278,8 @@ SUITE(names_stage) {
     RUN_TEST(names_project_is_readable_while_it_is_replaced);
     RUN_TEST(names_stage_keeps_the_old_index_when_cancelled);
     RUN_TEST(names_version_in_memory_equals_a_fresh_index);
+    RUN_TEST(names_version_in_memory_keeps_the_pages_of_a_file_that_is_gone);
+    RUN_TEST(names_stage_tells_when_there_will_be_a_new_version);
     RUN_TEST(names_version_in_memory_and_other_writers);
     RUN_TEST(names_stage_keeps_what_cannot_be_read_and_says_so);
     RUN_TEST(names_stage_counts_links_it_does_not_follow);

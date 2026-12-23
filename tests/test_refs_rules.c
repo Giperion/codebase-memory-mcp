@@ -337,9 +337,7 @@ TEST(rules_a_macro_counts_only_where_it_is_defined) {
     cbm_ref_query_t query = {.name = "LIMIT", .limit = 10};
     cbm_ref_result_t r;
     ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r)); /* no #include leads to it */
-    ASSERT_EQ(r.count, 1);
-    ASSERT_TRUE(r.hits[0].likely);
-    ASSERT_EQ(r.likely, 1);
+    ASSERT_STR_EQ(print_links(&t, &r), "Lonely.cpp:1?");
     cbm_ref_result_free(&r);
     close_tree(&t);
     PASS();
@@ -693,21 +691,22 @@ TEST(rules_calls_of_operators) {
 /* Signs that look like one of these operators, but belong to a declaration or to the language itself. */
 TEST(rules_signs_that_call_nothing) {
     tree_t t;
-    ASSERT_TRUE(open_source(&t, "struct V { V() = default; V(const V &) = delete; V &operator=(const V &);\n"
-                                "    virtual V Get() = 0; };\n"
-                                "template <typename L, typename R> bool operator==(const L &, const R &);\n"
-                                "template <typename L, typename R> bool operator>(const L &, const R &);\n"
-                                "template <typename T> void Pass(T Value);\n"
-                                "enum class EA { Type, B }; namespace NA { enum Type { X }; } namespace NB { enum Type { Y }; }\n"
-                                "V operator|(NA::Type, NA::Type);\n"
-                                "struct W {};\n"
-                                "void Run(V &v, EA a, NA::Type x, NB::Type y, W w, int n, W *p) {\n"
-                                "    v = v; bool b = a == EA::B; b = n > 1; b = p == nullptr;\n"
-                                "    x | x;\n"
-                                "    y | y;\n"
-                                "    b = w == w;\n"
-                                "    b = w > n;\n"
-                                "}\n"));
+    ASSERT_TRUE(open_source(
+        &t, "struct V { V() = default; V(const V &) = delete; V &operator=(const V &);\n"
+            "    virtual V Get() = 0; };\n"
+            "template <typename L, typename R> bool operator==(const L &, const R &);\n"
+            "template <typename L, typename R> bool operator>(const L &, const R &);\n"
+            "template <typename T> void Pass(T Value);\n"
+            "enum class EA { Type, B }; namespace NA { enum Type { X }; } namespace NB { enum Type { Y }; }\n"
+            "V operator|(NA::Type, NA::Type);\n"
+            "struct W {};\n"
+            "void Run(V &v, EA a, NA::Type x, NB::Type y, W w, int n, W *p) {\n"
+            "    v = v; bool b = a == EA::B; b = n > 1; b = p == nullptr;\n"
+            "    x | x;\n"
+            "    y | y;\n"
+            "    b = w == w;\n"
+            "    b = w > n;\n"
+            "}\n"));
     ASSERT_STR_EQ(callers(&t, "V::operator="), "10>1");
     ASSERT_STR_EQ(callers(&t, "operator=="), "13>3");
     ASSERT_STR_EQ(callers(&t, "operator>"), "14>4");
@@ -1289,6 +1288,490 @@ TEST(rules_chains_leave_out_what_only_shares_the_name) {
     PASS();
 }
 
+/* ---- what a file can see ---- */
+
+/* Two things have the name. The one that no #include leads to is never meant, not even if it is the only one. */
+TEST(rules_only_what_is_visible_is_meant) {
+    static const source_t sources[] = {{"Main.cpp", "#include \"Near.h\"\n"
+                                                    "void Run() { Help(1); Lost(2); int A = Size; Chaos::Step(); }\n"
+                                                    "FFar *P; Chaos::FBody B;\n"},
+                                       {"Near.h", "void Help(int);\n"
+                                                  "namespace Chaos { void Step(); struct FBody {}; }\n"},
+                                       {"Far.h", "void Help(int); void Lost(int);\n"
+                                                 "enum EFar { Size, Chaos };\n"
+                                                 "struct FFar {};\n"},
+                                       {"Other.cpp", "#include \"Far.h\"\nvoid Go() { Help(1); Lost(2); }\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    ASSERT_STR_EQ(callers(&t, "Help"), "2>Near.h:1, Other.cpp:2>Far.h:1");
+    ASSERT_STR_EQ(callers(&t, "Lost"), "Other.cpp:2>Far.h:1, 2?");
+    ASSERT_STR_EQ(uses(&t, "Size"), "2?");
+    ASSERT_STR_EQ(uses(&t, "FFar"), "3?");
+    ASSERT_STR_EQ(uses(&t, "Chaos::Step"), "2>Near.h:2");
+    /* In front of "::" only a namespace or a type can stand. */
+    ASSERT_STR_EQ(uses(&t, "EFar::Chaos"), "");
+    ASSERT_NOT_NULL(strstr(uses(&t, "Chaos"), "namespace 2>Near.h:2, namespace 3>Near.h:2"));
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_a_forward_declaration_makes_visible) {
+    static const source_t sources[] = {{"Main.cpp", "class FOne; void Take(struct FTwo *);\n"
+                                                    "FOne *A; FTwo *B; FThree *C;\n"},
+                                       {"All.h", "class FOne {}; struct FTwo {}; struct FThree {};\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 2));
+    ASSERT_NOT_NULL(strstr(uses(&t, "FOne"), "type 2>All.h:1"));
+    ASSERT_NOT_NULL(strstr(uses(&t, "FTwo"), "type 2>All.h:1"));
+    ASSERT_STR_EQ(uses(&t, "FThree"), "2?");
+    close_tree(&t);
+    PASS();
+}
+
+/* An #include in a branch for another platform, and a file that needs what stands in front of it: likely. */
+TEST(rules_what_may_be_visible_is_likely) {
+    static const source_t sources[] = {{"Main.cpp", "#if PLATFORM_MAC\n#include \"Mac.h\"\n#endif\n"
+                                                    "#include \"Host.h\"\n"
+                                                    "FMac *M;\n"},
+                                       {"Mac.h", "struct FMac {};\n"},
+                                       {"Host.h", "#include \"Base.h\"\n#include \"Part.inl\"\n"},
+                                       {"Base.h", "struct FBase {};\n"},
+                                       {"Part.inl", "FBase *P;\n"}};
+    tree_t t;
+    cbm_ref_result_t r;
+    ASSERT_TRUE(open_sources(&t, sources, 5));
+    for (int i = 0; i < 2; i++) {
+        cbm_ref_query_t query = {.name = i ? "FMac" : "FBase", .limit = 10};
+        ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+        ASSERT_EQ(r.count, 1);
+        ASSERT_EQ(r.hits[0].certainty, CBM_REF_EXACT);
+        ASSERT_TRUE(r.hits[0].likely);
+        cbm_ref_result_free(&r);
+    }
+    close_tree(&t);
+    PASS();
+}
+
+/* What the compiler knows by itself is not meant to be the macro of a header that only may be visible. */
+TEST(rules_words_of_the_compiler) {
+    static const source_t sources[] = {{"Main.cpp",
+                                        "#if PLATFORM_MAC\n#include \"Mac.h\"\n#endif\n"
+                                        "const char *A = __FUNCTION__; int B = MAC_ONLY;\n"
+                                        "namespace noinline {} [[clang::noinline]] void Run();\n"
+                                        "void Take(size_t); void Take(const char *); void Go(size_t N) { Take(N); }\n"},
+                                       {"Mac.h", "#define __FUNCTION__ \"?\"\n#define MAC_ONLY 1\n"},
+                                       {"ThirdParty/One/stdint.h", "typedef unsigned size_t;\n"},
+                                       {"ThirdParty/Two/stdint.h", "typedef unsigned size_t;\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    ASSERT_STR_EQ(uses(&t, "__FUNCTION__"), "4?");
+    ASSERT_STR_EQ(uses(&t, "MAC_ONLY"), "macro 4>Mac.h:2");
+    ASSERT_STR_EQ(uses(&t, "noinline"), "");
+    ASSERT_STR_EQ(callers(&t, "Take"), "6>6");
+    close_tree(&t);
+    PASS();
+}
+
+/* Two versions of a library: nothing tells which one is meant. */
+TEST(rules_an_include_that_fits_two_libraries) {
+    static const source_t sources[] = {
+        {"Engine/Source/Runtime/Main.cpp", "#include \"zip.h\"\nzip_t *Z;\n"},
+        {"Engine/Source/ThirdParty/One/zip.h", "struct zip_t {};\n"},
+        {"Engine/Source/ThirdParty/Two/zip.h", "struct zip_t { int a; };\n"},
+        {"Engine/Source/ThirdParty/Two/use.c", "#include \"zip.h\"\nstruct zip_t *Y;\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    const char *all = uses(&t, "zip_t");
+    ASSERT_NOT_NULL(strstr(all, "type Engine/Source/ThirdParty/Two/use.c:2>Engine/Source/ThirdParty/Two/zip.h:1"));
+    ASSERT_NOT_NULL(strstr(all, "2?"));
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_using_directives_of_a_header) {
+    static const source_t sources[] = {{"Main.cpp", "#include \"Colors.h\"\n#include \"Inner.h\"\n"
+                                                    "int A = Red; int B = Deep;\n"},
+                                       {"Colors.h", "namespace Colors { extern int Red; }\nusing namespace Colors;\n"},
+                                       {"Inner.h", "namespace Low { extern int Deep; }\n"
+                                                   "inline void f() { using namespace Low; }\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 3));
+    ASSERT_STR_EQ(uses(&t, "Colors::Red"), "value 3>Colors.h:1");
+    ASSERT_STR_EQ(uses(&t, "Low::Deep"), "3?");
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- arguments of macros ---- */
+
+/* What an argument means is decided where the macro puts it, not by what else has the name. */
+TEST(rules_an_argument_means_what_the_macro_makes_of_it) {
+    static const source_t sources[] = {
+        {"Main.cpp", "#include \"Log.h\"\n#include \"Tree.h\"\n"
+                     "void Run() { UE_LOGF(LogX, Log, 1); UE_LOGF(LogX, Warning, 2); }\n"},
+        {"Log.h", "namespace ELevel { enum Type { Log, Warning }; }\n"
+                  "void Write(int, int);\n"
+                  "#define UE_LOGF(Category, Level, Text) Write(ELevel::Level, Text)\n"},
+        {"Tree.h", "struct FTree { int Log; }; double Log(double); extern int Warning;\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 3));
+    ASSERT_STR_EQ(uses(&t, "ELevel::Log"), "value 3>Log.h:1");
+    ASSERT_STR_EQ(uses(&t, "ELevel::Warning"), "value 3>Log.h:1");
+    ASSERT_STR_EQ(uses(&t, "FTree::Log"), "");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_an_argument_that_only_becomes_a_string) {
+    static const char text[] = "void Trace(const char *); struct FTask { void Run(); static int Id; };\n"
+                               "#define SCOPE_TEXT(Name) Trace(Name)\n"
+                               "#define SCOPE(Name) SCOPE_TEXT(#Name)\n"
+                               "#define OUTER(Name) SCOPE(Name)\n"
+                               "#define CHECK(x) if (!(x)) { Trace(#x); }\n"
+                               "void FTask::Run() { SCOPE(FTask::Run); OUTER(FTask::Run); CHECK(FTask::Id); }\n";
+    tree_t t;
+    cbm_ref_result_t r;
+    ASSERT_TRUE(open_source(&t, text));
+    cbm_ref_query_t query = {.name = "FTask::Run", .limit = 10};
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.count, 0);
+    ASSERT_EQ(r.in_text, 2);
+    ASSERT_EQ(r.own, 2);
+    cbm_ref_result_free(&r);
+    ASSERT_STR_EQ(uses(&t, "FTask::Id"), "value 6>1");
+    close_tree(&t);
+    PASS();
+}
+
+/* What is left out: declarations of the target, other symbols, local names, and what is no symbol of the index. */
+TEST(rules_other_meanings_are_told_apart) {
+    static const source_t sources[] = {
+        {"Main.cpp", "#include \"Tank.h\"\n#include \"Mill.h\"\n"
+                     "FTank::FTank() {}\nFTank::~FTank() {}\n"
+                     "int Fill(FTank &t, FMill &m, FLid &l) { return t.Level + m.Level + l.Level; }\n"
+                     "int Local(int Level) { return Level; }\n"
+                     "#if PLATFORM_MAC\n#include \"Mac.h\"\n#endif\nint Far(FMac &c) { return c.Level; }\n"},
+        {"Tank.h", "struct FTank { FTank(); ~FTank(); int Level; };\nstruct FLid { int Level; };\n"
+                   "struct FNote { UPROPERTY(Level = 1) int A; [[clang::Level]] int B; };\n"},
+        {"Mill.h", "#define OWN(Name) int Name;\nstruct FMill { OWN(Level) };\n"},
+        {"Mac.h", "struct FMac { int Level; };\nnamespace Mac { struct FTank { FTank(); ~FTank(); }; }\n"}};
+    tree_t t;
+    cbm_ref_result_t r;
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    cbm_ref_query_t query = {.name = "FTank::Level", .limit = 10};
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.total, 1);
+    ASSERT_EQ(r.own, 1);
+    ASSERT_EQ(r.local, 2);
+    ASSERT_EQ(r.made, 2); /* with OWN(Level) */
+    ASSERT_EQ(r.annotation, 2);
+    ASSERT_EQ(r.other - r.own - r.local - r.annotation - r.made, 4); /* FLid, FMac: two declarations, two uses */
+    cbm_ref_result_free(&r);
+    query.name = "FTank"; /* its constructors and destructors declare it, too */
+    query.declared_in = "Tank.h";
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.own, 5);
+    ASSERT_EQ(r.other, 8);
+    ASSERT_EQ(r.local, 0);
+    query.declared_in = NULL;
+    cbm_ref_result_free(&r);
+    query.name = "Level"; /* each has its own number of places that are only likely */
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.target_count, 3);
+    for (int i = 0; i < r.target_count; i++) {
+        ASSERT_EQ(r.targets[i].places, 1);
+        ASSERT_EQ(r.targets[i].likely, strcmp(r.targets[i].symbol.scope, "FMac") == 0);
+    }
+    ASSERT_EQ(r.likely, 1);
+    ASSERT_EQ(r.likely_through_base, 0);
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
+/* A visible definition counts even if the file takes it back or has it in a branch that is switched off. */
+TEST(rules_a_visible_macro_beats_one_from_elsewhere) {
+    static const source_t sources[] = {{"Main.cpp",
+                                        "#include \"Mine.h\"\n#undef PI\nfloat A = PI;\n"
+                                        "#if WITH_PARTS\nint B;\n#endif\n#if WITH_NOTHING\nint C;\n#endif\n"},
+                                       {"Mine.h", "#define PI 3\n#if PLATFORM_MAC\n#define WITH_PARTS 1\n#endif\n"},
+                                       {"Elsewhere.h", "#define PI 4\n#define WITH_PARTS 0\n#define WITH_NOTHING 0\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 3));
+    ASSERT_NOT_NULL(strstr(uses(&t, "PI"), "macro 3>Mine.h:1"));
+    ASSERT_NULL(strstr(uses(&t, "PI"), "Elsewhere"));
+    ASSERT_STR_EQ(uses(&t, "WITH_PARTS"), "macro 4>Mine.h:3");
+    ASSERT_STR_EQ(uses(&t, "WITH_NOTHING"), "7?");
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- names that a macro makes of its argument ---- */
+
+static const char slate_cpp[] =
+    "#define SLATE_PRIVATE_ATTRIBUTE_VARIABLE(T, N) T _##N\n"
+    "#define SLATE_PRIVATE_ATTRIBUTE_FUNCTION(T, N) \\\n"
+    "    WidgetArgsType &N(T A) { _##N = A; return *this; } \\\n"
+    "    WidgetArgsType &N##_Lambda(int F) { _##N = F; return *this; }\n"
+    "#define SLATE_ATTRIBUTE(T, N) SLATE_PRIVATE_ATTRIBUTE_VARIABLE(T, N); SLATE_PRIVATE_ATTRIBUTE_FUNCTION(T, N)\n"
+    "#define SLATE_BEGIN_ARGS(W) struct FArguments : public FBaseArgs { typedef FArguments WidgetArgsType; "
+    "FArguments()\n"
+    "#define SLATE_END_ARGS() };\n"
+    "struct FBaseArgs { typedef FBaseArgs WidgetArgsType;\n"
+    "    SLATE_PRIVATE_ATTRIBUTE_VARIABLE(int, Tip);\n"
+    "    SLATE_PRIVATE_ATTRIBUTE_FUNCTION(int, Tip)\n"
+    "};\n"
+    "struct SBox {\n"
+    "    SLATE_BEGIN_ARGS(SBox) : _Text(1) {}\n"
+    "        SLATE_ATTRIBUTE(int, Text)\n"
+    "    SLATE_END_ARGS()\n"
+    "    void Construct(const FArguments &InArgs);\n"
+    "    int Text;\n"
+    "};\n"
+    "void SBox::Construct(const FArguments &InArgs) { Text = InArgs._Text; int B = InArgs._Tip; }\n"
+    "void Run() {\n"
+    "    SBox::FArguments().Text(1);\n"
+    "    SBox::FArguments().Text_Lambda(2);\n"
+    "    SBox::FArguments().Tip_Lambda(3);\n"
+    "}\n"
+    "extern int _Text;\n";
+
+TEST(rules_names_that_a_macro_makes_belong_to_the_member) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, slate_cpp));
+    ASSERT_STR_EQ(uses(&t, "SBox::FArguments::Text"), "13>14, value 19>14, 21>14, 22>14");
+    ASSERT_STR_EQ(uses(&t, "SBox::Text"), "value 19>17");
+    /* The made name leads to the member. */
+    ASSERT_STR_EQ(targets(&t, "Text_Lambda"), "SBox::FArguments::Text 14");
+    ASSERT_STR_EQ(targets(&t, "SBox::FArguments::_Text"), "SBox::FArguments::Text 14");
+    ASSERT_STR_EQ(targets(&t, "Text_Other"), "");
+    ASSERT_STR_EQ(targets(&t, "_Text"), "_Text 25, SBox::FArguments::Text 14"); /* both have the name */
+    ASSERT_STR_EQ(uses(&t, "_Text"), "13>14, value 19>14, 21>14, 22>14");
+    const char *tip = uses(&t, "Tip_Lambda");
+    ASSERT_NOT_NULL(strstr(tip, "19>"));
+    ASSERT_NOT_NULL(strstr(tip, "23>"));
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- chains ---- */
+
+/* A call outside of functions is where a chain ends, not a caller that is left out. */
+TEST(rules_chains_end_at_variables) {
+    static const char text[] = "int Deep(); int Mid() { return Deep(); }\n"
+                               "static int Value = Mid();\n"
+                               "struct FHost { int Field = Mid(); };\n"
+                               "#define REGISTER(f) static FEntry Entry_##f(&f);\n"
+                               "struct FEntry { FEntry(int (*)()); };\n"
+                               "REGISTER(Mid)\n"
+                               "int Top() { return Value; }\n";
+    tree_t t;
+    cbm_ref_result_t r;
+    ASSERT_TRUE(open_source(&t, text));
+    cbm_ref_query_t query = {.name = "Deep", .limit = 10};
+    ASSERT_TRUE(cbm_refs_chain(t.refs, &query, 4, false, &r));
+    ASSERT_EQ(r.count, 4);
+    ASSERT_STR_EQ(r.hits[0].around->name, "Mid");
+    bool value = false, field = false, plain = false;
+    for (int i = 1; i < r.count; i++) {
+        ASSERT_EQ(r.hits[i].level, 2);
+        ASSERT_EQ(r.hits[i].next, 0);
+        value |= r.hits[i].line == 2 && strcmp(r.hits[i].around->name, "Value") == 0;
+        field |= r.hits[i].line == 3 && strcmp(r.hits[i].around->name, "Field") == 0;
+        plain |= r.hits[i].line == 6;
+    }
+    ASSERT_TRUE(value && field && plain); /* and Top(), which reads the variable, calls nothing */
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- braces ---- */
+
+TEST(rules_names_in_braced_lists) {
+    static const char text[] = "struct FIn { int Z; }; struct FOut { int A; FIn In; FIn Two[2]; };\n"
+                               "template <class T> struct TArray { void Add(const T &); T &operator[](int); };\n"
+                               "struct FOther { int A; int Z; };\n"
+                               "void Take(int, const FOut &); FOut Make(int);\n"
+                               "FOut One = {.A = 1};\n"
+                               "FOut Give() { return {.A = 2}; }\n"
+                               "void Run(TArray<FOut> &L) {\n"
+                               "    FOut V{.A = 3, .In = {.Z = 1}, .Two = {{.Z = 2}, {.Z = 3}}};\n"
+                               "    Take(1, {.A = 4});\n"
+                               "    Take(1, FOut{.A = 5});\n"
+                               "    L.Add({.A = 6});\n"
+                               "    V = {.A = 7};\n"
+                               "    TArray<FOut> M = {{.A = 8}, {.A = 9}};\n"
+                               "    auto F = [](int) -> FOut { return {.A = 10}; };\n"
+                               "}\n";
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, text));
+    ASSERT_STR_EQ(uses(&t, "FOut::A"), "value 5>1, value 6>1, value 8>1, value 9>1, value 10>1, value 11>1, "
+                                       "value 12>1, value 13>1, value 13>1, value 14>1");
+    ASSERT_STR_EQ(uses(&t, "FIn::Z"), "value 8>1, value 8>1, value 8>1");
+    ASSERT_STR_EQ(uses(&t, "FOther::A"), "");
+    ASSERT_STR_EQ(uses(&t, "FOther::Z"), "");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_members_of_types_without_a_name) {
+    static const char text[] = "struct FPath { int Brush; };\n"
+                               "struct FCmd {\n"
+                               "    union { struct { FPath path; int Kind; } fill; struct { int Kind; } stroke; } u;\n"
+                               "    struct { bool bFirst; } Flags[2];\n"
+                               "};\n"
+                               "static struct { int Count; } State;\n"
+                               "void Run(FCmd &C) {\n"
+                               "    C.u.fill.path.Brush = 1;\n"
+                               "    C.u.stroke.Kind = 2;\n"
+                               "    C.Flags[1].bFirst = true;\n"
+                               "    State.Count++;\n"
+                               "}\n";
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, text));
+    ASSERT_STR_EQ(uses(&t, "FPath::Brush"), "value 8>1");
+    ASSERT_STR_EQ(uses(&t, "FCmd::bFirst"), "value 10>4");
+    ASSERT_NOT_NULL(strstr(uses(&t, "Kind"), "value 9>3"));
+    ASSERT_NOT_NULL(strstr(uses(&t, "Count"), "value 11>6"));
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_a_member_in_offsetof) {
+    static const char text[] = "struct FOne { int Size; }; struct FTwo { int Size; };\n"
+                               "#define STRUCT_OFFSET(s, m) __builtin_offsetof(s, m)\n"
+                               "static_assert(STRUCT_OFFSET(FOne, Size) == 0);\n"
+                               "int A = offsetof(FTwo, Size);\n";
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, text));
+    ASSERT_STR_EQ(uses(&t, "FOne::Size"), "value 3>1");
+    ASSERT_STR_EQ(uses(&t, "FTwo::Size"), "value 4>1");
+    close_tree(&t);
+    PASS();
+}
+
+/* "-> FType" behind parameters is no member of anything. */
+TEST(rules_trailing_result_types) {
+    static const char text[] = "namespace UE { struct FJob { int Id; }; }\n"
+                               "auto Make(int) -> UE::FJob;\n"
+                               "template <class T> struct TBox { TBox(T); };\n"
+                               "template <class T> TBox(T *) -> TBox<UE::FJob>;\n"
+                               "void Run() { auto F = [](int A) mutable -> UE::FJob { return {}; }; F(1).Id; }\n"
+                               "template <class T> concept CJob = requires(T A) { { A.Get() } -> UE::FJob; };\n";
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, text));
+    ASSERT_STR_EQ(uses(&t, "UE::FJob"), "type 2>1, type 4>1, type 5>1, type 6>1");
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- code for the header tool ---- */
+
+TEST(rules_specifiers_are_no_names) {
+    static const char text[] =
+        "enum EWhat { Category, EditAnywhere, BlueprintReadOnly };\n"
+        "namespace Tool { int Category; }\n"
+        "UCLASS(Config = Game)\n"
+        "class UThing { GENERATED_BODY()\n"
+        "    UPROPERTY(EditAnywhere, Category = \"A\", ReplicatedUsing = OnRep_Size, meta = (Size = 1))\n"
+        "    int Size;\n"
+        "    UFUNCTION(BlueprintCallable, Category = Tool)\n"
+        "    void OnRep_Size();\n"
+        "};\n";
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, text));
+    ASSERT_STR_EQ(uses(&t, "Category"), "");
+    ASSERT_STR_EQ(uses(&t, "EditAnywhere"), "");
+    ASSERT_STR_EQ(uses(&t, "UThing::Size"), "");
+    ASSERT_STR_EQ(uses(&t, "UThing::OnRep_Size"), "named 5>8");
+    close_tree(&t);
+    PASS();
+}
+
+/* StaticClass() of a class whose name two programs have. */
+TEST(rules_generated_functions_of_two_classes) {
+    static const source_t sources[] = {{"Main.cpp", "#include \"A.h\"\nvoid Run() { UThing::StaticClass(); }\n"},
+                                       {"A.h", "UCLASS()\nclass UThing : public UObject { GENERATED_BODY() };\n"},
+                                       {"B.h", "UCLASS()\nclass UThing : public UObject { GENERATED_BODY() };\n"},
+                                       {"Two.cpp", "#include \"B.h\"\nvoid Go() { UThing::StaticClass(); }\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    cbm_ref_query_t query = {.name = "UThing::StaticClass", .limit = 10};
+    cbm_ref_result_t r;
+    ASSERT_TRUE(cbm_refs_callers(t.refs, &query, &r));
+    ASSERT_EQ(r.target_count, 2);
+    ASSERT_EQ(r.by_certainty[CBM_REF_EXACT], 2);
+    for (int i = 0; i < r.count; i++) { /* each means the class that its file includes */
+        const char *own = strcmp(r.hits[i].path, "Main.cpp") == 0 ? "A.h" : "B.h";
+        ASSERT_STR_EQ(r.targets[r.hits[i].target].symbol.path, own);
+    }
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_bodies_of_fixtures_and_of_the_header_tool) {
+    static const source_t sources[] = {{"Main.cpp", "#include \"Fix.h\"\n"
+                                                    "TEST_CASE_METHOD(FFix, \"a\", \"[b]\") { Setup(1); }\n"
+                                                    "FAdd_Execute() { Result = A; ExecuteContext.Hierarchy = 0; }\n"},
+                                       {"Fix.h",
+                                        "struct FFix { void Setup(int); };\n"
+                                        "struct FBaseContext {}; struct FMyContext : FBaseContext { int Hierarchy; };\n"
+                                        "USTRUCT(meta = (ExecuteContext = \"FMyContext\"))\n"
+                                        "struct FAdd { GENERATED_BODY()\n"
+                                        "    RIGVM_METHOD()\n    void Execute();\n"
+                                        "    int A; int Result; };\n"},
+                                       {"Far.h", "extern int A; extern int Result; void Setup(int);\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 3));
+    ASSERT_STR_EQ(callers(&t, "FFix::Setup"), "2>Fix.h:1");
+    ASSERT_STR_EQ(uses(&t, "FAdd::Result"), "value 3>Fix.h:7");
+    ASSERT_STR_EQ(uses(&t, "FAdd::A"), "value 3>Fix.h:7");
+    ASSERT_STR_EQ(uses(&t, "FMyContext::Hierarchy"), "value 3>Fix.h:2");
+    close_tree(&t);
+    PASS();
+}
+
+/* What includes stand for that the index has no file for. */
+TEST(rules_generated_and_platform_headers) {
+    static const source_t sources[] = {
+        {"Main.cpp", "#include \"HAL/Thing.h\"\n#include \"Main.generated.h\"\nFWindowsThing T; int A = CPF_Edit;\n"},
+        {"HAL/Thing.h", "#include COMPILED_PLATFORM_HEADER(Thing.h)\n"},
+        {"Windows/WindowsThing.h", "struct FWindowsThing {};\n"},
+        {"Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectMacros.h", "enum { CPF_Edit = 1 };\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    ASSERT_STR_EQ(uses(&t, "FWindowsThing"), "type 3>Windows/WindowsThing.h:1");
+    ASSERT_STR_EQ(uses(&t, "CPF_Edit"), "value 3>Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectMacros.h:1");
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- operators that only seem to be called ---- */
+
+TEST(rules_templates_that_take_everything) {
+    static const char text[] =
+        "template <class A, class B> bool operator==(const A &L, const B &R) { return L.IsSame(R); }\n"
+        "namespace Filter { struct FNode {}; template <class A, class B> int operator&&(A, B); }\n"
+        "enum class EKind { One }; struct FName { bool IsSame(const FName &) const; }; struct FPlain { int V; };\n"
+        "template <class T> constexpr bool TIsPod_V = false;\n"
+        "template <> constexpr bool TIsPod_V<const FName> = true;\n"
+        "bool Run(EKind K, FName N, FPlain P, FPlain *Q, Filter::FNode F) {\n"
+        "    bool A = K == EKind::One;\n"
+        "    bool B = N == N;\n"
+        "    bool C = Q && P;\n"
+        "    int D = F && F;\n"
+        "    return TIsPod_V<FName>;\n"
+        "}\n";
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, text));
+    ASSERT_STR_EQ(callers(&t, "operator=="), "8>1");
+    ASSERT_STR_EQ(callers(&t, "Filter::operator&&"), "10>2");
+    close_tree(&t);
+    PASS();
+}
+
 SUITE(refs_rules) {
     RUN_TEST(rules_every_line_with_the_name_is_in_the_answer);
     RUN_TEST(rules_what_is_declared_still_counts);
@@ -1334,4 +1817,25 @@ SUITE(refs_rules) {
     RUN_TEST(rules_classes_inside_functions);
     RUN_TEST(rules_consteval_and_macros_in_a_circle);
     RUN_TEST(rules_chains_leave_out_what_only_shares_the_name);
+    RUN_TEST(rules_only_what_is_visible_is_meant);
+    RUN_TEST(rules_a_forward_declaration_makes_visible);
+    RUN_TEST(rules_what_may_be_visible_is_likely);
+    RUN_TEST(rules_words_of_the_compiler);
+    RUN_TEST(rules_an_include_that_fits_two_libraries);
+    RUN_TEST(rules_using_directives_of_a_header);
+    RUN_TEST(rules_an_argument_means_what_the_macro_makes_of_it);
+    RUN_TEST(rules_an_argument_that_only_becomes_a_string);
+    RUN_TEST(rules_other_meanings_are_told_apart);
+    RUN_TEST(rules_a_visible_macro_beats_one_from_elsewhere);
+    RUN_TEST(rules_names_that_a_macro_makes_belong_to_the_member);
+    RUN_TEST(rules_chains_end_at_variables);
+    RUN_TEST(rules_names_in_braced_lists);
+    RUN_TEST(rules_members_of_types_without_a_name);
+    RUN_TEST(rules_a_member_in_offsetof);
+    RUN_TEST(rules_trailing_result_types);
+    RUN_TEST(rules_specifiers_are_no_names);
+    RUN_TEST(rules_generated_functions_of_two_classes);
+    RUN_TEST(rules_bodies_of_fixtures_and_of_the_header_tool);
+    RUN_TEST(rules_generated_and_platform_headers);
+    RUN_TEST(rules_templates_that_take_everything);
 }

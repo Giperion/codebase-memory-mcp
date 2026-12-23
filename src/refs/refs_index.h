@@ -49,7 +49,8 @@ enum : uint8_t {
     FILE_OTHER_PLATFORM = 2, // see cbm_refs_platform_folders
     FILE_CPP = 4,            // in the language that this resolver knows, and with tokens
     FILE_DIALECT = 8,        // see cbm_refs_dialect_tails
-    FILE_ASIDE = 16          // see cbm_refs_aside_folders
+    FILE_ASIDE = 16,         // see cbm_refs_aside_folders
+    FILE_THIRD_PARTY = 32    // CBM_FILEF_THIRD_PARTY: here it is quick to read for all files in any order
 };
 
 struct RefIndex {

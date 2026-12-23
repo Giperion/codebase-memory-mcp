@@ -88,6 +88,12 @@ void Engine::finish(Target &t) {
         return;
     }
     for (uint32_t s : t.symbols) {
+        if (ix.decls[s].flags & CBM_SYMF_VIA_MACRO || ix.decls[s].kind == CBM_SYM_FIELD) {
+            std::vector<uint32_t> more = r.made_names(s);
+            t.made_names.insert(t.made_names.end(), more.begin(), more.end());
+        }
+    }
+    for (uint32_t s : t.symbols) {
         if (!is_function_kind(ix.decls[s].kind)) {
             continue;
         }
@@ -298,6 +304,48 @@ void Engine::find_friends(std::vector<uint32_t> &classes, uint32_t name, const F
     std::erase_if(classes, [&](uint32_t cls) { return found.count(cls) != 0; });
 }
 
+// "OnClicked_Lambda" is made of the member OnClicked, whose name is a part of it. `whole_words`: only parts between
+// "_", and only of members that a macro declares.
+void Engine::find_made(const std::string &scope, uint32_t name, const Filter &filter, bool whole_words,
+                       std::vector<Target> &out) {
+    enum : size_t { SHORTEST = 2, LONGEST = 100, STEP = 8 };
+    std::string_view text = ix.name(name);
+    std::vector<uint32_t> members;
+    for (size_t from = 0; from < text.size() && text.size() <= LONGEST; from++) {
+        for (size_t len = SHORTEST; from + len <= text.size(); len++) {
+            bool word = (!from || text[from - 1] == '_') && (from + len == text.size() || text[from + len] == '_');
+            bool counts = len < text.size() && (word || !whole_words);
+            uint32_t part = counts ? ix.find_name(text.substr(from, len)) : uint32_t(NONE);
+            if (!(ix.kinds_of(part) & (1u << CBM_SYM_FIELD | 1u << CBM_SYM_METHOD))) {
+                continue;
+            }
+            for (uint32_t s : ix.symbols_named(part)) {
+                const ni_decl_t &d = ix.decls[s];
+                bool there =
+                    scope.empty() || ix.scope_text(d.scope) == scope || ix.scope_text(d.scope).ends_with("::" + scope);
+                if (d.parent != NONE && ((d.flags & CBM_SYMF_VIA_MACRO) || (d.kind == CBM_SYM_FIELD && !whole_words)) &&
+                    is_class_kind(ix.decls[d.parent].kind) && filter.takes(d) && there &&
+                    (ix.file_marks[d.file] & FILE_CPP)) {
+                    members.push_back(s);
+                }
+            }
+        }
+    }
+    std::vector<char> fits(members.size());
+    parallel(members.size(), STEP, [&](size_t from, size_t to, int thread) {
+        for (size_t i = from; i < to; i++) {
+            std::vector<uint32_t> made = resolver(thread).made_names(members[i]);
+            fits[i] = std::find(made.begin(), made.end(), name) != made.end();
+        }
+    });
+    std::unordered_set<uint32_t> known;
+    for (size_t i = 0; i < members.size(); i++) {
+        if (fits[i] && known.insert(same_symbol(members[i])).second) {
+            out.push_back(target_of(members[i]));
+        }
+    }
+}
+
 // What only the header tool declares: AActor::StaticClass, IFoo::Execute_Bar, AFoo::ServerFoo_Implementation.
 void Engine::find_generated(const std::string &scope, std::string_view name, std::vector<Target> &out) {
     bool of_class = name == cbm_refs_names.static_class || name == cbm_refs_names.static_struct;
@@ -329,8 +377,7 @@ void Engine::find_generated(const std::string &scope, std::string_view name, std
     }
 }
 
-std::vector<Target> Engine::find(const char *text, uint32_t kinds, uint32_t first_file, uint32_t end_file) {
-    const Filter filter = {kinds, first_file, end_file};
+std::vector<Target> Engine::find(const char *text, const Filter &filter) {
     const AskedName asked(text);
     uint32_t name = ix.find_name(asked.last);
     std::vector<Target> out;
@@ -340,6 +387,9 @@ std::vector<Target> Engine::find(const char *text, uint32_t kinds, uint32_t firs
         for (Target &t : out) {
             finish(t);
         }
+    }
+    if (asked.scope.empty() && name != NONE && !filter.line) { // another thing may have the name, too
+        find_made(asked.scope, name, filter, !out.empty(), out);
     }
     if (!asked.scope.empty()) {
         std::vector<uint32_t> without = find_inherited(asked.scope, name, filter, out);
@@ -353,6 +403,9 @@ std::vector<Target> Engine::find(const char *text, uint32_t kinds, uint32_t firs
                           });
         if (out.empty()) {
             find_generated(asked.scope, asked.last, out);
+        }
+        if (out.empty() && name != NONE) {
+            find_made(asked.scope, name, filter, false, out);
         }
         // A class of the same name in a tool or in foreign code comes last.
         std::stable_partition(out.begin(), out.end(), [&](const Target &t) {

@@ -574,6 +574,9 @@ static const char *run(stage_t *s, bool reuse) {
         if (r->too_much) {
             return "too much has changed";
         }
+        if (opts->on_new) {
+            opts->on_new(opts->on_new_context);
+        }
         if (!cbm_name_builder_finish_in_memory(s->builder, opts->index_path, s->file_version, changed)) {
             return "out of memory";
         }

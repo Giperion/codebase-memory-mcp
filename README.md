@@ -64,13 +64,14 @@ third-party code follow. The names also come from Objective-C (`.m`, `.mm`) and 
 ### find_references
 
 ```
-target: "UWorld::GetTimerManager method Engine/Source/Runtime/Engine/Private/World.cpp:8177 (2 declarations)"
+target: "UWorld::GetTimerManager method Engine/Source/Runtime/Engine/Private/World.cpp:8177"
 relation: callers
-total: 264
-exact: 262
-unresolved: 2
-why_unresolved: "2: the class has no such member"
-shown: "1-100 of 262"
+total: 359
+exact: 359
+unresolved: 0
+declarations: 2
+not_it: "276 places: other symbols"
+shown: "1-100 of 359"
 next_offset: 100
 [exact]
 Engine/Plugins/AI/VersePerception/Source/VersePerception/Private/SightProxyRegistry.cpp
@@ -80,19 +81,48 @@ Engine/Plugins/AI/VersePerception/Source/VersePerception/Private/SightProxyRegis
 
 | Option | Meaning |
 |---|---|
-| `name` | `UWorld::Tick`, `Tick`, `::Tick` (only at file level) or `World.cpp:8177`: the symbol at this line, else the one around it. If several symbols have the name, see below. An operator is asked for with its class, `FGuid::operator==`, or with a type of its parameters: `FArchive::operator<<(FName)`. |
+| `name` | `UWorld::Tick`, `Tick`, `::Tick` (only at file level) or `World.cpp:8177`: the symbol at this line, else the one around it; of several on the line the one that has the others in it, a namespace only if it is alone there (`same_line` names them). If several symbols have the name, see below. An operator is asked for with its class, `FGuid::operator==`, or with a type of its parameters: `FArchive::operator<<(FName)`. |
 | `relation` | `uses` (default): all places. `writes`: only those that assign the field or variable. `callers`: only calls. `callees`: what a function calls. `overrides`: functions of derived classes that override it, that is, what may run behind a virtual call. `overridden`: those of base classes. |
 | `depth` | 1 to 3 levels of `callers` or `callees`. |
-| `kind`, `path` | only symbols of this kind; only places below this folder |
+| `kind`, `path` | only symbols of this kind; only places below this folder or in this file |
 | `code` | adds the line of code |
-| `unresolved` | lists the places whose meaning is not certain, with the reason. Otherwise they are only counted. |
+| `unresolved` | lists the places whose meaning is not known, with the reason; also those of a name that nothing declares. Otherwise they are only counted. |
 | `limit`, `offset` | 100 places at a time |
 
-**Several symbols with one name.** The places of all of them are counted. If 90 % mean one symbol, or half of them the one
-at file level, that one is answered, and `same_name` names the largest others with their numbers. Else nothing is
-answered: `ambiguous` and `places` give the totals, `candidates` the largest symbols, at most ten, and `others` the rest as
-a sum. The clock plays no part in that, and the following pages (`offset`) keep to the symbol of the first one. If C# or
-Rust has the name, too, `csharp_rust` says where; `trace_path` and `get_code_snippet` do the same the other way round.
+**What the numbers mean.** `total` is the sum of four, which are also the sections of the list:
+
+- `exact`: the place means this symbol.
+- `through_base`: a virtual call that names the function of a base class and may arrive in the one asked for.
+- `likely`: there were several candidates and the nearest was taken, or the header is not seen from there. In the lists of
+  `callees` and of chains such a line starts with `~`.
+- `unresolved`: it may mean the symbol or not; `why_unresolved` says why that is not known.
+
+What is not in `total`: `declarations` of the symbol itself, `only_as_text` (a macro only makes a string of the name), and
+`not_it`: places that mean other symbols of the name, words in `UPROPERTY(...)` and other annotations, local names
+(variables, parameters), or members that a macro or the header tool makes and the index has no symbol for, each with its
+number.
+
+A macro can make several names of one: `SLATE_ATTRIBUTE(FText, Text)` declares `_Text` and `Text_Lambda`, too. The places of
+all of them are places of `Text`; if one of the others was asked for, `asked_for` says so.
+
+**Several symbols with one name.** The places of all of them are counted, but only those that are certain decide: a place
+that is `likely` has no vote. If 90 % of them mean one symbol, or half of them the one at file level, and the others have
+not more likely places than that one has certain ones, it is answered, and `same_name` names the largest others with their
+numbers. Else nothing is answered: `ambiguous`, `places`, `likely` and `unresolved` give the totals, `not_counted` the
+places that belong to no symbol (local names, members that macros make), `candidates` the largest symbols, at most ten,
+each with its `places` and those that are only `likely`, and `others` the rest as a sum. `unresolved=true` then adds the
+unresolved places (`unresolved_places` in JSON). Several can even have the same full name: `file:line` tells them apart, or
+`path=<folder>`, with which only places in this folder count. The clock plays no part in the choice, and the following
+pages (`offset`) keep to the symbol of the first one. If C# or Rust has the name, too, `csharp_rust` says where;
+`trace_path` and `get_code_snippet` do the same the other way round.
+
+A name that every file defines for itself (`LOCTEXT_NAMESPACE`, 12,744 times) has no answer for all of them: the answer
+says so, and `path=<file>` asks for the one of a file.
+
+**Names without a declaration.** `ENGINE_API` is declared nowhere: the build defines it. Other names a macro puts together
+from pieces. Then `undeclared` says how often and in how many files the name is written, and `unresolved=true` lists the
+places. Only a name that is written nowhere "is not in the index". If the name is declared, but in another scope or as
+something else, the answer names these declarations.
 
 Classes inside of a function are in the index, with their members, as `Function::FLocal`; enumerations, aliases and
 classes without a name in there are not. A pure word of the language (`nullptr`, `bool`) that some library defines as a
@@ -105,11 +135,9 @@ gets no answer, also one that still waits for its turn. When the client closes t
 within a second are dropped, and the server ends within a few seconds. Questions about operators are the slow ones,
 1 to 7 seconds in the whole engine, because the sign has to be looked at in every file.
 
-`224,230(write),241x2`: the lines in one function; line 230 writes the value, line 241 has two places. Places are `exact` or `through a base class` (a virtual call that names the function of a base class and may arrive in the
-one asked for). `~` in front of a line: there were several candidates and the nearest was taken;
-`of_these_only_likely` counts them. An answer always says how
-many places there are, what was cut off and what it may lack (`incomplete`). Never visible: Blueprints and other assets,
-calls by name through reflection, code that the build generates.
+`224,230(write),241x2`: the lines in one function; line 230 writes the value, line 241 has two places. An answer always
+says how many places there are, what was cut off and what it may lack (`incomplete`). Never visible: Blueprints and other
+assets, calls by name through reflection, code that the build generates.
 
 ### Changed files
 
@@ -123,8 +151,9 @@ before. If the index cannot be brought up to date, the answer says so (`outdated
   whole file would have to be: 1.1 to 1.4 GB for Unreal Engine. It is written when more than 1/64 of the sources (in bytes,
   an edited file counts every time) has changed since, and by `index_repository`. Until then every server and every call of
   the command line scans the files that differ again, which takes a few hundredths of a second, and puts the index
-  together, about half a second. A server with changes needs about 2 GB more memory for that in the whole engine, 3.5 GB in
-  all, and 5.6 GB for a moment. `config set auto_update false` turns updates off; then only `index_repository` updates.
+  together, about half a second. Only what changes with an edit is kept in memory, 0.8 GB for the whole engine; tokens and lines of
+  unchanged files are read from the file. A server without changes takes 1 to 1.5 GB, with changes 1.8 to 2.6 GB, and
+  2.8 GB for a moment. `config set auto_update false` turns updates off; then only `index_repository` updates.
 - A file or folder that cannot be read, for example because another program keeps it for itself, stays in the index as it
   was. Every answer names it under `outdated`, and every question tries again.
 - Several servers can work on one project, each with its own version in memory. If one of them, or `index_repository` with

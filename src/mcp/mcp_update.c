@@ -117,11 +117,11 @@ static void format_now(char *text, size_t cap) {
 /* Whoever writes the index waits for others who do, and lists the files after that: so an index that another process
  * publishes after ours is newer. An update in memory waits for nobody, and what comes to the disk while it runs may be
  * older or newer: then the next question compares again. */
-static void run_update(watched_t *w, const atomic_int *cancelled) {
+static void run_update(watched_t *w, const atomic_int *cancelled, struct cbm_name_cache *cache) {
     bool written = false;
     format_now(w->started, sizeof(w->started));
     note_files(w);
-    w->result = cbm_mcp_run_names_stage(w->project, cancelled, &written);
+    w->result = cbm_mcp_run_names_stage(w->project, cancelled, cache, &written);
     if (written) {
         char path[CBM_SZ_4K];
         if (!cbm_mcp_result_is_error(w->result) && cbm_name_project_index_path(w->project, path, sizeof(path))) {
@@ -249,7 +249,7 @@ static void look(watched_t *w) {
 
 static void *update_thread(void *item) {
     watched_t *w = item;
-    run_update(w, &w->stop);
+    run_update(w, &w->stop, NULL);
     atomic_store(&w->done, 1);
     return NULL;
 }
@@ -295,7 +295,8 @@ static const char *tell_unread(watched_t *w) {
     return w->told;
 }
 
-const char *cbm_index_update(cbm_index_updates_t *u, const char *project, const atomic_int *cancelled) {
+const char *cbm_index_update(cbm_index_updates_t *u, const char *project, const atomic_int *cancelled,
+                             struct cbm_name_cache *cache) {
     watched_t *w = watch(u, project, NULL);
     if (!w) {
         return NULL; /* no index: the tool says so itself */
@@ -308,7 +309,7 @@ const char *cbm_index_update(cbm_index_updates_t *u, const char *project, const 
     }
     if (w->pending & CBM_CHANGED_SYMBOLS) {
         w->pending &= ~(unsigned)CBM_CHANGED_SYMBOLS; /* a change from now on counts for the next time */
-        run_update(w, cancelled);
+        run_update(w, cancelled, cache);
         take_result(w);
     }
     free(w->told);

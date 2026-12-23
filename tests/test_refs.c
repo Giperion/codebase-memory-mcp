@@ -441,7 +441,7 @@ TEST(refs_an_update_gives_the_file_of_a_fresh_index) {
         } else if (step == 1) {
             put(&t, "Late.h", "#include \"World.h\"\nvoid BrandNew(APawn *P);\n");
         } else if (step == 2) {
-            put(&t, "Use.cpp", "#include \"World.h\"\nvoid Renamed(AActor *A) { A->Tick(3); BrandNew(0); }\n");
+            put(&t, "Use.cpp", "#include \"Late.h\"\nvoid Renamed(AActor *A) { A->Tick(3); BrandNew(0); }\n");
         } else {
             ASSERT_EQ(remove(source), 0);
         }

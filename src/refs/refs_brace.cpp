@@ -70,6 +70,34 @@ uint32_t Resolver::bracket_around(const View &v, uint32_t i, uint32_t &commas) {
     return open;
 }
 
+// "FType Name(1);" and ": Name(1)": the variable or field at i comes into being there.
+bool Resolver::is_declared_here(const View &v, uint32_t i) {
+    if (v.t != body->view.t) {
+        return true; // nobody knows
+    }
+    Local *l = find_local(v.name(i), i);
+    return l ? l->at == i
+             : body->symbol != NONE && (ix.decls[body->symbol].name_token == body->origin[i] ||
+                                        initializes(body->file, body->origin[i], body->symbol));
+}
+
+// Of an object like TFunction<void(FType)>, if it is called.
+Type Resolver::function_parameter(const Type &wrapper, uint32_t index) {
+    const Type f = wrapper.kind == T_CLASS && wrapper.arg_count ? wrapper.args[0] : wrapper;
+    if (f.kind != T_FUNCTION || f.symbol == NONE || f.name == NONE || too_deep(MOST_DEPTH)) {
+        return nothing(WHY_NO_RESULT);
+    }
+    View v = file_view(f.symbol);
+    Context c;
+    c.file = f.symbol;
+    c.scope = enclosing_scope(f.symbol, f.name);
+    uint32_t i = argument_at(v, f.name, int(index)), close = skip_group(v, f.name), next;
+    depth++;
+    Type t = i < close ? parse_type(v, i, close, c, next) : nothing(WHY_NO_RESULT);
+    depth--;
+    return t;
+}
+
 // Of parameter `index` of the function whose call opens at `open`.
 Type Resolver::parameter_type(const View &v, uint32_t open, uint32_t index, const Context &c) {
     uint32_t name = open ? open - 1 : 0, next;
@@ -91,11 +119,17 @@ Type Resolver::parameter_type(const View &v, uint32_t open, uint32_t index, cons
         if (t.kind != T_CLASS) {
             return nothing(t.kind == T_PARAM ? WHY_DEPENDENT : t.why ? t.why : WHY_TYPE_UNKNOWN);
         }
-        if (find_member(t, v.name(name), WANT_FUNCTION, c.file, f) && !f.made) {
-            chosen = choose_overload(f, v, open, c, nullptr);
+        if (find_member(t, v.name(name), WANT_FUNCTION, c.file, f)) {
+            chosen = f.made ? chosen : choose_overload(f, v, open, c, nullptr);
+        } else if (Found field; find_member(t, v.name(name), WANT_VALUE, c.file, field) && !field.made) {
+            uint32_t s = choose(field.group, WANT_VALUE, c.file);
+            return s == NONE ? nothing(WHY_NO_RESULT) : function_parameter(value_type(s, &field.owner), index);
         }
     } else if (Type value = postfix(v, name, name + 1, c, next);
                body->symbol != NONE && is_object(value) && next == name + 1 && before != TK_SCOPE) {
+        if (!is_declared_here(v, name)) {
+            return function_parameter(value, index);
+        }
         cls = value; // "FType Name({...})", "Field({...})"
     } else {
         Use use = resolve_in(*body, v, name);
@@ -176,34 +210,26 @@ Type Resolver::returned_type(const View &v, uint32_t i, const Context &c) {
     return result_type(body->symbol, c.self.kind == T_CLASS ? &c.self : nullptr);
 }
 
-// Of value `index` in the braces of a type.
-Type Resolver::element_at(const Type &t, uint32_t index) {
-    if (t.pointers || (t.kind == T_CLASS && t.arg_count && shared.array_classes.count(ix.decls[t.symbol].name))) {
-        return element(t);
-    }
-    if (t.kind != T_CLASS) {
-        return t.kind == T_UNKNOWN ? t : nothing(WHY_EXPRESSION);
-    }
-    if (t.arg_count == 1 && ix.decls[t.symbol].name == n_initializer_list) {
-        return t.args[0];
-    }
-    uint32_t cls = real_class(t.symbol);
-    const ni_decl_t &d = ix.decls[cls];
-    const ni_file_t &f = ix.files[d.file];
-    if (!bases(cls).empty() || !group(d.inner, d.name).empty()) { // not simply its fields in their order
-        return nothing(WHY_EXPRESSION);
-    }
-    for (uint32_t s = cls + 1; s < f.first + f.count && ix.decls[s].decl_token < d.end_token; s++) {
-        const ni_decl_t &field = ix.decls[s];
-        if (field.parent == cls && field.kind == CBM_SYM_FIELD && !(field.flags & CBM_SYMF_STATIC) && index-- == 0) {
-            return value_type(s, &t);
-        }
-    }
-    return nothing(WHY_NO_MEMBER);
-}
-
 // The type that the braced list at `open` makes.
 Type Resolver::braced_type(const View &v, uint32_t open, const Context &c) {
+    if (!body || v.t != body->view.t || &c != &body->context) {
+        return braced_type_uncached(v, open, c);
+    }
+    if (auto it = body->lists.find(open); it != body->lists.end()) { // each row of a table asks for the type of it
+        return it->second;
+    }
+    bool before = limited;
+    limited = false;
+    Type t = braced_type_uncached(v, open, c);
+    if (is_kept(v, c)) {
+        body->lists[open] = t;
+        learnt++;
+    }
+    limited |= before;
+    return t;
+}
+
+Type Resolver::braced_type_uncached(const View &v, uint32_t open, const Context &c) {
     if (!open || !v.match || !body || too_deep(MOST_DEPTH)) {
         return nothing(WHY_EXPRESSION);
     }
@@ -222,7 +248,7 @@ Type Resolver::braced_type(const View &v, uint32_t open, const Context &c) {
         if (around == NONE || v.t[around] == '[') {
             return nothing(WHY_EXPRESSION);
         }
-        return v.t[around] == '{' ? element_at(braced_type(v, around, c), commas)
+        return v.t[around] == '{' ? type_in_list(v, around, braced_type(v, around, c), open, commas, c)
                                   : parameter_type(v, around, commas, c);
     }
     if (v.t[i] == K_RETURN) {
@@ -248,6 +274,14 @@ Type Resolver::braced_type(const View &v, uint32_t open, const Context &c) {
     if (!v.is_name(i)) {
         return v.t[i] == '>' || assigned ? type_before(v, end, c, nullptr) : nothing(WHY_EXPRESSION);
     }
+    if (!assigned && v.t == body->view.t && initializes(body->file, body->origin[i], body->symbol)) { // : Field{1}
+        Found f;
+        Type self = own_class(c);
+        if (self.symbol != NONE && find_member(self, v.name(i), WANT_VALUE, c.file, f)) {
+            uint32_t s = f.made ? uint32_t(NONE) : choose(f.group, WANT_VALUE, c.file);
+            return s == NONE ? nothing(WHY_NO_RESULT) : value_type(s, &f.owner);
+        }
+    }
     if (i > 1 && v.t[i - 1] == '.' && (v.t[i - 2] == '{' || v.t[i - 2] == ',')) { // {.Inner = {.X = 1}}
         Type t = braced_member(v, i, c);
         return t;
@@ -256,7 +290,10 @@ Type Resolver::braced_type(const View &v, uint32_t open, const Context &c) {
         body->origin[i] == ix.decls[body->symbol].name_token) {
         return value_type(body->symbol, c.self.kind == T_CLASS ? &c.self : nullptr);
     }
-    uint32_t place = place_in_body(v, i);
+    uint32_t first = assigned ? expression_start(v, end - 1) : uint32_t(NONE), place = place_in_body(v, i);
+    if (first != NONE && first && v.t[first - 1] == '*' && (first < 2 || !ends_operand(v, first - 2))) { // *x = {1}
+        return dereferenced(type_before(v, end, c, nullptr));
+    }
     for (Local &l : body->locals) {
         if (l.at == place && l.name == v.name(i)) {
             return local_type(l);

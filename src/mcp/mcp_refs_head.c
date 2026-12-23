@@ -182,7 +182,10 @@ void cbm_refs_add_totals(ask_t *a, const cbm_ref_result_t *answer) {
     }
     if (answer->unlikely) {
         snprintf(text, sizeof(text),
-                 "%llu unresolved places that cannot mean it: the number of arguments does not fit, or no call follows",
+                 a->writes
+                     ? "%llu unresolved places that write nothing: calls, comparisons and other reads"
+                     : "%llu unresolved places that cannot mean it: the number of arguments does not fit, or no call "
+                       "follows",
                  answer->unlikely);
         cbm_refs_add_text(a, "not_counted", text);
     }

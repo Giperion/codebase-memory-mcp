@@ -106,6 +106,7 @@ struct Answer {
     uint64_t changed = 0;         // places in files that have changed since they were indexed
     uint64_t unknown_aliases = 0; // that may be other names of the class
     uint64_t unknown_created = 0; // places that call the method for an object of an unknown class: "SNew(T)"
+    uint64_t unknown_lists = 0;   // braced lists of unknown type, which may give the field its value by position
     // Of the places that do not write the value, if only those that do were asked for: see Access.
     uint64_t inside = 0, handed = 0;
     bool aliases_left = false; // those of third-party classes were not looked for: too many classes
@@ -117,6 +118,11 @@ struct Answer {
 
 cbm_ref_use_t use_of(const Use &use);
 std::string_view without_tail(std::string_view name);
+
+// The tokens where lists open that can give values by their position: "{1, 2}" with at least so many values, and '('
+// behind one of these names, by their number in the file; none if it is empty.
+void find_lists(const uint16_t *tokens, uint32_t count, uint32_t least, const std::vector<bool> &names,
+                std::vector<uint32_t> &out);
 
 class Engine {
   public:
@@ -142,8 +148,10 @@ class Engine {
     bool was_crowded() const { // since then
         return crowded;
     }
-    // Functions below that override it, each with its class; and those above. False if a limit was hit.
-    bool overriders(const Target &t, std::vector<std::pair<uint32_t, uint32_t>> &out, const Limits &limits);
+    // Functions below that override it, each with its class; and those above. False if a limit was hit. `unknown`:
+    // classes that may be missing, because they have such a function and a base class that is not in the index.
+    bool overriders(const Target &t, std::vector<std::pair<uint32_t, uint32_t>> &out, const Limits &limits,
+                    std::vector<uint32_t> &unknown);
     bool overridden(const Target &t, std::vector<std::pair<uint32_t, uint32_t>> &out);
     // A number that all declarations of the same symbol share.
     uint32_t same_symbol(uint32_t symbol);
@@ -152,6 +160,9 @@ class Engine {
     // The same without what only shares its name: static functions of other files, overloads in headers that the file
     // `from` does not include (NONE: any may be meant).
     Target near_target(uint32_t symbol, uint32_t from);
+
+    // Can the target get its value by position, as in "T{1, 2}"? `values`: a list needs so many for that.
+    bool fills_by_position(const Target &t, uint32_t &values);
 
     // Does the place change the value that is named there? See cbm_ref_hit_t.written.
     bool is_written(const Place &p, int thread = 0);
@@ -171,6 +182,7 @@ class Engine {
     uint64_t parameter_key(uint32_t symbol);
     void join_types(const std::vector<uint32_t> &all, std::vector<uint32_t> &first);
     void join_values(const std::vector<uint32_t> &all, std::vector<uint32_t> &first);
+    struct Asked;                                 // the targets of a question, by scope
     typedef std::pair<uint32_t, uint32_t> Member; // scope of a class and name of a field, or Super
     struct Worker {                               // of one thread at a time
         std::unique_ptr<Resolver> resolver;
@@ -194,7 +206,6 @@ class Engine {
     void forget(); // all facts, to give the memory back
     // To be asked before each place: is the time up, or the memory? Then the part of the answer says so.
     bool is_over(const Limits &limits, Worker &w, Answer &part);
-    struct Asked; // the targets of a question, by scope
     void look_at_file(uint32_t file, const Asked &asked, const Limits &limits, Worker &w, Answer &out);
     enum NameOf { OF_TARGET, OF_WRAPPER /* or of the class */, MADE_OF_TARGET };
     void look_at_name(uint32_t file, uint32_t token, NameOf what, const Asked &asked, const Limits &limits, Worker &w,
@@ -208,6 +219,9 @@ class Engine {
     void look_again(const std::function<void(uint32_t, const std::vector<uint32_t> &, int)> &look_at,
                     std::vector<Answer> &parts);
     void look_at_members(const Asked &asked, const Limits &limits, bool any_overload, std::vector<Answer> &parts);
+    void look_at_lists(const Asked &asked, const Limits &limits, bool any_overload, std::vector<Answer> &parts);
+    void look_at_lists_of(uint32_t file, const std::vector<uint32_t> &classes, const std::vector<uint32_t> &names,
+                          uint32_t least, const Asked &asked, const Limits &limits, Worker &w, Answer &out);
     // Does the file name one of these classes or an alias of it, or include it? Else it is unlikely that it uses one.
     bool knows(uint32_t file, const std::vector<uint32_t> &classes, const std::vector<uint32_t> &names, Resolver &r);
     void add_generated(const std::vector<Target> &targets, const Limits &limits, Answer &all) const;

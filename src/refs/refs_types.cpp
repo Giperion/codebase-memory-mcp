@@ -102,6 +102,9 @@ void Resolver::unblock() {
         case FACT_SPECIAL:
             special_arguments(b.symbol, own);
             break;
+        case FACT_LAYOUT:
+            layout(b.symbol);
+            break;
         }
         if (blocked.kind == b.kind && blocked.symbol == b.symbol) { // too much by itself
             break;
@@ -596,7 +599,9 @@ bool Resolver::is_self_alias(uint32_t symbol) const {
 }
 
 // The file has only "class FName;", or a specialization, and no #include of its own leads to `best`. If all files that
-// include it see one definition, that is the one. Else the definition that the most files see, but that is a guess.
+// include it see one definition, or half of them and the others none, that is the one. Else it is a guess: the
+// definition that more of these files see, then the nearest one, as in two copies of a project. But one that hardly
+// anybody sees is no rival for a famous class.
 uint32_t Resolver::choose_unseen(Range g, uint32_t want, uint32_t file, uint32_t best, bool &guess) {
     std::vector<uint32_t> all, around;
     uint32_t special = NONE;
@@ -622,11 +627,11 @@ uint32_t Resolver::choose_unseen(Range g, uint32_t want, uint32_t file, uint32_t
     }
     auto is_switched_off = [&](uint32_t s) { return reach_of(ix.decls[s].file).has(file); };
     // An #include in a branch that does not count is no proof. To look at each of a thousand files takes too long.
+    enum { SOME = 8 };
+    Range above = shared.included_by(file);
+    above.last = above.first + std::min<size_t>(above.size(), SOME);
     auto is_seen_around = [&](uint32_t s) {
-        enum { SOME = 8 };
         uint32_t there = ix.decls[s].file;
-        Range above = shared.included_by(file);
-        above.last = above.first + std::min<size_t>(above.size(), SOME);
         const Reach &reach = reach_of(there);
         return !reach.has(file) && is_around(file, there) && std::all_of(above.begin(), above.end(), [&](uint32_t f) {
             return sees(f, there) || (above.size() == 1 && !reach.has(f)); // a file further up the chain has it
@@ -642,20 +647,31 @@ uint32_t Resolver::choose_unseen(Range g, uint32_t want, uint32_t file, uint32_t
     }
     const std::vector<uint32_t> &some = around.empty() ? all : around;
     bool own_library = shared.is_foreign(file);
+    enum { FAR_MORE = 8 };
+    uint32_t most = 0;
+    for (uint32_t s : some) {
+        most = std::max(most, reach_of(ix.decls[s].file).count);
+    }
+    auto votes_for = [&](uint32_t s) {
+        return std::count_if(above.begin(), above.end(), [&](uint32_t f) { return sees(f, ix.decls[s].file); });
+    };
     auto rank = [&](uint32_t s) {
-        uint32_t there = ix.decls[s].file;
+        uint32_t there = ix.decls[s].file, count = reach_of(there).count;
         bool foreign = shared.is_foreign(there) && !own_library;
         bool aside = (ix.file_marks[there] & FILE_ASIDE) && !(ix.file_marks[file] & FILE_ASIDE);
-        return std::tuple(!foreign, !aside, own_library && is_switched_off(s), reach_of(there).count);
+        return std::tuple(!foreign, !aside, own_library && is_switched_off(s), votes_for(s), count >= most / FAR_MORE,
+                          common_folders(ix.path(there), ix.path(file)), count);
     };
     uint32_t found = some[0];
     for (uint32_t s : some) {
         found = rank(s) > rank(found) ? s : found;
     }
+    bool only_one = size_t(votes_for(found)) * 2 >= above.size() && !above.empty() &&
+                    std::all_of(some.begin(), some.end(), [&](uint32_t s) { return s == found || !votes_for(s); });
     enum { ONE_LIBRARY = 5 };
     uint32_t there = ix.decls[found].file;
-    guess =
-        some.size() > 1 || (shared.is_foreign(there) && common_folders(ix.path(there), ix.path(file)) < ONE_LIBRARY);
+    guess = (some.size() > 1 && !only_one) ||
+            (shared.is_foreign(there) && common_folders(ix.path(there), ix.path(file)) < ONE_LIBRARY);
     return found;
 }
 
@@ -817,7 +833,7 @@ bool Resolver::find_member(const Type &cls, uint32_t name, uint32_t want, uint32
                    })) {
             out.group = g;
         }
-        if (!out.group.empty() && !(ix.file_marks[c.file] & FILE_OTHER_PLATFORM) &&
+        if (!out.group.empty() && !(ix.file_marks[c.file] & FILE_OTHER_PLATFORM) && !is_switched_off() &&
             std::all_of(out.group.begin(), out.group.end(),
                         [&](uint32_t s) { return is_inactive(ix.decls[s].file, ix.decls[s].name_token); })) {
             later = out.group; // a base class may have it in a branch that counts
@@ -955,8 +971,9 @@ Resolver::Found Resolver::lookup(uint32_t name, uint32_t want, const Context &c)
     uint32_t self = c.self.kind == T_CLASS ? c.self.symbol : uint32_t(NONE);
     uint64_t h =
         (uint64_t(name) << 32 | c.scope) * 0x9E3779B97F4A7C15ull ^ uint64_t(c.file ^ self << 8) * 0xE7037ED1A0B428DBull;
-    CachedLookup &e = lookups[h >> 50];
-    if (e.name != name || e.scope != c.scope || e.file != c.file || e.want != want || e.self != self) {
+    uint32_t key = want | (is_switched_off() ? WANT_OFF : 0);
+    CachedLookup &e = lookups[(h ^ key) >> 50];
+    if (e.name != name || e.scope != c.scope || e.file != c.file || e.want != key || e.self != self) {
         uint32_t before = lowest;
         bool limited_before = limited;
         lowest = NONE;
@@ -968,7 +985,7 @@ Resolver::Found Resolver::lookup(uint32_t name, uint32_t want, const Context &c)
         if (!sound || f.owner.arg_count || f.owner.outer) { // or it points into the memory of this body
             return f;
         }
-        e = {name, c.scope, c.file, want, self, f};
+        e = {name, c.scope, c.file, key, self, f};
     }
     return e.found;
 }
@@ -1249,6 +1266,15 @@ bool Resolver::is_template_parameter(uint32_t name, const Context &c, bool *is_t
 
 // ---- types ----
 
+// The number of token i in the file of the context, NONE if the view is not of that file.
+uint32_t Resolver::place_in_file(const View &v, uint32_t i, const Context &c) const {
+    if (body && v.t == body->view.t) {
+        return body->file == c.file ? body->origin[i] : uint32_t(NONE);
+    }
+    uint64_t start = ix.files[c.file].tokens, place = v.t >= ix.tokens ? uint64_t(v.t - ix.tokens) + i : 0;
+    return place >= start && place < start + ix.files[c.file].token_count ? uint32_t(place - start) : uint32_t(NONE);
+}
+
 const Type *Resolver::parse_args(const View &v, const Path::Part &part, const Context &c, uint32_t &count) {
     enum { MOST = 16 };
     Type found[MOST];
@@ -1268,14 +1294,11 @@ const Type *Resolver::parse_args(const View &v, const Path::Part &part, const Co
         uint32_t next = end;
         if (end == i + 1 && v.t[i] >= TK_NUMBER && v.t[i] <= TK_ONE) {
             found[count].kind = T_NUMBER;
-            bool small = v.t[i] == TK_ZERO || v.t[i] == TK_ONE, in_body = body && v.t == body->view.t;
-            uint64_t place = in_body ? body->origin[i] : v.t >= ix.tokens ? uint64_t(v.t - ix.tokens) + i : 0;
-            uint64_t start = ix.files[c.file].tokens;
-            place -= in_body ? 0 : std::min(start, place);
-            bool here = in_body ? body->file == c.file : place < ix.files[c.file].token_count;
+            bool small = v.t[i] == TK_ZERO || v.t[i] == TK_ONE;
+            uint32_t place = place_in_file(v, i, c);
             found[count].symbol = small ? uint32_t(NONE) : c.file;
-            found[count].name = small ? uint32_t(v.t[i] == TK_ONE) : uint32_t(place);
-            if (!small && !here) {
+            found[count].name = small ? uint32_t(v.t[i] == TK_ONE) : place;
+            if (!small && place == NONE) {
                 found[count] = Type();
             }
         } else {
@@ -1285,6 +1308,8 @@ const Type *Resolver::parse_args(const View &v, const Path::Part &part, const Co
             Type f;
             f.kind = T_FUNCTION;
             f.args = keep(found[count]);
+            f.symbol = c.file;
+            f.name = place_in_file(v, next, c);
             found[count] = f;
         }
         count++;
@@ -1321,6 +1346,8 @@ Type Resolver::type_from(const Found &f, uint32_t name, const Type *args, uint32
     if (s == NONE) {
         t.kind = T_NAMED;
         t.name = name;
+        t.args = args; // std::initializer_list<FType>
+        t.arg_count = uint8_t(arg_count);
         t.why = f.why == WHY_NONE || f.why == WHY_NOT_FOUND ? WHY_TYPE_UNKNOWN : f.why;
         return t;
     }
@@ -1515,6 +1542,10 @@ Type Resolver::type_of_path(const View &v, const Path &p, uint32_t parts, const 
             none.why = t.kind == T_PARAM ? WHY_DEPENDENT : t.why ? t.why : WHY_TYPE_UNKNOWN;
             none.kind = t.kind == T_PARAM ? T_PARAM : T_NAMED;
             none.name = name;
+            if (none.kind == T_NAMED && k + 1 == p.count) { // std::initializer_list<FType>, and "std" is not known
+                none.args = args;
+                none.arg_count = uint8_t(arg_count);
+            }
             return none;
         }
         if (place_in_body(v, part.at) != NONE) {
@@ -1929,7 +1960,8 @@ Type Resolver::value_type(uint32_t symbol, const Type *owner) {
             break;
         }
     }
-    t.pointers = uint8_t(t.pointers + dimensions(v, s.name_token + 1));
+    t.dimensions = dimensions(v, s.name_token + 1);
+    t.pointers = uint8_t(t.pointers + t.dimensions);
     if (t.kind == T_AUTO && v.at(s.name_token + 1) == '=') {
         t = expression(v, s.name_token + 2, s.end_token, c, next);
     }
@@ -2265,7 +2297,7 @@ Type Resolver::pointee(const Type &t) {
     Type r = t;
     for (int i = 0; i < 6; i++) {
         if (r.pointers) {
-            r.pointers = 0;
+            r.pointers = r.dimensions = 0;
             r.ref = LVALUE_REF;
             return r;
         }
@@ -2295,6 +2327,7 @@ Type Resolver::dereferenced(const Type &t) {
     r.ref = LVALUE_REF;
     if (r.pointers) {
         r.pointers--;
+        r.dimensions -= r.dimensions != 0;
         return r;
     }
     if (r.kind == T_CLASS && r.arg_count && shared.pointer_classes.count(ix.decls[r.symbol].name)) {
@@ -2318,6 +2351,7 @@ Type Resolver::element(const Type &t) {
     r.ref = LVALUE_REF;
     if (r.pointers) {
         r.pointers--;
+        r.dimensions -= r.dimensions != 0;
         return r;
     }
     if (r.kind == T_CLASS && r.arg_count) {
@@ -2348,12 +2382,13 @@ Type Resolver::range_element(const Type &t) {
     }
     if (t.pointers == 1 && t.kind != T_CLASS) {
         Type r = t; // an array
-        r.pointers = 0;
+        r.pointers = r.dimensions = 0;
         return r;
     }
     if (t.pointers) {
         Type r = t;
         r.pointers--;
+        r.dimensions -= r.dimensions != 0;
         r.ref = LVALUE_REF;
         return r;
     }

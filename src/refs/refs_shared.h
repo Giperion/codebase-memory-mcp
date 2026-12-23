@@ -75,14 +75,16 @@ struct Shared {
     Facts<Function> functions;
     Facts<std::vector<Type>> class_bases, parameters, special_arguments; // the last of specializations
     Facts<std::unordered_map<uint32_t, Made>> made_members;              // by name
-    Facts<std::unordered_set<uint32_t>> imported;                        // names of using-declarations
-    Facts<int8_t> macro_values;                                          // by name
+    Facts<Layout> layouts;
+    Facts<std::unordered_set<uint32_t>> imported; // names of using-declarations
+    Facts<int8_t> macro_values;                   // by name
     std::mutex reach_locks[256];
     Facts<std::vector<Using>> usings;                                       // by file
     Facts<std::vector<uint32_t>> needs;                                     // by operator, see Resolver
     Facts<uint32_t> member_parameters, text_parameters, written_parameters; // by symbol, see Resolver
     // by file
     Facts<std::vector<Span>> inactive[2];            // see Resolver::macro_value
+    Facts<std::vector<Span>> unclear;                // branches that may count or not; not the include guards
     Facts<std::vector<uint32_t>> includes;           // files, only those in branches that count
     Facts<Reach> reaches;                            // who knows the file, see Resolver::reach_of
     std::vector<uint32_t> includers, first_includer; // of all files: who includes them, in any branch

@@ -66,11 +66,14 @@ static inline cbm_store_t *rh_open_indexed(RProj *lp) {
         char args[700];
         snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", lp->tmpdir);
         char *resp = cbm_mcp_handle_tool(lp->srv, "index_repository", args);
-        if (resp)
-            free(resp);
         /* Repro consumers only inspect the graph. Keep this connection query-only
          * so the harness does not mutate the publisher's sealed journal mode. */
         store = cbm_store_open_path_query(lp->dbpath);
+        if (!store) { /* the answer is the only thing that knows why */
+            printf("  FAIL no graph at %s (%s), index_repository: %.600s\n", lp->dbpath,
+                   cbm_file_exists(lp->dbpath) ? "the file exists" : "no file", resp ? resp : "no answer");
+        }
+        free(resp);
     }
 
     if (saved_cache_dir) {

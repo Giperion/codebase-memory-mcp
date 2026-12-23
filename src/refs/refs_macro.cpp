@@ -153,12 +153,12 @@ const std::vector<std::pair<uint32_t, uint32_t>> &Resolver::inactive_ranges(uint
     if (const auto *known = shared.inactive[rough].find(file)) {
         return *known;
     }
-    std::vector<std::pair<uint32_t, uint32_t>> out;
+    std::vector<std::pair<uint32_t, uint32_t>> out, unclear;
     View v = file_view(file);
     struct Frame {
         int taken; // has an earlier branch been taken
         uint32_t start;
-        bool off;
+        bool off, unclear;
     };
     std::vector<Frame> frames;
     auto value = [&](uint32_t name, uint32_t argument) {
@@ -178,6 +178,7 @@ const std::vector<std::pair<uint32_t, uint32_t>> &Resolver::inactive_ranges(uint
         uint16_t t = v.t[i];
         if (t == TK_IF || t == TK_IFDEF || t == TK_IFNDEF) {
             int x = MAYBE;
+            bool guard = false;
             if (t == TK_IF) {
                 Condition c = {v, i + 1};
                 x = c.any(value);
@@ -187,9 +188,10 @@ const std::vector<std::pair<uint32_t, uint32_t>> &Resolver::inactive_ranges(uint
                 x = x != MAYBE && t == TK_IFNDEF ? !x : x;
                 if (v.at(i + 3) == TK_DEFINE) {
                     x = MAYBE; // an include guard or a default
+                    guard = true;
                 }
             }
-            frames.push_back({x, i, x == NO});
+            frames.push_back({x, i, x == NO, x == MAYBE && !guard});
             continue;
         }
         if (frames.empty()) {
@@ -198,6 +200,8 @@ const std::vector<std::pair<uint32_t, uint32_t>> &Resolver::inactive_ranges(uint
         Frame &f = frames.back();
         if (f.off) {
             out.push_back({f.start, i});
+        } else if (f.unclear) {
+            unclear.push_back({f.start, i});
         }
         if (t == TK_ENDIF) {
             frames.pop_back();
@@ -209,8 +213,12 @@ const std::vector<std::pair<uint32_t, uint32_t>> &Resolver::inactive_ranges(uint
             x = c.any(value);
         }
         f.off = f.taken == YES || x == NO;
+        f.unclear = f.taken == MAYBE || x == MAYBE;
         f.taken = f.taken == YES || x == YES ? int(YES) : f.taken == MAYBE || x == MAYBE ? int(MAYBE) : int(NO);
         f.start = i;
+    }
+    if (!rough) {
+        shared.unclear.store(file, std::move(unclear));
     }
     return *shared.inactive[rough].store(file, std::move(out));
 }
@@ -222,6 +230,13 @@ bool Resolver::is_inactive(uint32_t file, uint32_t token, bool rough) {
         }
     }
     return false;
+}
+
+bool Resolver::is_unclear(uint32_t file, uint32_t token) {
+    inactive_ranges(file);
+    const auto *all = shared.unclear.find(file);
+    return all &&
+           std::any_of(all->begin(), all->end(), [&](const auto &r) { return r.first <= token && token < r.second; });
 }
 
 // "FORCEINLINE" and others like it are one token, as if they were keywords.
@@ -393,6 +408,8 @@ uint32_t Resolver::written_parameters(uint32_t macro) {
     if (const uint32_t *known = shared.written_parameters.find(macro)) {
         return *known;
     }
+    View text = file_view(ix.decls[macro].file);
+    uint32_t begin = takes_arguments(macro) ? skip_group(text, ix.decls[macro].name_token + 2) + 1 : 0;
     uint32_t found = judge_parameters(macro, false, [&](const View &v, uint32_t i, uint32_t called, uint32_t argument) {
         uint16_t before = v.t[path_start(v, i) - 1], next = v.at(i + 1);
         if (called != NONE && (next == ',' || next == ')')) {
@@ -400,7 +417,7 @@ uint32_t Resolver::written_parameters(uint32_t macro) {
         }
         bool declares = before >= CBM_FIRST_NAME || before == '>' || before == '*' || before == '&' || before == '[' ||
                         before == TK_PASTE || (before >= K_VOID && before <= K_VOLATILE); // "int Name = 0"
-        return !declares && is_assigned(v, i);
+        return !declares && is_assigned(v, i, begin);
     });
     bool sound = !macro_circle;
     macro_circle &= !macros.empty();

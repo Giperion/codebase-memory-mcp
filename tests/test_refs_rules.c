@@ -1777,7 +1777,7 @@ static const char *certainty_of(const tree_t *t, const char *name, const char *p
     return text;
 }
 
-/* "class FThing;" with two definitions: not the nearest one, but the one that the files see, or else most files. */
+/* "class FThing;" with two definitions: not the nearest one, but the one that the files see. */
 TEST(rules_a_declared_class_is_the_one_that_is_seen) {
     static const source_t sources[] = {
         {"Core/Thing.h", "class FThing { public: void Work(); };\n"},
@@ -1795,11 +1795,32 @@ TEST(rules_a_declared_class_is_the_one_that_is_seen) {
     ASSERT_TRUE(open_sources(&t, sources, sizeof(sources) / sizeof(sources[0])));
     /* All that include User.h see Core/Thing.h: that is certain. */
     ASSERT_STR_EQ(certainty_of(&t, "FThing", "Plugin/Code/User.h"), "3>Core/Thing.h");
-    /* Nobody who sees Loose.h sees a definition: a guess, but not the nearer one. */
-    ASSERT_STR_EQ(certainty_of(&t, "FThing", "Plugin/Code/Loose.h"), "3~>Core/Thing.h");
+    /* Nobody who sees Loose.h sees a definition: a guess, the nearer one. */
+    ASSERT_STR_EQ(certainty_of(&t, "FThing", "Plugin/Code/Loose.h"), "3~>Plugin/Test/Stub.h");
     ASSERT_STR_EQ(certainty_of(&t, "FThing", "Plugin/Test/Stub.cpp"), "2>Plugin/Test/Stub.h");
     /* The file with the call knows the class, whatever the declaration of the field sees. */
     ASSERT_STR_EQ(certainty_of(&t, "FThing::Work", "Plugin/Code"), "3>Core/Thing.h");
+    close_tree(&t);
+    PASS();
+}
+
+/* A stub that one file sees is no rival for a class that very many files see, though it is nearer. */
+TEST(rules_a_famous_class_beats_a_stub_near_by) {
+    enum { STUB = 4, FILES = STUB + 40 };
+    static source_t sources[FILES] = {
+        {"Plugin/Code/Loose.h", "class FThing;\nextern\nFThing *Loose;\n"},
+        {"Plugin/Test/Stub.h", "class FThing { public: void Work(); };\n"},
+        {"Plugin/Test/Stub.cpp", "#include \"Stub.h\"\n"},
+        {"Core/Thing.h", "class FThing { public: void Work(); };\n"},
+    };
+    static char paths[FILES][CBM_SZ_32];
+    for (int i = STUB; i < FILES; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "Core/Use%d.cpp", i);
+        sources[i] = (source_t){paths[i], "#include \"Thing.h\"\n"};
+    }
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, FILES));
+    ASSERT_STR_EQ(certainty_of(&t, "FThing", "Plugin/Code/Loose.h"), "3~>Core/Thing.h");
     close_tree(&t);
     PASS();
 }
@@ -2091,6 +2112,378 @@ TEST(rules_generated_and_platform_headers) {
     PASS();
 }
 
+/* ---- values by position ---- */
+
+/* The hits of a question about writes: "line:column", '~' in front of those that are only likely. */
+static const char *filled(const tree_t *t, const char *name) {
+    static char text[CBM_SZ_4K];
+    cbm_ref_query_t query = {.name = name, .writes = true, .source = true, .limit = 100};
+    cbm_ref_result_t r;
+    size_t len = 0;
+    text[0] = '\0';
+    if (!cbm_refs_uses(t->refs, &query, &r)) {
+        return "failed";
+    }
+    for (int i = 0; i < r.count; i++) {
+        const cbm_ref_hit_t *h = &r.hits[i];
+        len += (size_t)snprintf(text + len, sizeof(text) - len, "%s%s%u:%u", i ? ", " : "",
+                                h->reason   ? "?"
+                                : h->likely ? "~"
+                                            : "",
+                                h->line, h->column);
+    }
+    cbm_ref_result_free(&r);
+    return text;
+}
+
+static const char lists_cpp[] =
+    "struct FBase { int Root; };\n"
+    "struct FIn { int A; int B; };\n"
+    "struct FItem : FBase { static int Count; int Id : 3; int : 4; bool bOk; FIn In; };\n"
+    "struct FOwn { FOwn(int, int); int X; int Y; };\n"
+    "class FHidden { int X; int Y; };\n"
+    "struct FVirtual { virtual void f(); int X; int Y; };\n"
+    "template <class T> struct TArray { void Add(const T &); }; template <class K, class V> struct TMap {};\n"
+    "template <class K, class V> struct TPair {};"
+    "void Take(int, const FItem &);\n"
+    "FItem Give() { return {{1}, 2, true}; }\n"
+    "const FItem Table[] = {\n"
+    "    {{1}, 2, true, {3, 4}},\n"
+    "    {1, 2, true, 3, 4},\n"
+    "};\n"
+    "struct FHost { FItem Own{{9}, 3, false}; TArray<FItem> Items;\n"
+    "    FHost() : Own{{7}, 1, true} {}\n"
+    "    void Run(FItem Other) {\n"
+    "        Items.Add({{1}, 2, false});\n"
+    "        Take(1, {{1}, 2, false});\n"
+    "        FItem Copy{Other};\n"
+    "        FItem Named({1}, 4, true);\n"
+    "        Other = {{1}, 8, true};\n"
+    "        TArray<FItem> Rows = {{{1}, 5, true}, {{2}, 6, false}};\n"
+    "        TMap<int, FIn> Pairs = {{1, {2, 3}}};\n"
+    "        FIn Flat[2] = {1, 2, 3, 4};\n"
+    "        FOwn O{1, 2}; FHidden H{1, 2}; FVirtual V{1, 2};\n"
+    "        FItem Short{{1}, 2};\n"
+    "        Unknown({1, 2, true});\n"
+    "        std::pair<int, int> Far = {1, 2};\n"
+    "        auto F = [](int) -> FItem { return {{1}, 2, true}; };\n"
+    "        TArray<FIn> One{{.A = 1}, {.A{2}}};\n"
+    "    }\n"
+    "};\n";
+
+TEST(rules_a_list_fills_the_fields_in_their_order) {
+    tree_t t;
+    cbm_ref_result_t r;
+    ASSERT_TRUE(open_source(&t, lists_cpp));
+    /* Behind the base class; static members and bit fields without a name do not count. */
+    ASSERT_STR_EQ(filled(&t, "FItem::bOk"), "9:32, 11:14, 12:12, 14:34, 15:27, 17:28, 18:26, 20:29, 21:26, 22:40, "
+                                            "22:56, 29:53");
+    ASSERT_STR_EQ(filled(&t, "FItem::Count"), "");
+    /* Inner braces may be left out: then the values go to the base class and to the members of a member. */
+    ASSERT_NOT_NULL(strstr(filled(&t, "FBase::Root"), "11:7, 12:6, "));
+    ASSERT_STR_EQ(filled(&t, "FIn::A"), "11:21, 12:18, 23:38, 24:24, 24:30, 30:27, 30:37");
+    ASSERT_STR_EQ(filled(&t, "FIn::B"), "11:24, 12:21, 23:41, 24:27, 24:33");
+    /* Who has a constructor, something private or a virtual function is not filled like that. */
+    ASSERT_STR_EQ(filled(&t, "FOwn::Y"), "");
+    ASSERT_STR_EQ(filled(&t, "FHidden::Y"), "");
+    ASSERT_STR_EQ(filled(&t, "FVirtual::Y"), "");
+    /* Every hit is a write, and the one list whose type is unknown is counted, not the one with another name. */
+    cbm_ref_query_t query = {.name = "FItem::bOk", .limit = 100, .writes = true};
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    for (int i = 0; i < r.count; i++) {
+        ASSERT_TRUE(r.hits[i].written);
+    }
+    ASSERT_NOT_NULL(strstr(r.incomplete_reason, "1 lists as {1, 2} may give it a value by its position"));
+    cbm_ref_result_free(&r);
+    /* All uses do not have them, and say so; but not for a class whose constructor does it. */
+    query.writes = false;
+    ASSERT_NOT_NULL(strstr(gaps(&t, cbm_refs_uses, query), "only found by relation=writes"));
+    query.name = "FOwn::Y";
+    ASSERT_NULL(strstr(gaps(&t, cbm_refs_uses, query), "relation=writes"));
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_what_stands_in_front_of_a_field) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "#define UE_NONCOPYABLE(T) T(T &&) = delete;\n"
+                                "#define DECLARE_LAYOUT(T) static int LayoutOf(T *);\n"
+                                "struct FOne { union { int U; float V; }; struct { int P, Q; }; int Last; };\n"
+                                "struct FTwo { int A;\n"
+                                "#if WITH_EDITORONLY_DATA\n"
+                                "    int B;\n"
+                                "#endif\n"
+                                "#if PLATFORM_MAC\n"
+                                "    int C;\n"
+                                "#endif\n"
+                                "    int D;\n"
+                                "#if WITH_SOMETHING\n"
+                                "    int E;\n"
+                                "#endif\n"
+                                "    int F; };\n"
+                                "struct FFixed { UE_NONCOPYABLE(FFixed) int X, Y; };\n"
+                                "struct FLaid { DECLARE_LAYOUT(FLaid) int X, Y; };\n"
+                                "struct FGrid { float M[2][2]; const char *Name; void (*Call)(int); int Last; };\n"
+                                "struct FHolder { FGrid Grid; int Own; };\n"
+                                "union UBoth { int I; float F; };\n"
+                                "void Run(FGrid In) {\n"
+                                "    FOne One = {1, 2, 3, 4};\n"
+                                "    FOne Two = {{1}, {2, 3}, 4};\n"
+                                "    FTwo Three{1, 2, 3, 4, 5};\n"
+                                "    FFixed Four{1, 2};\n"
+                                "    FLaid Five{1, 2};\n"
+                                "    FGrid Six{{{1, 2}, {3, 4}}, \"a\", nullptr, 5};\n"
+                                "    FGrid Seven{1, 2, 3, 4, \"a\", nullptr, 5};\n"
+                                "    FHolder Eight{In, 6};\n"
+                                "    FHolder Nine{Strange(), 6};\n"
+                                "    UBoth Ten{1};\n"
+                                "}\n"));
+    ASSERT_STR_EQ(filled(&t, "FOne::U"), "22:17, 23:18");
+    ASSERT_STR_EQ(filled(&t, "FOne::V"), "");
+    ASSERT_STR_EQ(filled(&t, "FOne::P"), "22:20, 23:23");
+    ASSERT_STR_EQ(filled(&t, "FOne::Q"), "22:23, 23:26");
+    ASSERT_STR_EQ(filled(&t, "FOne::Last"), "22:26, 23:30");
+    /* What nobody knows about a condition makes the places behind it only likely. */
+    ASSERT_STR_EQ(filled(&t, "FTwo::B"), "24:19");
+    ASSERT_STR_EQ(filled(&t, "FTwo::C"), "");
+    ASSERT_STR_EQ(filled(&t, "FTwo::D"), "24:22");
+    ASSERT_STR_EQ(filled(&t, "FTwo::E"), "~24:25");
+    ASSERT_STR_EQ(filled(&t, "FTwo::F"), "~24:28");
+    /* A macro can declare a constructor, or something else that has the name of the class in it. */
+    ASSERT_STR_EQ(filled(&t, "FFixed::Y"), "");
+    ASSERT_STR_EQ(filled(&t, "FLaid::Y"), "26:19");
+    ASSERT_STR_EQ(filled(&t, "FGrid::Name"), "27:33, 28:29");
+    ASSERT_STR_EQ(filled(&t, "FGrid::Call"), "27:38, 28:34");
+    ASSERT_STR_EQ(filled(&t, "FGrid::Last"), "27:47, 28:43");
+    /* A value for all of a member; if its type is unknown, it may as well be the first of its parts. */
+    ASSERT_STR_EQ(filled(&t, "FHolder::Own"), "29:23, ~30:29");
+    ASSERT_STR_EQ(filled(&t, "UBoth::I"), "31:15");
+    ASSERT_STR_EQ(filled(&t, "UBoth::F"), "");
+    close_tree(&t);
+    PASS();
+}
+
+/* Lists that a pointer, a stored function or a std::initializer_list takes. */
+TEST(rules_a_list_for_what_something_else_names) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "template <class F> struct TFunction {};\n"
+                                "struct FItem { int Id; bool bOk; };\n"
+                                "void Take(int, std::initializer_list<FItem> Items);\n"
+                                "struct FHost { TFunction<void(FItem, int)> OnDone; FItem *Rows;\n"
+                                "    void Run(TFunction<void(int, const FItem &)> Local) {\n"
+                                "        FItem *P = Rows;\n"
+                                "        *P = {1, true};\n"
+                                "        OnDone({2, true}, 1);\n"
+                                "        Local(1, {3, true});\n"
+                                "        Take(1, {{4, true}, {5, false}});\n"
+                                "        int C = 2 * P[0].Id;\n"
+                                "    }\n"
+                                "};\n"));
+    ASSERT_STR_EQ(filled(&t, "FItem::bOk"), "7:18, 8:20, 9:22, 10:22, 10:33");
+    ASSERT_STR_EQ(filled(&t, "FItem::Id"), "7:15, 8:17, 9:19, 10:19, 10:30");
+    close_tree(&t);
+    PASS();
+}
+
+/* The file with the list need not name the class, only know it. */
+TEST(rules_a_list_in_a_file_without_the_name_of_the_class) {
+    static const source_t sources[] = {
+        {"Main.cpp", "#include \"Queue.h\"\nvoid FQueue::Run(int Id) { Pending.Add({Id, true}); }\n"},
+        {"Queue.h", "#include \"Item.h\"\nstruct FQueue { TArray<FItem> Pending; void Run(int); };\n"},
+        {"Item.h", "template <class T> struct TArray { void Add(const T &); };\nstruct FItem { int Id; bool bOk; };\n"},
+        {"Other.cpp",
+         "struct FItem { bool bOk; int Id; };\nFItem Mine{true, 1};\nvoid Far() { Pending.Add({1, 2}); }\n"},
+    };
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    cbm_ref_query_t query = {.name = "FItem::bOk", .declared_in = "Item.h", .limit = 10, .writes = true};
+    ASSERT_STR_EQ(ask_with(&t, cbm_refs_uses, query), "value 2>Item.h:2");
+    ASSERT_NULL(strstr(gaps(&t, cbm_refs_uses, query), "lists as"));
+    close_tree(&t);
+    PASS();
+}
+
+/* The text of the macro begins with its argument, in parentheses. */
+TEST(rules_a_macro_that_begins_with_what_it_assigns) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "#define PREPARE_STATEMENT(VAR) \\\n"
+                                "    (VAR) = Database.PrepareStatement<F##VAR>(ESQLite::Persistent); \\\n"
+                                "    if (!(VAR).IsValid()) { return false; }\n"
+                                "#define GROW(x) ((x) += 1)\n"
+                                "#define TEST(x) (x)\n"
+                                "#define CALL(x, y) (x)(y)\n"
+                                "struct FHost { int Begin, Count;\n"
+                                "    bool Run() {\n"
+                                "        PREPARE_STATEMENT(Begin);\n"
+                                "        GROW(Count);\n"
+                                "        TEST(Count);\n"
+                                "        CALL(Count, Begin);\n"
+                                "    }\n"
+                                "};\n"));
+    ASSERT_STR_EQ(writers(&t, "FHost::Begin"), "value 9>7");
+    ASSERT_STR_EQ(writers(&t, "FHost::Count"), "value 10>7");
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- types that are only named ---- */
+
+TEST(rules_the_type_of_a_function_makes_no_object) {
+    tree_t t;
+    ASSERT_TRUE(
+        open_source(&t, "struct FReply { FReply(); FReply(bool); }; struct FHost {};\n"
+                        "template <class F> struct TFunction {}; template <class F> struct TDelegate {};\n"
+                        "template <class A, class B> struct TPair {};\n"
+                        "#define DECLARE_DELEGATE_RetVal(R, Name) typedef TDelegate<R()> Name;\n"
+                        "#define UE_NONCOPYABLE(T) T(T &&) = delete; T(const T &) = delete;\n"
+                        "#define IMPLEMENT(T, Name) static void *Make##Name() { return new T(); }\n"
+                        "DECLARE_DELEGATE_RetVal(FReply, FOnClick)\n"
+                        "using FPlain = FReply (*)(int);\n"
+                        "using FMember = FReply (FHost::*)(int);\n"
+                        "void Take(TFunction<FReply()> A, TFunction<const FReply(int)> B, TPair<int, FReply(int)> C);\n"
+                        "struct FFixed { UE_NONCOPYABLE(FReply) };\n"
+                        "IMPLEMENT(FReply, Reply)\n"
+                        "void Run(int a, bool b) {\n"
+                        "    bool c = a < int(FReply(b), 1);\n"
+                        "    Use(FReply(true));\n"
+                        "    FReply(*b);\n"
+                        "}\n"));
+    ASSERT_STR_EQ(callers(&t, "FReply::FReply"), "construct 12>1, construct 14>1, construct 15>1, construct 16>1");
+    ASSERT_NOT_NULL(strstr(uses(&t, "FReply"), "type 7>1, type 8>1, type 9>1, type 10>1, type 10>1, type 10>1"));
+    close_tree(&t);
+    PASS();
+}
+
+/* Two copies of a project: a header that only declares the class belongs to the copy that it stands in. */
+TEST(rules_the_nearest_of_two_similar_trees) {
+    static const source_t sources[] = {
+        {"Game/UI/Bar.h", "class UBar { int A; };\n"},
+        {"Game/Enemy.h", "class UBar;\nstruct FEnemy {\nUBar *Bar;\n};\n"},
+        {"Game/Enemy.cpp", "#include \"Enemy.h\"\n#include \"UI/Bar.h\"\n"},
+        {"Game/Other.cpp", "#include \"UI/Bar.h\"\n"},
+        {"Game/Spawner.cpp", "#include \"Enemy.h\"\n"},
+        {"Game/Door.cpp", "#include \"Enemy.h\"\n"},
+        {"Templates/Game/UI/Bar.h", "class UBar { int A; };\n"},
+        {"Templates/Game/Enemy.h", "class UBar;\nstruct FEnemy {\nUBar *Bar;\n};\n"},
+        {"Templates/Game/Enemy.cpp", "#include \"Enemy.h\"\n#include \"UI/Bar.h\"\n"},
+        {"Templates/Game/Spawner.cpp", "#include \"Enemy.h\"\n"},
+        {"Templates/Game/Loose.h", "class UBar;\nextern\nUBar *Loose;\n"},
+        {"Templates/Game/Loose.cpp", "#include \"Loose.h\"\n"},
+    };
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, sizeof(sources) / sizeof(sources[0])));
+    /* One of three files that include it sees a definition: likely that one. Of two files: that is enough. */
+    ASSERT_STR_EQ(certainty_of(&t, "UBar", "Game/Enemy.h"), "3~>Game/UI/Bar.h");
+    ASSERT_STR_EQ(certainty_of(&t, "UBar", "Templates/Game/Enemy.h"), "3>Templates/Game/UI/Bar.h");
+    /* Nobody sees one: the nearest, though more files see the other one. */
+    ASSERT_STR_EQ(certainty_of(&t, "UBar", "Templates/Game/Loose.h"), "3~>Templates/Game/UI/Bar.h");
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- branches of the preprocessor ---- */
+
+TEST(rules_members_behind_two_branches) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FBase { FBase(int); };\n"
+                                "struct FHost : FBase { int A, B, C;\n"
+                                "    FHost(int In)\n"
+                                "#if WITH_SOMETHING\n"
+                                "        : FBase(1),\n"
+                                "          A(In)\n"
+                                "#else\n"
+                                "        : FBase(2)\n"
+                                "        , B(In)\n"
+                                "#endif\n"
+                                "        , C(In)\n"
+                                "    {}\n"
+                                "};\n"));
+    ASSERT_STR_EQ(writers(&t, "FHost::A"), "value 6>2");
+    ASSERT_STR_EQ(writers(&t, "FHost::B"), "value 9>2");
+    ASSERT_STR_EQ(writers(&t, "FHost::C"), "value 11>2");
+    ASSERT_STR_EQ(callers(&t, "FBase::FBase"), "construct 5>1, construct 8>1");
+    close_tree(&t);
+    PASS();
+}
+
+/* The class and the code that uses it are switched off together. */
+TEST(rules_code_that_is_switched_off_means_its_own_members) {
+    static const source_t sources[] = {{"Main.cpp", "#include \"Info.h\"\n"
+                                                    "void Live(FInfo &I) { I.bError = true; }\n"
+                                                    "#if PLATFORM_MAC\n"
+                                                    "void FInfo::Read() {\n    bError = true;\n}\n"
+                                                    "#endif\n"},
+                                       {"Info.h", "struct IInfo { bool bError; };\n"
+                                                  "struct FInfo : IInfo {\n"
+                                                  "#if PLATFORM_MAC\n"
+                                                  "    bool bError; void Read();\n"
+                                                  "#endif\n"
+                                                  "};\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 2));
+    ASSERT_STR_EQ(writers(&t, "FInfo::bError"), "value 5>Info.h:4");
+    ASSERT_STR_EQ(writers(&t, "IInfo::bError"), "value 2>Info.h:1");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_a_static_member_is_built_where_it_is_defined) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FName { FName(const char *); }; struct FNames { typedef FName Type; };\n"
+                                "struct FKeys { static const FNames::Type One; static const FName Two; };\n"
+                                "const FNames::Type FKeys::One(\"One\");\n"
+                                "const FName FKeys::Two(\"Two\");\n"));
+    ASSERT_STR_EQ(callers(&t, "FName::FName"), "construct 3>1, construct 4>1");
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- what may be missing ---- */
+
+/* An unresolved place that cannot write the value is only counted. */
+TEST(rules_unresolved_places_that_write_nothing) {
+    tree_t t;
+    cbm_ref_result_t r;
+    ASSERT_TRUE(open_source(&t, "struct FHit { float Distance; };\n"
+                                "void Run(FStrange &S, float x) {\n"
+                                "    S.Distance = 1;\n"
+                                "    S.Distance += x;\n"
+                                "    Fill(S.Distance);\n"
+                                "    float *P = &S.Distance;\n"
+                                "    if (x < S.Distance) { x = S.Distance; }\n"
+                                "    S.Distance(1);\n"
+                                "    S.Distance->Go();\n"
+                                "}\n"));
+    cbm_ref_query_t query = {.name = "FHit::Distance", .limit = 100, .writes = true};
+    ASSERT_STR_EQ(writers(&t, "FHit::Distance"), "3?, 4?, 5?, 6?");
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.unlikely, 4);
+    cbm_ref_result_free(&r);
+    query.writes = false;
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.by_certainty[CBM_REF_UNRESOLVED], 8);
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_overrides_behind_an_unknown_base) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t,
+                            "struct UGame { virtual void Init(); virtual void Exit(); };\n"
+                            "struct UFar : UCommonGame { virtual void Init() override; };\n"
+                            "struct UFarther : UFar { virtual void Init() override; };\n"
+                            "struct UPlain { virtual void Init(); }; struct UWide : UOther { void Init(int); };\n"));
+    cbm_ref_query_t query = {.name = "UGame::Init", .limit = 10};
+    ASSERT_STR_EQ(overriders(&t, "UGame::Init"), "");
+    ASSERT_NOT_NULL(strstr(gaps(&t, cbm_refs_overriders, query),
+                           "2 classes with such a function have a base class that is not in the index"));
+    query.name = "UGame::Exit";
+    ASSERT_STR_EQ(gaps(&t, cbm_refs_overriders, query), "");
+    close_tree(&t);
+    PASS();
+}
+
 /* ---- operators that only seem to be called ---- */
 
 TEST(rules_templates_that_take_everything) {
@@ -2178,6 +2571,7 @@ SUITE(refs_rules) {
     RUN_TEST(rules_what_may_change_a_value_out_of_sight);
     RUN_TEST(rules_a_macro_calls_a_method_of_what_it_makes);
     RUN_TEST(rules_a_declared_class_is_the_one_that_is_seen);
+    RUN_TEST(rules_a_famous_class_beats_a_stub_near_by);
     RUN_TEST(rules_a_class_that_is_only_specialized);
     RUN_TEST(rules_constructors_know_their_class);
     RUN_TEST(rules_a_type_that_is_named_with_its_kind);
@@ -2193,4 +2587,16 @@ SUITE(refs_rules) {
     RUN_TEST(rules_bodies_of_fixtures_and_of_the_header_tool);
     RUN_TEST(rules_generated_and_platform_headers);
     RUN_TEST(rules_templates_that_take_everything);
+    RUN_TEST(rules_a_list_fills_the_fields_in_their_order);
+    RUN_TEST(rules_what_stands_in_front_of_a_field);
+    RUN_TEST(rules_a_list_for_what_something_else_names);
+    RUN_TEST(rules_a_list_in_a_file_without_the_name_of_the_class);
+    RUN_TEST(rules_a_macro_that_begins_with_what_it_assigns);
+    RUN_TEST(rules_the_type_of_a_function_makes_no_object);
+    RUN_TEST(rules_the_nearest_of_two_similar_trees);
+    RUN_TEST(rules_members_behind_two_branches);
+    RUN_TEST(rules_code_that_is_switched_off_means_its_own_members);
+    RUN_TEST(rules_a_static_member_is_built_where_it_is_defined);
+    RUN_TEST(rules_unresolved_places_that_write_nothing);
+    RUN_TEST(rules_overrides_behind_an_unknown_base);
 }

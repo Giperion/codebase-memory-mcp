@@ -105,6 +105,19 @@ bool Resolver::derives_from(uint32_t cls, uint32_t base) {
     return false;
 }
 
+bool Resolver::has_unknown_base(uint32_t cls) {
+    std::vector<Type> above = list_with(cls);
+    for (size_t i = 0; i < above.size(); i++) {
+        for (const Type &b : bases(real_class(above[i].symbol))) {
+            if (b.kind == T_NAMED || b.kind == T_UNKNOWN) {
+                return true;
+            }
+        }
+        add_bases(above, i, ix.decls[cls].file);
+    }
+    return false;
+}
+
 // False only if they differ for sure.
 bool Resolver::can_be_same(const Type &a, const Type &b) {
     auto vague = [](const Type &t) {

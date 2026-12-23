@@ -34,7 +34,9 @@ enum {
     ARGUMENTS,
     EXTRA_OPERATORS,
     READS,
-    WRITES
+    WRITES,
+    POSITIONS,
+    EXTRA_POSITIONS
 };
 
 struct Tool { // everything it said
@@ -52,13 +54,14 @@ static double percent(size_t part, size_t whole) {
     return whole ? 100.0 * (double)part / (double)whole : 0;
 }
 
-static Checks check(const Report &report, const Scores &scores, bool has_namespaces) {
+static Checks check(const Report &report, const Scores &scores, const References &references) {
+    bool has_namespaces = !references.without_namespaces, has_positions = !references.without_positions;
     Counts named = row_of(report.calls, NAMED_CALLS), declared = row_of(report.calls, DECLARED_OBJECTS),
            operators = row_of(report.calls, OPERATORS), macros = row_of(report.uses, MACROS),
            qualifiers = row_of(report.uses, QUALIFIERS), arguments = row_of(report.uses, IN_ARGUMENTS),
            called = row_of(report.calls, IN_ARGUMENTS), reads = row_of(report.uses, FIELDS_READ),
-           writes = row_of(report.uses, FIELDS_WRITTEN);
-    Extra written = row_of(report.extra, OPERATORS);
+           writes = row_of(report.uses, FIELDS_WRITTEN), positions = row_of(report.uses, BY_POSITION);
+    Extra written = row_of(report.extra, OPERATORS), filled = row_of(report.extra, "position");
     Score callers = row_of(scores, "callers"), overrides = row_of(scores, "overrides");
     double any_overload = named.percent(RIGHT) + named.percent(OVERLOAD),
            wrong = named.percent(WRONG) + named.percent(RELATIVE);
@@ -84,6 +87,9 @@ static Checks check(const Report &report, const Scores &scores, bool has_namespa
         {"operators where there is none", false, 0.5, percent(written.nothing, written.judged), written.judged},
         {"fields read: right", true, 97, reads.percent(RIGHT), reads.judged},
         {"fields written: right", true, 97, writes.percent(RIGHT), writes.judged},
+        {"fields filled by position: right", true, 90, positions.percent(RIGHT), positions.judged, !has_positions},
+        {"fields filled by position: none there", false, 2, percent(filled.nothing, filled.judged), filled.judged,
+         !has_positions},
     };
 }
 
@@ -133,7 +139,7 @@ int calls_verdict(const Options &options) {
     references.print_summary();
     Report report = judge_places(references, tool.places, false);
     Scores scores = QuestionBook(references).judge(questions, again[0], report.details);
-    Checks checks = check(report, scores, !references.without_namespaces);
+    Checks checks = check(report, scores, references);
     print_scores(scores);
     print_checks(checks);
     bool pass = std::all_of(checks.begin(), checks.end(), [](const Check &c) { return c.ok(); });
@@ -143,6 +149,10 @@ int calls_verdict(const Options &options) {
     if (references.without_namespaces) {
         printf("not checked: names before \"::\", the reference of %zu files has an old format (collect it again)\n",
                references.without_namespaces);
+    }
+    if (references.without_positions) {
+        printf("not checked: fields filled by position, the reference of %zu files has an old format\n",
+               references.without_positions);
     }
     if (again.size() < 2) {
         printf("not checked: do the answers depend on the order of the questions? (give --answers twice)\n");
@@ -166,7 +176,8 @@ int calls_verdict(const Options &options) {
 // ---- self test
 
 static bool every(size_t n, const std::string &what) { // the same ones each time
-    return fnv1a(what) % n == 0;
+    uint64_t hash = fnv1a(what);                       // its low bits alone hardly change along the columns of a table
+    return (hash ^ hash >> 32) % n == 0;
 }
 
 static std::string text_of(const Row &row) {
@@ -376,6 +387,22 @@ int calls_selftest(const Options &options) {
                  return true;
              });
          }},
+        {"every 5th value by position goes a line too far", POSITIONS,
+         [](Tool &t) {
+             change_places(t, [](Row &r) {
+                 if (r.kind == "position" && every(5, text_of(r))) {
+                     r.callee_line++; // not line 1: in a short file the next field with the name would do
+                 }
+                 return true;
+             });
+         }},
+        {"every 25th value by position is somewhere else", EXTRA_POSITIONS,
+         [](Tool &t) {
+             change_places(t, [](Row &r) {
+                 r.column += r.kind == "position" && every(25, text_of(r));
+                 return true;
+             });
+         }},
         {"no callers for the function with the most", CALLERS, forget_most_called},
         {"for every 30th caller one of another function", CALLERS_RIGHT,
          [](Tool &t) { mix_answers(t, "callers", 30); }},
@@ -389,7 +416,7 @@ int calls_selftest(const Options &options) {
         damage.apply(tool);
         Report report = judge_places(references, tool.places, false);
         Scores scores = book.judge(questions, tool.answers, report.details);
-        Checks checks = check(report, scores, !references.without_namespaces);
+        Checks checks = check(report, scores, references);
         std::string failed;
         for (const Check &c : checks) {
             char value[32];

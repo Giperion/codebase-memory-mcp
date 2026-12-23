@@ -3,7 +3,7 @@
 // One text file per source file, UTF-8, fields separated by tabs. Paths are relative to the engine root, or absolute
 // outside of it. Lines and columns are 1-based, columns count bytes. Ids are indices within the file.
 //
-//   oracle-calls 3
+//   oracle-calls 4
 //   path / module / variant ("plain" or "pch") / errors <n> <fatal>
 //   message  <line> <text>             the first errors
 //   inactive <first line> <last line>  switched off by the preprocessor
@@ -27,7 +27,9 @@
 //   R <function> <line> <col> <kind> <flags> <symbol> <name> <via>
 //       A use that is no call. Kinds: read, write, rw, addr (of fields and of variables that are not local), type,
 //       namespace (not in files of format 2), enum (a member), funcref (a function named without a call), macro,
-//       dependent (a member name that cannot be resolved in a template).
+//       dependent (a member name that cannot be resolved in a template). Last come fields that a braced list gives a
+//       value by its position, "T{1, 2}": write with the flags p and i, at the place of the value (not in files of
+//       format 3).
 //   Flags of C and R: i implicit, the name is not written there; m comes from the body of a macro, line and column are
 //       those of the macro name; a written in the arguments of a macro; l inside a lambda; t inside a template;
 //       d operator that is only known when the template is used (<symbol> is -1); x macro use found by its text, see
@@ -70,12 +72,15 @@ struct Use {
     bool has(char flag) const {
         return flags.find(flag) != std::string::npos;
     }
+    bool by_position() const { // of a field
+        return kind == "write" && has('p');
+    }
 };
 
 struct CallFile {
     std::string path, module, variant, failure;
     int errors = 0, fatal = 0;
-    bool has_namespaces = true;
+    bool has_namespaces = true, has_positions = true;
     std::vector<std::pair<int, std::string>> messages;
     std::vector<std::pair<int, int>> inactive;
     std::vector<Symbol> symbols;

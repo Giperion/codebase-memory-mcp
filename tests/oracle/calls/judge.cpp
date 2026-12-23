@@ -5,7 +5,7 @@ static const char *const VERDICT_NAMES[] = {"none", "wrong", "relative", "overlo
 const char *const NAMED_CALLS = "NAMED CALLS", *const DECLARED_OBJECTS = "ctor T x(...)", *const OPERATORS = "operator",
                   *const MACROS = "macro", *const QUALIFIERS = "names before ::",
                   *const IN_ARGUMENTS = "  in macro arguments", *const FIELDS_READ = "field: read",
-                  *const FIELDS_WRITTEN = "field: written";
+                  *const FIELDS_WRITTEN = "field: written", *const BY_POSITION = "field: by position";
 
 double Counts::percent(int verdict) const {
     return judged ? 100.0 * (double)targets[verdict] / (double)judged : 0;
@@ -71,6 +71,7 @@ bool References::load(const Options &options) {
         } else {
             clean += all[i].errors == 0;
             without_namespaces += !all[i].has_namespaces;
+            without_positions += !all[i].has_positions;
             files.push_back(std::move(all[i]));
         }
     }
@@ -280,7 +281,7 @@ class FileJudge {
 
     void run() {
         for (const Use &u : ref_.uses) {
-            if (is_written(u)) {
+            if (is_written(u) && !u.by_position()) {
                 written_.insert({u.line, u.column});
             }
         }
@@ -302,6 +303,8 @@ class FileJudge {
     References &judge_;
     const CallFile &ref_;
     ToolFile &tool_;
+    enum { MOST_POSITIONS = 500 }; // of one file: else a single table of numbers has more of them than all other files
+    size_t positions_ = 0, tool_positions_ = 0;
     bool pairs_;
     Report &report_;
     std::set<std::pair<int, int>> written_; // the argument of a macro can be read and written at one place
@@ -333,11 +336,18 @@ class FileJudge {
     }
 
     static bool fits(const std::string &tool_kind, const std::string &ref_kind) {
+        if (ref_kind == "position" || tool_kind == "position") {
+            return tool_kind == ref_kind;
+        }
         if (tool_kind == "usage" || tool_kind == ref_kind || (ref_kind == "namespace" && tool_kind == "type")) {
             return true; // "namespace A = B;" is an alias like others
         }
         bool access = ref_kind == "read" || ref_kind == "write" || ref_kind == "rw" || ref_kind == "addr";
         return access && (tool_kind == "read" || tool_kind == "write");
+    }
+
+    static std::string kind_of(const Use &u) {
+        return u.by_position() ? "position" : u.kind;
     }
 
     // Constructors may be called by the alias that is written there, and the place of "FFoo Name(1)" may be the type.
@@ -387,7 +397,7 @@ class FileJudge {
             auto it = tool_.by_name.find(name);
             for (size_t i = 0; it != tool_.by_name.end() && i < it->second.size(); i++) {
                 const Row &row = tool_.rows[it->second[i]];
-                if (is_call(row) != call || row.kind == "override" || (!call && !fits(row.kind, u.kind))) {
+                if (is_call(row) != call || row.kind == "override" || (!call && !fits(row.kind, kind_of(u)))) {
                     continue;
                 }
                 bool here = pairs_ ? row.function == u.function : row.line == u.line;
@@ -414,6 +424,9 @@ class FileJudge {
 
     Strings groups(const Use &u, bool call) {
         const Symbol *s = symbol(u.symbol);
+        if (u.by_position()) {
+            return {positions_++ < MOST_POSITIONS ? BY_POSITION : "~ field: by position, further down in a table"};
+        }
         if (u.has('m')) {
             return {"~ inside a macro"};
         }
@@ -616,7 +629,8 @@ class FileJudge {
         for (const Use &u : list) {
             bool here = pairs_ && !any_function ? u.function == row.function : u.line == row.line;
             bool other_column = !pairs_ && row.column > 0 && row.column != u.column && !any_column(u);
-            if (!here || other_column || (only_kind && u.kind != only_kind)) {
+            if (!here || other_column || (only_kind && u.kind != only_kind) ||
+                u.by_position() != (row.kind == "position")) {
                 continue;
             }
             Strings names = names_of(u);
@@ -663,10 +677,27 @@ class FileJudge {
     // libclang would have it: not in templates, and "a != b" that becomes "!(a == b)" is a thing it does not show.
     bool is_known_operator(const Row &row) const {
         std::string name = normal_name(row.name);
-        return name.rfind(OPERATORS, 0) == 0 && name != "operator!=" &&
-               std::none_of(ref_.functions.begin(), ref_.functions.end(), [&](const Function &f) {
-                   return f.flags.find('T') != std::string::npos && row.line >= f.first && row.line <= f.last;
-               });
+        return name.rfind(OPERATORS, 0) == 0 && name != "operator!=" && !is_in_template(row);
+    }
+
+    bool is_in_define(int line) {
+        const Strings &lines = judge_.index.lines(ref_.path);
+        auto goes_on = [&](int n) {
+            size_t last =
+                n < 1 || n > (int)lines.size() ? std::string::npos : lines[(size_t)n - 1].find_last_not_of(" \t\r");
+            return last != std::string::npos && lines[(size_t)n - 1][last] == '\\';
+        };
+        while (goes_on(line - 1)) {
+            line--;
+        }
+        size_t first = line > (int)lines.size() ? std::string::npos : lines[(size_t)line - 1].find_first_not_of(" \t");
+        return first != std::string::npos && lines[(size_t)line - 1][first] == '#';
+    }
+
+    bool is_in_template(const Row &row) const {
+        return std::any_of(ref_.functions.begin(), ref_.functions.end(), [&](const Function &f) {
+            return f.flags.find('T') != std::string::npos && row.line >= f.first && row.line <= f.last;
+        });
     }
 
     void judge_row(const Row &row) {
@@ -677,6 +708,10 @@ class FileJudge {
         }
         if (row.kind == "override") {
             judge_override_row(row, e);
+            return;
+        }
+        if (row.kind == "position" && (is_in_template(row) || is_in_define(row.line) || !ref_.has_positions ||
+                                       tool_positions_++ >= MOST_POSITIONS)) {
             return;
         }
         e.judged++;
@@ -794,6 +829,7 @@ std::string answers_of(const CallFile &r) {
             print(u.line, u.column, u.name, u.symbol < 0 ? nullptr : &r.symbols[(size_t)u.symbol],
                   list == &r.calls        ? "call"
                   : u.kind == "dependent" ? "usage"
+                  : u.by_position()       ? "position"
                                           : u.kind,
                   u.kind + " " + u.flags);
         }

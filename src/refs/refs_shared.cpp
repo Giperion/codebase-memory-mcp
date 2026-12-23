@@ -149,13 +149,14 @@ void Shared::read_includers() {
 Shared::Shared(const RefIndex &ix)
     : ix(ix), alias_types(ix.head->symbols), value_types(ix.head->symbols), functions(ix.head->symbols),
       class_bases(ix.head->symbols), parameters(ix.head->symbols), special_arguments(ix.head->symbols),
-      made_members(ix.head->symbols), imported(ix.head->symbols), macro_values(ix.head->names), usings(ix.head->files),
-      needs(ix.head->symbols), member_parameters(ix.head->symbols), text_parameters(ix.head->symbols),
-      written_parameters(ix.head->symbols),
+      made_members(ix.head->symbols), layouts(ix.head->symbols), imported(ix.head->symbols),
+      macro_values(ix.head->names), usings(ix.head->files), needs(ix.head->symbols),
+      member_parameters(ix.head->symbols), text_parameters(ix.head->symbols), written_parameters(ix.head->symbols),
       inactive{Facts<std::vector<Span>>(ix.head->files), Facts<std::vector<Span>>(ix.head->files)},
-      includes(ix.head->files), reaches(ix.head->files), strangers(ix.head->files), scope_class(ix.head->scopes),
-      n_defined(ix.find_name("defined")), n_va_args(ix.find_name("__VA_ARGS__")), n_va_opt(ix.find_name("__VA_OPT__")),
-      n_pair_first(ix.find_name(cbm_refs_pair_first)), n_pair_second(ix.find_name(cbm_refs_pair_second)) {
+      unclear(ix.head->files), includes(ix.head->files), reaches(ix.head->files), strangers(ix.head->files),
+      scope_class(ix.head->scopes), n_defined(ix.find_name("defined")), n_va_args(ix.find_name("__VA_ARGS__")),
+      n_va_opt(ix.find_name("__VA_OPT__")), n_pair_first(ix.find_name(cbm_refs_pair_first)),
+      n_pair_second(ix.find_name(cbm_refs_pair_second)) {
     auto each_name = [&](const char *names, auto use) {
         each_word(names, [&](std::string_view word) {
             uint32_t name = ix.find_name(word);

@@ -7,7 +7,7 @@ namespace refs {
 // ---- members in front of a constructor's body ----
 
 // The tokens are those of the file, with its preprocessor lines. `i`: behind the parameters. Is the name at `token` one
-// of those in ": Field(1), Other{2} {"?
+// of those in ": Field(1), Other{2} {"? Several branches of a condition can begin with a ':' of their own.
 bool Resolver::is_in_initializers(const View &v, uint32_t i, uint32_t token) const {
     auto skip_lines = [&] {
         while (i < token && v.t[i] >= TK_DEFINE && v.t[i] <= TK_LINE_END) {
@@ -26,6 +26,10 @@ bool Resolver::is_in_initializers(const View &v, uint32_t i, uint32_t token) con
     }
     for (i++; i <= token;) {
         skip_lines();
+        if (i < token && (v.t[i] == ':' || v.t[i] == ',')) {
+            i++;
+            continue;
+        }
         uint32_t last = NONE;
         while (i <= token && (v.is_name(i) || v.t[i] == TK_SCOPE || v.t[i] == K_TEMPLATE || v.t[i] == K_TYPENAME)) {
             last = v.is_name(i) ? i : last;
@@ -42,8 +46,6 @@ bool Resolver::is_in_initializers(const View &v, uint32_t i, uint32_t token) con
             i = skip_group(v, i) + 1;
             i += v.at(i) == TK_ELLIPSIS;
         }
-        skip_lines();
-        i += v.at(i) == ',';
     }
     return false;
 }
@@ -97,14 +99,14 @@ bool Resolver::resolve_initialized(Body &b, uint32_t i, Use &use) {
 
 // Does the expression that ends with the name at i change? "a.x = 1", "x[0] += 1", "x >>= 1", "x++", "--a->x", "(x) =
 // 1", but not "*x = 1".
-bool Resolver::is_assigned(const View &v, uint32_t i) const {
+bool Resolver::is_assigned(const View &v, uint32_t i, uint32_t begin) const {
     uint32_t next = i + 1, first = expression_start(v, i);
     first = first == NONE ? i : first;
     while (v.at(next) == '[') {
         next = skip_group(v, next) + 1;
     }
     while (first && v.t[first - 1] == '(' && v.at(next) == ')') {
-        uint16_t t = first > 1 ? v.t[first - 2] : uint16_t(0);
+        uint16_t t = first > begin + 1 ? v.t[first - 2] : uint16_t(0);
         bool plain = t == K_RETURN || t == K_ELSE || t == K_DO || (t < K_VOID && t != ')' && t != ']' && t != '>');
         if (!plain) {
             break; // f(x)
@@ -113,7 +115,8 @@ bool Resolver::is_assigned(const View &v, uint32_t i) const {
         next++;
     }
     uint16_t before = first ? v.t[first - 1] : uint16_t(0), after = v.at(next);
-    if (after == TK_INCDEC) {
+    bool designated = before == '.' && first > 1 && (v.t[first - 2] == '{' || v.t[first - 2] == ','); // {.x{1}}
+    if (after == TK_INCDEC || (after == '{' && designated)) {
         return true;
     }
     bool shifted = after == '>' && v.at(next + 1) == TK_COMPARE && !angles_start(v, next); // ">>="

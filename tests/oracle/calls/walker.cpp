@@ -267,6 +267,9 @@ class Walker {
         for (auto &[p, definition] : forgotten) {
             add_macro(p, definition, take(clang_getCursorSpelling(definition)), "x");
         }
+        for (const auto &[c, f] : lists_) { // last, so that all the rest is numbered as without them
+            list(c, f);
+        }
     }
 
   private:
@@ -278,6 +281,7 @@ class Walker {
     std::unordered_map<unsigned, std::string> macros_; // expansions, by offset of the name
     std::unordered_set<uint64_t> callees_;             // places of function names that belong to a call
     std::unordered_set<std::string> seen_;
+    std::vector<std::pair<CXCursor, Frame>> lists_; // "{1, 2}"
 
     // ---- text
 
@@ -612,6 +616,134 @@ class Walker {
         }
     }
 
+    // ---- fields that get a value by its position: "FFoo{1, 2}"
+
+    struct Values {
+        std::vector<CXCursor> all;
+        size_t next;
+        unsigned list; // where it starts
+        bool braces;   // else parentheses: each value is for one field
+    };
+
+    static std::vector<CXCursor> parts_of(CXType record) { // its base classes, then the fields
+        std::vector<CXCursor> out;
+        auto keep = [](CXCursor c, void *data) {
+            ((std::vector<CXCursor> *)data)->push_back(c);
+            return CXVisit_Continue;
+        };
+        clang_visitCXXBaseClasses(record, keep, &out);
+        clang_Type_visitFields(record, keep, &out);
+        return out;
+    }
+
+    static bool is_record(CXCursor declaration) {
+        return declaration.kind == CXCursor_StructDecl || declaration.kind == CXCursor_ClassDecl ||
+               declaration.kind == CXCursor_UnionDecl;
+    }
+
+    // An object of the class can only be made by a constructor that somebody wrote.
+    static bool has_constructor(CXCursor record) {
+        CXCursor general = clang_getSpecializedCursorTemplate(record), source = valid(general) ? general : record,
+                 definition = clang_getCursorDefinition(source);
+        std::vector<CXCursor> parts = children(valid(definition) ? definition : source);
+        return std::any_of(parts.begin(), parts.end(), [](CXCursor c) { return own_kind(c) == CXCursor_Constructor; });
+    }
+
+    static bool derives_from(CXType type, CXCursor base, int depth = 0) {
+        enum { MAX_DEPTH = 20 };
+        type = clang_getCanonicalType(type);
+        CXCursor own = clang_getTypeDeclaration(type);
+        if (!is_record(own) || depth > MAX_DEPTH) {
+            return false;
+        }
+        std::vector<CXCursor> parts = parts_of(type);
+        return clang_equalCursors(clang_getCanonicalCursor(own), clang_getCanonicalCursor(base)) ||
+               std::any_of(parts.begin(), parts.end(), [&](CXCursor p) {
+                   return p.kind == CXCursor_CXXBaseSpecifier && derives_from(clang_getCursorType(p), base, depth + 1);
+               });
+    }
+
+    void add_position(CXCursor field, CXCursor value, const Values &values, const Frame &f) {
+        Position p = position(clang_getRangeStart(clang_getCursorExtent(value)));
+        if (!in_main(p) || p.offset <= values.list) { // or all of the list comes from a macro
+            return;
+        }
+        int id = symbol(field);
+        std::string flags =
+            std::string("pi") + (p.macro_argument ? "a" : "") + (f.lambda ? "l" : "") + (f.in_template ? "t" : "");
+        if (seen_.insert(std::to_string(p.offset) + "P" + std::to_string(id)).second) {
+            out_.uses.push_back({f.function, (int)p.line, (int)p.column, "write", flags, id, symbol_name(id), ""});
+        }
+    }
+
+    // One value for something of this type, or its parts one after the other: inner braces may be left out.
+    void fill(CXType type, Values &values, const Frame &f, int depth) {
+        enum { MAX_DEPTH = 20 };
+        CXCursor value = values.all[values.next], record = clang_getTypeDeclaration(type);
+        long long size = clang_getArraySize(type);
+        CXType element = clang_getCanonicalType(clang_getArrayElementType(type));
+        bool whole = !values.braces || strip(value).kind == CXCursor_InitListExpr || depth > MAX_DEPTH;
+        if (!whole && size > 0) {
+            bool text = strip(value).kind == CXCursor_StringLiteral && !is_record(clang_getTypeDeclaration(element));
+            for (long long i = 0; !text && i < size && values.next < values.all.size(); i++) {
+                fill(element, values, f, depth + 1);
+            }
+            whole = text;
+        } else if (!whole && is_record(record) && !has_constructor(record) &&
+                   !derives_from(clang_getCursorType(value), record)) {
+            fill_record(type, values, f, depth + 1);
+        } else {
+            whole = true;
+        }
+        values.next += whole;
+    }
+
+    void fill_record(CXType type, Values &values, const Frame &f, int depth) {
+        for (CXCursor part : parts_of(type)) {
+            if (values.next >= values.all.size()) {
+                return;
+            }
+            CXType its = clang_getCanonicalType(clang_getCursorType(part));
+            std::string name = take(clang_getCursorSpelling(part));
+            bool named = !name.empty() && name.find('(') == std::string::npos; // "(anonymous union at ...)"
+            if (part.kind == CXCursor_FieldDecl && named) {
+                add_position(part, values.all[values.next], values, f);
+            } else if (part.kind == CXCursor_FieldDecl && clang_Cursor_isBitField(part)) {
+                continue; // int : 4;
+            }
+            fill(its, values, f, depth);
+            if (clang_getTypeDeclaration(type).kind == CXCursor_UnionDecl) {
+                return;
+            }
+        }
+    }
+
+    void list(CXCursor c, const Frame &f) {
+        CXType type = clang_getCanonicalType(clang_getCursorType(c));
+        Position start = position(clang_getRangeStart(clang_getCursorExtent(c)));
+        Values values = {children(c), 0, start.offset, c.kind == CXCursor_InitListExpr};
+        bool written = in_main(start) && start.offset < code_.size() && (!values.braces || code_[start.offset] == '{');
+        if (!written || values.all.empty()) { // or a macro makes the list
+            return;
+        }
+        size_t first = position(clang_getRangeStart(clang_getCursorExtent(values.all[0]))).offset;
+        if (first < code_.size() && (code_[first] == '.' || code_[first] == '[')) {
+            bool lambda = strip(values.all[0]).kind == CXCursor_LambdaExpr;
+            bool number = first + 1 < code_.size() && isdigit((unsigned char)code_[first + 1]);
+            if (!lambda && !number) {
+                return; // {.Name = 1}
+            }
+        }
+        if (is_record(clang_getTypeDeclaration(type))) {
+            if (values.all.size() > 1 ||
+                !derives_from(clang_getCursorType(values.all[0]), clang_getTypeDeclaration(type))) {
+                fill_record(type, values, f, 0);
+            }
+        } else if (clang_getArraySize(type) > 0) {
+            fill(type, values, f, 0);
+        }
+    }
+
     // ---- calls
 
     static bool is_delegate(const std::string &scope, const std::string &name) {
@@ -644,6 +776,20 @@ class Walker {
         return next != std::string::npos && (code_[next] == '(' || code_[next] == '{');
     }
 
+    // What stands in front of the name of a variable, without the class that has it: "FFoo FHost::Name(1)".
+    std::vector<CXCursor> type_parts(CXCursor variable) const {
+        std::vector<CXCursor> parts = children(variable);
+        size_t start = name_position(variable).offset;
+        while (start > 2 && code_.compare(start - 2, 2, "::") == 0) {
+            for (start -= 2; start > 0 && word(code_[start - 1]); start--) {}
+        }
+        std::erase_if(parts, [&](CXCursor c) {
+            return c.kind == CXCursor_TypeRef && in_main(name_position(c)) && name_position(c).offset >= start &&
+                   name_position(c).offset < name_position(variable).offset;
+        });
+        return parts;
+    }
+
     void constructor(CXCursor call, CXCursor function, const Frame &f) {
         const Frame *up = &f;
         while (up && (up->cursor.kind == CXCursor_UnexposedExpr || up->cursor.kind == CXCursor_ParenExpr)) {
@@ -659,7 +805,7 @@ class Walker {
             flags = "n";
         } else if (parent == CXCursor_VarDecl || parent == CXCursor_FieldDecl) {
             flags = in_parentheses(up->cursor, p) ? "vp" : "v";
-            find_type(children(up->cursor), false, type);
+            find_type(type_parts(up->cursor), false, type);
         } else if (parent == CXCursor_Constructor) {
             flags = "b";
         }
@@ -894,6 +1040,8 @@ class Walker {
             here.in_template = true;
         } else if (up && c.kind == CXCursor_CallExpr) {
             call(c, *up);
+        } else if (up && (c.kind == CXCursor_InitListExpr || c.kind == CXCursor_CXXParenListInitExpr)) {
+            lists_.push_back({c, *up});
         } else if (up && ((c.kind >= CXCursor_TypeRef && c.kind <= CXCursor_VariableRef) ||
                           c.kind == CXCursor_DeclRefExpr || c.kind == CXCursor_MemberRefExpr)) {
             if (c.kind != CXCursor_LabelRef && c.kind != CXCursor_CXXBaseSpecifier) {

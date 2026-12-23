@@ -3,7 +3,8 @@
 // Tool format, one line per answer, fields separated by tabs, "-" or nothing for what the tool does not know:
 //   caller file, line, column, callee name, callee file, callee line, kind [, caller name, caller line [, note]]
 // Kinds: call; override (caller = the overriding method, callee = an overridden one); read, write, type, namespace,
-// enum, funcref, macro, or usage for a use of unknown kind. Several lines for one place are candidates. The callee line
+// enum, funcref, macro, position (a field that a braced list gives a value by its position, at the place of the
+// value), or usage for a use of unknown kind. Several lines for one place are candidates. The callee line
 // may be that of its declaration or its definition, and of the name or of the start of the declaration. The note is
 // only repeated in the --details file.
 //   Operators are called "operator==" and so on, at the place of the operator. A constructor is called like its class
@@ -73,7 +74,8 @@ struct Report {
 extern const char *const NAMED_CALLS,
     *const DECLARED_OBJECTS, *const OPERATORS, *const MACROS, *const QUALIFIERS, *const IN_ARGUMENTS,
                                                                                      *const FIELDS_READ,
-                                                                                         *const FIELDS_WRITTEN;
+                                                                                         *const FIELDS_WRITTEN,
+                                                                                             *const BY_POSITION;
 
 // The reference files of a list, and what can be said about a symbol with the help of all of them.
 class References {
@@ -89,7 +91,7 @@ class References {
     std::string root;
     std::vector<CallFile> files; // the usable ones
     size_t listed = 0, clean = 0, unusable = 0, missing = 0;
-    size_t without_namespaces = 0; // of an old format
+    size_t without_namespaces = 0, without_positions = 0; // of an old format
 
   private:
     using Relation = std::unordered_map<std::string, std::set<std::string>>;

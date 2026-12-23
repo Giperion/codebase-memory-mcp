@@ -459,6 +459,12 @@ void Question::uses(bool calls_only) {
     }
     list(answer.places);
     explain_gaps();
+    uint32_t values;
+    bool by_position = !calls_only && std::any_of(targets.begin(), targets.end(),
+                                                  [&](const Target &t) { return engine.fills_by_position(t, values); });
+    if (by_position && !limits.writes_only) {
+        incomplete("values that a list gives it by its position, as in T{1, 2}, are only found by relation=writes");
+    }
     if (limits.writes_only) {
         std::string hidden;
         if (answer.handed) {
@@ -469,8 +475,14 @@ void Question::uses(bool calls_only) {
             hidden += (hidden.empty() ? "" : ", ") + std::to_string(answer.inside) +
                       " change a member of it or call a function that may";
         }
+        if (answer.unknown_lists) {
+            incomplete(std::to_string(answer.unknown_lists) +
+                       " lists as {1, 2} may give it a value by its position: their type could not be worked out");
+        }
         incomplete((hidden.empty() ? "" : hidden + " (relation=uses lists them among all others); ") +
-                   "not found: a copy of the whole object, and what loads or replicates it");
+                   "not found: a copy of the whole object, " +
+                   (by_position ? "values that a template hands on, as Emplace(1, 2) does, " : "") +
+                   "and what loads or replicates it");
     }
 }
 
@@ -521,9 +533,10 @@ void Question::callees() {
 void Question::overrides(bool up) {
     std::vector<Place> places;
     bool complete = true;
+    std::vector<uint32_t> unknown; // classes
     for (size_t i = 0; i < targets.size(); i++) {
         std::vector<std::pair<uint32_t, uint32_t>> found; // function, class
-        complete &= up ? engine.overridden(targets[i], found) : engine.overriders(targets[i], found, limits);
+        complete &= up ? engine.overridden(targets[i], found) : engine.overriders(targets[i], found, limits, unknown);
         for (auto &f : found) {
             const ni_decl_t &d = ix.decls[f.first];
             if (d.file < limits.first_file || d.file >= limits.end_file) {
@@ -546,6 +559,13 @@ void Question::overrides(bool up) {
         hit.use = CBM_REF_OVERRIDE;
     }
     bases_unsure |= !complete && !stopped;
+    std::sort(unknown.begin(), unknown.end());
+    size_t classes = size_t(std::unique(unknown.begin(), unknown.end()) - unknown.begin());
+    if (classes) {
+        incomplete(std::to_string(classes) +
+                   (classes == 1 ? " class with such a function has" : " classes with such a function have") +
+                   " a base class that is not in the index, and may override it, too");
+    }
 }
 
 // ---- chains ----

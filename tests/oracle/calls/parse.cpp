@@ -15,6 +15,8 @@ static bool check_libclang() {
                     {CXCursor_CallExpr, "CallExpr"},
                     {CXCursor_LambdaExpr, "LambdaExpr"},
                     {CXCursor_CXXNewExpr, "CXXNewExpr"},
+                    {CXCursor_InitListExpr, "InitListExpr"},
+                    {CXCursor_CXXParenListInitExpr, "CXXParenListInitExpr"},
                     {CXCursor_CompoundStmt, "CompoundStmt"},
                     {CXCursor_CXXTryStmt, "CXXTryStmt"},
                     {CXCursor_CompoundAssignOperator, "CompoundAssignOperator"},

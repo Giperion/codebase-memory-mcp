@@ -51,8 +51,8 @@ typedef struct {
     int time_limit_ms;       /* 0 = none */
     const volatile long *cancelled; /* stops when it is not 0; or NULL */
     bool operators; /* callees: also what operators call, as "==" and "->"; else `left_out` counts them */
-    /* cbm_refs_uses(): only places that write the value. `left_out` counts the others, and `incomplete_reason` those of
-     * them that may let somebody else change it. */
+    /* cbm_refs_uses(): only places that write the value, and those that give it one by its position: "T{1, 2}".
+     * `left_out` counts the others, and `incomplete_reason` those of them that may let somebody else change it. */
     bool writes;
     /* Only this one of the symbols that the same name, kinds and declared_in stand for: its number in `targets`,
      * from 1. 0 = all. The answer then has this one target, and places that mean the others count as `other`. */
@@ -108,7 +108,8 @@ typedef struct {
     uint8_t use;                    /* cbm_ref_use_t */
     uint8_t certainty;              /* cbm_ref_certainty_t */
     bool called;                    /* arguments follow */
-    /* A value: "x = 1", "x += 1", "x++", "x[0] = 1", "x(1)" in a constructor, or "MACRO(x)" if the macro does that. */
+    /* A value: "x = 1", "x += 1", "x++", "x[0] = 1", "x(1)" in a constructor, or "MACRO(x)" if the macro does that.
+     * Also "1" in "T{1}": then the place is that of the value, and no name stands there. */
     bool written;
     bool likely; /* one of several candidates, taken because it is nearer */
     /* chains only: the function `around` calls the one of the hit `next` from `places` places */
@@ -127,7 +128,8 @@ typedef struct {
     uint64_t by_certainty[CBM_REF_CERTAINTY_COUNT];
     uint64_t left_out; /* they mean the target, but such uses were not asked for */
     /* Not in `total`: unresolved, but the number of arguments fits no declaration of the target, or it is a function
-     * and the place takes a value, as "x.Name.y" does. */
+     * and the place takes a value, as "x.Name.y" does. If only writes were asked for: it writes nothing and hands
+     * nothing to somebody who could. */
     uint64_t unlikely;
     uint64_t other;                /* places with this name that mean something else */
     uint64_t files;                /* that were looked at */

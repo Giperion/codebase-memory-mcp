@@ -74,6 +74,7 @@ enum {
     CXCursor_DeclRefExpr = 101,
     CXCursor_MemberRefExpr = 102,
     CXCursor_CallExpr = 103,
+    CXCursor_StringLiteral = 109,
     CXCursor_ParenExpr = 111,
     CXCursor_UnaryOperator = 112,
     CXCursor_ArraySubscriptExpr = 113,
@@ -84,6 +85,7 @@ enum {
     CXCursor_CXXFunctionalCastExpr = 128,
     CXCursor_CXXNewExpr = 134,
     CXCursor_LambdaExpr = 144,
+    CXCursor_CXXParenListInitExpr = 155,
     CXCursor_CompoundStmt = 202,
     CXCursor_ReturnStmt = 214,
     CXCursor_CXXTryStmt = 224,
@@ -164,6 +166,7 @@ CXCursor clang_Cursor_getArgument(CXCursor, unsigned);
 unsigned clang_Cursor_isMacroBuiltin(CXCursor);
 unsigned clang_Cursor_isMacroFunctionLike(CXCursor);
 unsigned clang_Cursor_isAnonymous(CXCursor);
+unsigned clang_Cursor_isBitField(CXCursor);
 unsigned clang_getNumOverloadedDecls(CXCursor);
 CXCursor clang_getOverloadedDecl(CXCursor, unsigned);
 void clang_getOverriddenCursors(CXCursor, CXCursor **, unsigned *);
@@ -176,4 +179,10 @@ CXType clang_getCursorType(CXCursor);
 CXType clang_getCanonicalType(CXType);
 CXCursor clang_getTypeDeclaration(CXType);
 CXString clang_getTypeSpelling(CXType);
+CXType clang_getArrayElementType(CXType); // of kind 0 if it is none
+long long clang_getArraySize(CXType);     // -1 if it is none, or not known
+enum CXVisitorResult { CXVisit_Break, CXVisit_Continue };
+typedef CXVisitorResult (*CXFieldVisitor)(CXCursor, void *client_data);
+unsigned clang_Type_visitFields(CXType, CXFieldVisitor, void *);
+unsigned clang_visitCXXBaseClasses(CXType, CXFieldVisitor, void *);
 }

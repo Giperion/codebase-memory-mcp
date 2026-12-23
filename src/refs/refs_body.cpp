@@ -684,11 +684,13 @@ void Resolver::load(uint32_t file, uint32_t token, uint32_t symbol, Body &b) {
     b.symbol = symbol;
     b.locals.clear();
     b.known.clear();
+    b.lists.clear();
     b.operands.clear();
     b.results.clear();
     b.formulas.clear();
     b.context = Context();
     b.context.file = file;
+    b.off = is_inactive(file, symbol == NONE ? token : ix.decls[symbol].decl_token);
     const ni_decl_t *s = symbol == NONE ? nullptr : &ix.decls[symbol];
     bool whole = s && !(ix.is_class(*s) || s->kind == CBM_SYM_ENUM || s->kind == CBM_SYM_NAMESPACE);
     if (whole) {

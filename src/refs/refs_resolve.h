@@ -63,7 +63,8 @@ struct Type {
     bool guessed = false;        // no #include says which class of this name it is; the file that asks may know it
     bool vague = false;          // a number like 1.0f or 1.0: float or double
     bool zero = false;           // the number 0, which can be a pointer
-    const Type *args = nullptr;  // template arguments; T_FUNCTION: the result
+    uint8_t dimensions = 0;      // so many of the pointers are those of an array: "FType Name[2][3]"
+    const Type *args = nullptr;  // template arguments; T_FUNCTION: the result. Its '(' is token `name` of file `symbol`
     const Type *outer = nullptr; // the class it is a member of, if that has arguments
 };
 
@@ -128,6 +129,7 @@ struct Local {
 struct Body {
     uint32_t file = NONE, first = NONE, last = 0, symbol = NONE;
     uint32_t round = 0; // of the memory that its types are in
+    bool off = false;   // in a branch that does not count
     std::vector<uint16_t> tokens;
     std::vector<uint32_t> origin, match; // place in the file
     std::vector<Local> locals;
@@ -136,7 +138,8 @@ struct Body {
         uint32_t next;
     };
     std::unordered_map<uint64_t, Known> known;
-    struct Operands { // of an operator with two of them
+    std::unordered_map<uint32_t, Type> lists; // of braced lists, by their '{'
+    struct Operands {                         // of an operator with two of them
         Type left, right;
     };
     std::unordered_map<uint32_t, Operands> operands; // by its token
@@ -167,17 +170,18 @@ struct Use {
     UseKind kind = USE_NONE;
     Reason why = WHY_NONE;
     bool decided = false, likely = false, called = false;
-    bool limited = false;    // undecided, or no use at all, and a limit was hit on the way
-    bool qualified = false;  // A::f(): no virtual dispatch
-    bool generated = false;  // in code that the header tool writes
-    bool sign = false;       // written as an operator
-    bool in_text = false;    // no use: a macro only makes a string of it
-    bool annotation = false; // no use: a word for the header tool or an attribute
-    bool declares = false;   // no use: it is declared here
-    uint32_t symbol = NONE;  // the declaration that is meant, the first one if overloads remain
-    uint32_t owner = NONE;   // the class that declares it
-    uint16_t overloads = 0;  // that fit the number of arguments
-    uint32_t made = NONE;    // the name, if a macro in the class `owner` declares it
+    bool limited = false;     // undecided, or no use at all, and a limit was hit on the way
+    bool qualified = false;   // A::f(): no virtual dispatch
+    bool generated = false;   // in code that the header tool writes
+    bool sign = false;        // written as an operator
+    bool in_text = false;     // no use: a macro only makes a string of it
+    bool annotation = false;  // no use: a word for the header tool or an attribute
+    bool declares = false;    // no use: it is declared here
+    bool by_position = false; // its name does not stand there: "T{1, 2}"
+    uint32_t symbol = NONE;   // the declaration that is meant, the first one if overloads remain
+    uint32_t owner = NONE;    // the class that declares it
+    uint16_t overloads = 0;   // that fit the number of arguments
+    uint32_t made = NONE;     // the name, if a macro in the class `owner` declares it
 };
 
 enum Access : uint8_t { // what a place does to the value that it names
@@ -185,6 +189,26 @@ enum Access : uint8_t { // what a place does to the value that it names
     ACCESS_WRITE,
     ACCESS_INSIDE, // changes a member, or calls a function that may: "x.y = 1", "x.f()"
     ACCESS_HANDED  // to a pointer, a reference, or a function that may change it
+};
+
+struct Part { // of a class: what one value of a braced list fills
+    uint32_t field = NONE;
+    uint32_t base = NONE;    // number among the base classes
+    uint32_t open = 0;       // the '{' of `parts`
+    bool one_of = false;     // see Layout, for `parts`
+    bool unclear = false;    // nobody knows whether it is there, or one in front of it
+    std::vector<Part> parts; // of "struct { ... };" and "union { ... };"
+};
+
+struct Layout {
+    bool plain = false;  // no constructor of its own, nothing private: a list gives the values in their order
+    bool one_of = false; // only the first one gets a value: a union
+    std::vector<Part> parts;
+};
+
+struct Filled { // a field that gets the value which starts at a token of the file
+    uint32_t token, field, owner;
+    bool likely;
 };
 
 struct Path {
@@ -255,6 +279,10 @@ class Resolver {
     bool is_no_function(Body &body, uint32_t i); // "x.y.z": y can only be a value
     bool is_changed(Body &body, uint32_t token); // the value that is named there, see cbm_ref_hit_t.written
     Access access_of(Body &body, uint32_t token);
+    // The fields that get their value by its position in the list that opens at a token of the file: '{', or '(' behind
+    // a class. USE_UNKNOWN: the type of the list could not be worked out; `made` is its name if that is known.
+    Use filled_fields(Body &body, uint32_t token, std::vector<Filled> &out);
+    const Layout &layout(uint32_t cls);                       // to be asked with try_hard()
     uint32_t operator_key(uint32_t symbol, size_t parameter); // see Shared::Operators
 
     const std::vector<Type> &bases(uint32_t cls);
@@ -277,6 +305,7 @@ class Resolver {
         return name.starts_with("~");
     }
     bool is_self_alias(uint32_t symbol) const; // typedef struct X X;
+    bool has_unknown_base(uint32_t cls);       // one of its bases, direct or not, is not in the index
     bool is_specialization(uint32_t cls) const;
     // The type of a group that the file means.
     uint32_t meant_type(Range group, uint32_t file) {
@@ -318,6 +347,9 @@ class Resolver {
         return sees(file, other) || (is_core(ix.path(other)) && gets_core(file));
     }
     bool is_around(uint32_t file, uint32_t other); // of one that it does not know
+    bool may_know(uint32_t file, uint32_t other) { // through an #include in any branch, or of who includes it
+        return reach_of(other).has(file) || (is_core(ix.path(other)) && gets_core(file));
+    }
 
     // Third-party code that includes nothing of ours: it does not know our classes, even if it uses names like theirs.
     bool is_stranger(uint32_t file);
@@ -371,7 +403,8 @@ class Resolver {
         WANT_FUNCTION = 4,
         WANT_NAMESPACE = 8,
         WANT_ANY = 15,
-        WANT_MACRO = 1 << 30 // only as a key of `choices`
+        WANT_MACRO = 1 << 30, // only as a key of `choices`
+        WANT_OFF = 1 << 21    // only as a key of `lookups`: see is_switched_off()
     };
 
     Shared &shared;
@@ -388,7 +421,15 @@ class Resolver {
     uint32_t total = 0;  // since the last call from outside
     uint32_t spent = 0;  // in all tries together
     uint32_t learnt = 0; // counts what was found out and kept; if a try adds nothing, another one is of no use
-    enum FactKind : uint8_t { FACT_ALIAS, FACT_VALUE, FACT_BASES, FACT_MADE, FACT_PARAMETERS, FACT_SPECIAL };
+    enum FactKind : uint8_t {
+        FACT_ALIAS,
+        FACT_VALUE,
+        FACT_BASES,
+        FACT_MADE,
+        FACT_PARAMETERS,
+        FACT_SPECIAL,
+        FACT_LAYOUT
+    };
     struct Pending { // a fact that is being found out, and what to go on with afterwards
         FactKind kind;
         uint32_t symbol, work, lowest;
@@ -544,6 +585,10 @@ class Resolver {
     bool find_member(const Type &cls, uint32_t name, uint32_t want, uint32_t file, Found &out, int level = 0);
     Found lookup(uint32_t name, uint32_t want, const Context &c);
     Found lookup_uncached(uint32_t name, uint32_t want, const Context &c);
+    // Code that is switched off means what is switched off as well. Not for facts: they are the same for all.
+    bool is_switched_off() const {
+        return body && body->off && pending.empty();
+    }
     uint32_t best_known(const Found &f, uint32_t want, uint32_t file);
     Found look_into(uint32_t scope, uint32_t name, uint32_t want, uint32_t file); // of a namespace
     Found lookup_anywhere(uint32_t name, uint32_t want, const Context &c, int args);
@@ -565,6 +610,7 @@ class Resolver {
     Type parse_type(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next, bool pointers = true);
     Type type_of_path(const View &v, const Path &p, uint32_t parts, const Context &c);
     Type type_from(const Found &f, uint32_t name, const Type *args, uint32_t arg_count, const Context &c);
+    uint32_t place_in_file(const View &v, uint32_t i, const Context &c) const;
     const Type *parse_args(const View &v, const Path::Part &part, const Context &c, uint32_t &count);
     // The class template or its specialization for these arguments.
     uint32_t specialization(uint32_t cls, const Type *args, uint32_t count);
@@ -692,16 +738,33 @@ class Resolver {
         uint32_t start, open, commas;
     } last_bracket = {}; // of the body
     Type parameter_type(const View &v, uint32_t open, uint32_t index, const Context &c);
+    Type function_parameter(const Type &wrapper, uint32_t index);
+    bool is_declared_here(const View &v, uint32_t i);
     Type returned_type(const View &v, uint32_t i, const Context &c);
-    Type element_at(const Type &t, uint32_t index);
     Type braced_type(const View &v, uint32_t open, const Context &c);
+    Type braced_type_uncached(const View &v, uint32_t open, const Context &c);
     Type braced_member(const View &v, uint32_t i, const Context &c, Found *found = nullptr);
+
+    // values by position
+    struct List;
+    bool makes_constructor(uint32_t cls, uint32_t open);
+    Layout read_layout(uint32_t cls);
+    void take_value(List &l);
+    int array_size(uint32_t field, uint32_t level);
+    void fill_value(List &l, const Type &t, uint32_t field, uint32_t level);
+    void fill_parts(List &l, const Type &t, const Layout &all);
+    void fill_array(List &l, const Type &t);
+    Type type_in_list(const View &v, uint32_t open, const Type &t, uint32_t at, uint32_t index, const Context &c);
+    Type built_type(Body &b, uint32_t open);
+    Use read_list(Body &b, uint32_t open, std::vector<Filled> &out);
 
     uint32_t choose_constructor(const Type &cls, const std::vector<Type> &args, bool braces, const Context &c,
                                 bool &likely);
     Type named_class(const View &v, uint32_t i, const Context &c, uint32_t &behind);
     bool declares_object(const View &v, uint32_t &name) const;
     Use resolve_object_once(Body &b, uint32_t i);
+    bool only_names_type(const View &v, uint32_t start, uint32_t open);
+    bool declares_constructor(const View &v, uint32_t start, uint32_t open);
     const Creator *creator_around(const View &v, uint32_t start, uint32_t &open);
     Use resolve_created_once(Body &b, uint32_t i);
 
@@ -709,7 +772,7 @@ class Resolver {
     bool is_in_initializers(const View &v, uint32_t i, uint32_t token) const;
     bool initializes(uint32_t file, uint32_t token, uint32_t around);
     bool resolve_initialized(Body &b, uint32_t i, Use &use);
-    bool is_assigned(const View &v, uint32_t i) const;
+    bool is_assigned(const View &v, uint32_t i, uint32_t begin = 0) const; // `begin`: of the text of a macro
     bool is_written_argument(Body &b, uint32_t i);
     bool binds_reference(const Body &b, uint32_t i) const;
     Access access_once(Body &b, uint32_t i);
@@ -742,6 +805,7 @@ class Resolver {
     bool is_default(uint32_t macro) const;
     const std::vector<std::pair<uint32_t, uint32_t>> &inactive_ranges(uint32_t file, bool rough = false);
     bool is_inactive(uint32_t file, uint32_t token, bool rough = false);
+    bool is_unclear(uint32_t file, uint32_t token); // in a branch whose condition nobody knows
     bool takes_arguments(uint32_t macro) const;
     // Parameters of the macro that stand behind "." "->" or "::" in what it becomes: "this->Assert.param". One bit
     // each.

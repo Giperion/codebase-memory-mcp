@@ -327,14 +327,16 @@ const std::vector<Type> &Resolver::parameters(uint32_t symbol, const Type &owner
         Type t = parse_type(v, i, f.close, c, next);
         uint32_t inner = v.at(next) == '(' ? skip_group(v, next) + 1 : 0;
         if (inner && v.at(inner) == '[') { // const double (&Name)[3]
-            t.pointers = uint8_t(t.pointers + dimensions(v, inner) + (v.at(next + 1) == '*'));
+            t.dimensions = dimensions(v, inner);
+            t.pointers = uint8_t(t.pointers + t.dimensions + (v.at(next + 1) == '*'));
         } else if (v.at(next) == '(') { // void (*Name)(int)
             Type pointer;
             pointer.kind = T_FUNCTION;
             pointer.args = keep(t);
             t = pointer;
         } else if (v.is_name(next)) {
-            t.pointers = uint8_t(t.pointers + dimensions(v, next + 1));
+            t.dimensions = dimensions(v, next + 1);
+            t.pointers = uint8_t(t.pointers + t.dimensions);
         }
         own.push_back(t);
     }

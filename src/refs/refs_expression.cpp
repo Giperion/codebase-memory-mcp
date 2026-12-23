@@ -110,6 +110,7 @@ Type Resolver::local_type(Local &l) {
         }
     } else if (l.kind != LOCAL_ALIAS) {
         t.pointers = uint8_t(t.pointers + l.pointers);
+        t.dimensions = l.type == NONE ? uint8_t(0) : dimensions(v, l.at + 1);
     }
     depth--;
     if (l.kind != LOCAL_ALIAS) {
@@ -198,6 +199,7 @@ Type Resolver::unary(const View &v, uint32_t i, uint32_t end, const Context &c, 
     case '&':
         t = unary(v, i + 1, end, c, next);
         t.pointers++;
+        t.dimensions = 0;
         t.ref = NO_REF;
         break;
     case '!':
@@ -835,6 +837,13 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
         behind = open != NONE ? open : behind;
     }
     bool call = v.at(behind) == '(';
+    auto builds = [&] { // FType(1), but not TFunction<FType()>
+        uint32_t first = i;
+        while (first > 1 && v.t[first - 1] == TK_SCOPE && v.is_name(first - 2)) {
+            first -= 2;
+        }
+        return !only_names_type(v, first, behind) && !declares_constructor(v, first, behind);
+    };
     use.decided = true;
     use.likely |= f.likely;
     use.owner = f.owner.kind == T_CLASS ? f.owner.symbol : uint32_t(NONE);
@@ -850,7 +859,7 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
         use.symbol = f.owner.symbol;
         use.owner = NONE;
         use.kind = USE_TYPE;
-        if (call) {
+        if (call && builds()) {
             Candidate chosen = choose_overload(f, v, behind, c, &use.overloads, any_overload);
             use.kind = USE_CONSTRUCT;
             use.called = true;
@@ -884,7 +893,7 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
             first -= 2;
         }
         bool body_follows = first && v.t[first - 1] == TK_ARROW && v.at(behind) == '{'; // auto f() -> FType {
-        if ((call || v.at(behind) == '{') && !body_follows && is_class_kind(ix.decls[type].kind)) {
+        if ((call || v.at(behind) == '{') && !body_follows && is_class_kind(ix.decls[type].kind) && builds()) {
             use.kind = USE_CONSTRUCT;
             use.called = true;
             uint32_t ignored; // a specialization has its own; and where those of FString are, see real_class()

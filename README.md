@@ -95,8 +95,9 @@ Engine/Plugins/AI/VersePerception/Source/VersePerception/Private/SightProxyRegis
 - `through_base`: a virtual call that names the function of a base class and may arrive in the one asked for.
 - `likely`: there were several candidates and the best was taken, or the header is not seen from there. In the lists of
   `callees` and of chains such a line starts with `~`. Of a class that a file only declares (`class AActor;`) and that is
-  defined several times in the tree, the definition counts that all files with this header see through their `#include`;
-  if there is none, the one that most files see, and then the place is `likely`.
+  defined several times in the tree, the definition counts that all files with this header see through their `#include`,
+  or half of them if the others see none. If that does not decide it, the place is `likely`: the definition that more of
+  these files see, then the nearest one in the folders, unless eight times as many files see another one.
 - `unresolved`: it may mean the symbol or not; `why_unresolved` says why that is not known.
 
 What is not in `total`: `declarations` of the symbol itself, `only_as_text` (a macro only makes a string of the name), and
@@ -113,13 +114,24 @@ assigns to this argument, as `COMPARE_ASSIGN_AND_MARK_PROPERTY_DIRTY` does; `SAs
 changes something else. Not in the list, but counted under `incomplete`: places that hand the value to a reference, a
 pointer or a function that may change it (`&x`, `T &r = x`, `Fill(x)`, `Ar << x`), and those that change a member of it or
 call a function of it that is not `const` (`x.y = 1`, `x.Add(1)`). Nothing names the value when the whole object is copied,
-loaded or replicated.
+loaded or replicated. Unresolved places are only listed if they could write the value; `not_counted` has the number of
+the others.
+
+A list gives the fields of a class their values by position, without a name: `T{a, b}`, `Add({a, b})`, `return {a, b}`,
+`const T Table[] = {{a, b}}`, `T Name(a, b)`. `writes` finds these places, too, for a class without a constructor, private
+fields and virtual functions: base classes first, then the fields in their order, also if inner braces are left out. The
+line is that of the value. Where a condition of the preprocessor that nobody knows, or a value of unknown type, stands in
+front of the field, the place is `likely`; how many lists have a type that could not be worked out stands under
+`incomplete`. Values that a template hands on (`Emplace(a, b)`) are not found. `uses` does not have these places, because
+it lists names, and says so.
 
 **Widgets.** `SNew(SType)`, `SAssignNew(Field, SType)` and `SArgumentNew(Args, SType)` are calls of `SType::Construct`, also
 for a class that inherits it, and chains go through them in both directions.
 
 **Virtual functions.** A call through a derived class counts for the override there. So `uses` and `callers` say how many
-`overrides` there are: who changes the signature has to ask for them, too.
+`overrides` there are: who changes the signature has to ask for them, too. If a class has a function that would fit, but
+one of its base classes is not in the index, `overrides` counts it under `incomplete`: that happens when the plugin with the
+base class is not indexed.
 
 **Several symbols with one name.** The places of all of them are counted, but only those that are certain decide: a place
 that is `likely` has no vote. If 90 % of them mean one symbol, or half of them the one at file level, and the others have

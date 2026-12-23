@@ -174,6 +174,77 @@ Use Resolver::resolve_created_once(Body &b, uint32_t i) {
     return use;
 }
 
+// "TFunction<FType(int)>", "using F = FType (*)(int);": the type of a function, which makes no object. The path of the
+// name starts at `start`, its '(' is `open`.
+bool Resolver::only_names_type(const View &v, uint32_t start, uint32_t open) {
+    if (v.at(open) != '(') {
+        return false;
+    }
+    uint32_t close = skip_group(v, open), i = open + 1;
+    while (v.is_name(i) && v.at(i + 1) == TK_SCOPE) { // FType (FHost::*)(int)
+        i += 2;
+    }
+    uint16_t sign = v.at(i);
+    if ((sign == '*' || sign == '&' || sign == TK_AND) && v.at(close + 1) == '(') {
+        while (++i < close && (v.is_name(i) || v.t[i] == K_CONST)) {}
+        if (i == close) {
+            return true;
+        }
+    }
+    uint16_t after = v.at(close + 1);
+    while (start && (v.t[start - 1] == K_CONST || v.t[start - 1] == K_TYPENAME ||
+                     (v.t[start - 1] >= K_CLASS && v.t[start - 1] <= K_ENUM))) {
+        start--;
+    }
+    if (!start || (after != '>' && after != ',' && after != K_CONST && after != K_NOEXCEPT && after != TK_ELLIPSIS)) {
+        return false;
+    }
+    for (i = start; i-- > 0;) { // the '<' around it
+        uint16_t t = v.t[i];
+        if (t == '<') {
+            return is_bracket(v, i);
+        }
+        if (t == '>') {
+            uint32_t angles = angles_start(v, i);
+            if (!angles) {
+                return false;
+            }
+            i = angles;
+        } else if (t == ')' || t == ']' || t == '}') {
+            if (!v.match || v.match[i] == NONE) {
+                return false;
+            }
+            i = v.match[i];
+        } else if (t == '(' || t == '[' || t == '{' || t == ';' || (t == '=' && i + 1 == start)) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// "FType(const FType &) = delete;", which a macro puts into the class.
+bool Resolver::declares_constructor(const View &v, uint32_t start, uint32_t open) {
+    if (v.at(open) != '(') {
+        return false;
+    }
+    uint32_t behind = skip_group(v, open) + 1;
+    if (v.at(behind) == '=' && (v.at(behind + 1) == K_DELETE || v.at(behind + 1) == K_DEFAULT)) {
+        return true;
+    }
+    uint16_t before = start ? v.t[start - 1] : uint16_t(0);
+    bool starts = !before || before == ';' || before == '{' || before == '}' || before == ':' || before == K_EXPLICIT ||
+                  before == K_CONSTEXPR || before == K_INLINE || before == K_FORCEINLINE;
+    if (!starts || v.t == body->view.t) { // else the index has a symbol for it
+        return false;
+    }
+    if (body->symbol != NONE &&
+        (is_function_kind(ix.decls[body->symbol].kind) || ix.decls[body->symbol].kind == CBM_SYM_MACRO)) {
+        return v.at(behind) == '{';
+    }
+    uint32_t around = brace_around(v, start); // of a function?
+    return around == NONE || !around || (v.t[around - 1] != ')' && v.t[around - 1] != ']');
+}
+
 Use Resolver::resolve_object_once(Body &b, uint32_t i) {
     const View &v = b.view;
     const Context &c = b.context;
@@ -227,7 +298,8 @@ Use Resolver::resolve_object_once(Body &b, uint32_t i) {
         bool other = b.symbol != NONE && b.origin[i] == ix.decls[b.symbol].name_token; // it is declared here
         bool statement = after == '{' && (before == K_CLASS || before == K_STRUCT || before == ':' ||
                                           before == TK_ARROW || before == K_ENUM);
-        return other || statement ? use : constructs(cls, argument_types(v, behind, c), after == '{');
+        bool type = only_names_type(v, start, behind) || declares_constructor(v, start, behind);
+        return other || statement || type ? use : constructs(cls, argument_types(v, behind, c), after == '{');
     }
     if (before == K_NEW ||
         (before == ')' && v.match[start - 1] != NONE && v.match[start - 1] && v.t[v.match[start - 1] - 1] == K_NEW)) {

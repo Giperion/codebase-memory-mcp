@@ -341,8 +341,7 @@ CBMHashTable *cbm_pkgmap_build(cbm_pkg_entries_t *worker_entries, int worker_cou
 /* Collect the entries of every manifest under the repository. */
 int cbm_pkgmap_scan_repo(const char *repo_path, cbm_pkg_entries_t *entries, char **excluded_dirs,
                          int excluded_count);
-/* Build pkgmap by walking the repository for its manifests; NULL without a
- * walk when the run indexes no Rust file, the only language that reads it. */
+/* Build pkgmap from the manifests above the Rust files of the run; NULL when there is none. */
 CBMHashTable *cbm_pkgmap_build_from_repo(const cbm_pipeline_ctx_t *ctx);
 
 /* Free pkgmap and all owned strings. */

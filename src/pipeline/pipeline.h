@@ -58,6 +58,10 @@ void cbm_pipeline_set_background(cbm_pipeline_t *p, bool background);
  * and its strings are borrowed until the pipeline is freed. */
 void cbm_pipeline_set_selection(cbm_pipeline_t *p, const cbm_source_selection_t *selection);
 
+/* Leave out C and C++: the index of names and references answers for them (src/refs). Everything in
+ * the pipeline that knows these languages still works without this call. */
+void cbm_pipeline_leave_out_c_family(cbm_pipeline_t *p);
+
 /* Resolve the worker policy for this pipeline, including environment
  * overrides. */
 int cbm_pipeline_worker_count(const cbm_pipeline_t *p);

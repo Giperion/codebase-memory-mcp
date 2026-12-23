@@ -420,6 +420,26 @@ static void exe_snapshot(const char *path, char *out, size_t size) {
     cbm_closedir(dir);
 }
 
+/* The graph of C# and Rust is built behind the answer of index_repository. */
+static bool session_wait_for_graph(mcp_session_t *session, const char *root, const char *name) {
+    char args[CBM_SZ_2K];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"%s%s%s,\"status\":true}", root,
+             name ? ",\"name\":\"" : "", name ? name : "", name ? "\"" : "");
+    ULONGLONG deadline = GetTickCount64() + EXE_EXIT_TIMEOUT_MS;
+    while (GetTickCount64() < deadline) {
+        bool is_error = false;
+        char *text = session_call(session, "index_repository", args, &is_error);
+        bool done = text && strstr(text, "\"state\":\"succeeded\"");
+        bool goes_on = text && strstr(text, "\"state\":\"running\"");
+        free(text);
+        if (done || !goes_on) {
+            return done;
+        }
+        Sleep(20);
+    }
+    return false;
+}
+
 /* ── Tests ─────────────────────────────────────────────────────── */
 
 TEST(exe_mcp_session_over_stdio) {
@@ -437,9 +457,9 @@ TEST(exe_mcp_session_over_stdio) {
     yyjson_doc_free(doc);
 
     static const char *const tools[] = {
-        "index_repository", "find_symbol",         "search_graph",  "trace_path",
-        "get_code_snippet", "get_file_outline",    "list_projects", "delete_project",
-        "index_status",     "check_index_coverage"};
+        "index_repository",     "find_symbol",      "find_references", "search_graph",
+        "trace_path",           "get_code_snippet", "get_file_outline", "list_projects",
+        "delete_project",       "index_status",     "check_index_coverage"};
     const size_t tool_count = sizeof(tools) / sizeof(tools[0]);
     ASSERT_TRUE(
         session_send(&session, "{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":\"tools/list\"}\n"));
@@ -481,6 +501,8 @@ TEST(exe_mcp_session_over_stdio) {
                                "{\"project\":\"session\",\"function_name\":\"StartEngine\","
                                "\"direction\":\"outbound\"}",
                                "ReadGauge"));
+    ASSERT_TRUE(session_expect(&session, "find_references",
+                               "{\"name\":\"ReadGauge\",\"relation\":\"callers\"}", "StartEngine"));
     /* Without auto_watch, which is off by default, nothing watches the project. */
     ASSERT_TRUE(session_expect(&session, "index_status",
                                "{\"project\":\"session\",\"format\":\"json\"}", "\"no_watcher\""));
@@ -506,6 +528,7 @@ TEST(exe_indexes_project_with_cyrillic_names) {
             snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", fx.project);
             ASSERT_TRUE(
                 session_expect(&session, "index_repository", args, "\"status\":\"indexed\""));
+            ASSERT_TRUE(session_wait_for_graph(&session, fx.project, NULL));
         }
         /* The project answers to its real path. */
         ASSERT_TRUE(session_expect(&session, "list_projects", "{\"format\":\"json\"}", fx.project));
@@ -520,9 +543,10 @@ TEST(exe_indexes_project_with_cyrillic_names) {
             {"search_graph", "\"query\":\"ENGINE_LIMIT\"", "Исходники/Двигатель.h"},
             {"get_code_snippet", "\"qualified_name\":\"StartEngine\"", "ReadGauge() + speed"},
             {"get_file_outline", "\"file_path\":\"Исходники/Движок.cpp\"", "StartEngine"},
+            {"find_references", "\"name\":\"StartEngine\"", "ЗапуститьДвигатель"},
             {"trace_path", "\"function_name\":\"StartEngine\",\"direction\":\"inbound\"",
              "ЗапуститьДвигатель"},
-            {"check_index_coverage", "\"paths\":[\"Исходники/Движок.cpp\"]", "metadata_match"},
+            {"check_index_coverage", "\"paths\":[\"Исходники/Движок.cpp\"]", "current"},
         };
         for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
             snprintf(args, sizeof(args), "{\"project\":\"%s\",%s}", fx.project, calls[i].rest);
@@ -876,6 +900,7 @@ TEST(exe_server_ends_when_client_is_killed) {
 }
 
 SUITE(exe) {
+    (void)cbm_unsetenv("CBM_OLD_C_GRAPH"); /* the program as people run it */
     RUN_TEST(exe_mcp_session_over_stdio);
     RUN_TEST(exe_indexes_project_with_cyrillic_names);
     RUN_TEST(exe_cli_accepts_cyrillic_arguments);
@@ -885,4 +910,5 @@ SUITE(exe) {
     RUN_TEST(exe_async_index_job);
     RUN_TEST(exe_config_turns_auto_watch_on);
     RUN_TEST(exe_server_ends_when_client_is_killed);
+    (void)cbm_setenv("CBM_OLD_C_GRAPH", "1", 1); /* see test_main.c */
 }

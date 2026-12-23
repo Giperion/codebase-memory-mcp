@@ -4,8 +4,10 @@
 #define CBM_MCP_NAMES_H
 
 #include "discover/discover.h"
+#include "names/name_index.h"
 #include "names/name_project.h"
 #include "names/name_stage.h"
+#include "refs/refs.h"
 #include "store/store.h"
 
 #include <stdatomic.h>
@@ -28,6 +30,8 @@ void cbm_names_run(cbm_names_run_t *run, const char *args, const char *project, 
 /* The object "names" of an index_repository answer. */
 void cbm_names_run_describe(const cbm_names_run_t *run, yyjson_mut_doc *doc, yyjson_mut_val *root);
 void cbm_names_run_free(cbm_names_run_t *run);
+/* What the last run chose, for a graph stage of its own. False if there was none. */
+bool cbm_names_run_load(cbm_names_run_t *run, const char *args, const char *project);
 
 /* The object "names" of index_status. False if the project has no name index. */
 bool cbm_names_describe_project(const char *project, yyjson_mut_doc *doc, yyjson_mut_val *root);
@@ -40,11 +44,27 @@ void cbm_name_cache_free(cbm_name_cache_t *cache);
 /* Lets go of the open file, so that it can be deleted. */
 void cbm_name_cache_drop(cbm_name_cache_t *cache);
 
+/* The open index and the description of the project; NULL if there is none. Valid until the next call for another
+ * project or a newer index. */
+const cbm_name_index_t *cbm_name_cache_index(cbm_name_cache_t *cache, const char *project);
+const cbm_name_project_t *cbm_name_cache_project(const cbm_name_cache_t *cache);
+/* The references of the same index, opened when they are first needed. NULL: *why says what is wrong. */
+cbm_refs_t *cbm_name_cache_refs(cbm_name_cache_t *cache, const char *project, const char **why);
+/* Closes the references if they have grown too large; they are opened again when needed. */
+void cbm_name_cache_trim(cbm_name_cache_t *cache);
+/* Closes them in any case: after a question broke them. */
+void cbm_name_cache_close_refs(cbm_name_cache_t *cache);
+
 /* The project to ask when the caller names none: the one that `directory` lies in, else the only one. free() it. */
 char *cbm_names_default_project(const char *directory);
 
-/* The answer of find_symbol as JSON, or NULL with *error (free() both). */
-char *cbm_names_find(cbm_name_cache_t *cache, const char *project, const char *args, char **error);
+/* "function,class" as a bit mask of cbm_sym_kind_t. False and *error if a word is unknown; NULL or "" = 0 = all. */
+bool cbm_names_parse_kinds(const char *text, uint32_t *kinds, char **error);
+/* What helps to choose between symbols or to use them: "virtual non-public". */
+void cbm_names_describe_flags(uint8_t kind, uint16_t flags, char *text, size_t cap);
+
+/* The answer of find_symbol as JSON, or NULL with *error (free() both). `notice`: see cbm_code_request_t. */
+char *cbm_names_find(cbm_name_cache_t *cache, const char *project, const char *args, const char *notice, char **error);
 
 /* Rows as cbm_store_get_file_outline returns them. False if the index does not have the file. */
 bool cbm_names_outline(cbm_name_cache_t *cache, const char *project, const char *path, const char *const *labels,

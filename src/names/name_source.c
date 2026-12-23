@@ -256,17 +256,28 @@ const cbm_lang_module_t *cbm_source_lang(const char *path, const cbm_source_t *s
 }
 
 static __declspec(noinline) void call_scan(const cbm_lang_module_t *lang, const char *path, const cbm_source_t *source,
-                                           cbm_sym_sink_t *sink) {
+                                           cbm_sym_sink_t *sink, cbm_token_sink_t *tokens) {
     cbm_test_fault("names", path);
     lang->scan(path, source->text, source->len, sink);
+    if (tokens && lang->tokenize) {
+        lang->tokenize(path, source->text, source->len, sink, tokens);
+    }
 }
 
 bool cbm_source_scan(const cbm_lang_module_t *lang, const char *path, const cbm_source_t *source,
                      cbm_sym_sink_t *sink) {
+    return cbm_source_scan_tokens(lang, path, source, sink, NULL);
+}
+
+bool cbm_source_scan_tokens(const cbm_lang_module_t *lang, const char *path, const cbm_source_t *source,
+                            cbm_sym_sink_t *sink, cbm_token_sink_t *tokens) {
     cbm_sym_sink_reset(sink);
+    if (tokens) {
+        cbm_token_sink_reset(tokens);
+    }
     unsigned long code = 0;
     __try {
-        call_scan(lang, path, source, sink);
+        call_scan(lang, path, source, sink, tokens);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         code = GetExceptionCode();
     }
@@ -274,7 +285,10 @@ bool cbm_source_scan(const cbm_lang_module_t *lang, const char *path, const cbm_
         _resetstkoflw();
     }
     if (code) {
-        cbm_sym_sink_init(sink); /* what it pointed to may be damaged: leaked on purpose */
+        cbm_sym_sink_init(sink); /* what they pointed to may be damaged: leaked on purpose */
+        if (tokens) {
+            cbm_token_sink_init(tokens);
+        }
     }
     return !code;
 }

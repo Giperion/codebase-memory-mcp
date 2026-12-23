@@ -1,0 +1,177 @@
+#include "mcp/folder_watch.h"
+
+#include "discover/discover.h"
+#include "foundation/win_utf8.h"
+#include "names/name_source.h"
+
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { BUFFER = 256 * 1024 /* also of the kernel: about 1,500 changes between two polls */ };
+
+struct cbm_folder_watch {
+    HANDLE folder;
+    OVERLAPPED pending;
+    bool waiting;
+    bool config_changed;
+    char *root;
+    const char **extensions; /* of C and C++; those of the user's config point into `config` */
+    cbm_userconfig_t *config;
+    DWORD *buffer;
+};
+
+/* Files that decide which others are indexed. */
+static bool is_setting(const char *name) {
+    static const char *const names[] = {".cbmignore", ".gitignore", ".codebase-memory.json"};
+    static const char *const tails[] = {".uproject", ".uplugin", ".target.cs", ".build.cs"};
+    size_t len = strlen(name);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (_stricmp(name, names[i]) == 0) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < sizeof(tails) / sizeof(tails[0]); i++) {
+        size_t tail = strlen(tails[i]);
+        if (len > tail && _stricmp(name + len - tail, tails[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool has_extension(const cbm_folder_watch_t *w, const char *name) {
+    size_t len = strlen(name);
+    for (const char **e = w->extensions; e && *e; e++) {
+
+        size_t tail = strlen(*e);
+        if (len > tail && _stricmp(name + len - tail, *e) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static unsigned look_at(cbm_folder_watch_t *w, const FILE_NOTIFY_EXTENDED_INFORMATION *change) {
+    if (change->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        /* A folder that comes or goes takes its files with it; that something changed in it, they say themselves. */
+        return change->Action == FILE_ACTION_MODIFIED ? 0 : CBM_CHANGED_ALL;
+    }
+    const wchar_t *name = change->FileName, *end = name + change->FileNameLength / sizeof(wchar_t);
+    for (const wchar_t *p = name; p < end; p++) {
+        name = *p == L'\\' ? p + 1 : name;
+    }
+    char text[4 * 260];
+    int len = WideCharToMultiByte(CP_UTF8, 0, name, (int)(end - name), text, sizeof(text) - 1, NULL, NULL);
+    if (len <= 0) {
+        return CBM_CHANGED_ALL;
+    }
+    text[len] = '\0';
+    if (is_setting(text)) {
+        w->config_changed |= _stricmp(text, ".codebase-memory.json") == 0;
+        return CBM_CHANGED_ALL;
+    }
+    const cbm_userconfig_t *previous = cbm_get_user_lang_config();
+    cbm_set_user_lang_config(w->config);
+    CBMLanguage lang = cbm_language_for_filename(text);
+    cbm_set_user_lang_config(previous);
+    unsigned changed = lang == CBM_LANG_CSHARP || lang == CBM_LANG_RUST ? CBM_CHANGED_GRAPH : 0;
+    return changed | (!w->extensions || has_extension(w, text) ? CBM_CHANGED_SYMBOLS : 0);
+}
+
+static bool load_config(cbm_folder_watch_t *w) {
+    free((void *)w->extensions);
+    cbm_userconfig_free(w->config);
+    w->config_changed = false;
+    w->config = cbm_userconfig_load(w->root);
+    const cbm_userconfig_t *previous = cbm_get_user_lang_config();
+    cbm_set_user_lang_config(w->config);
+    w->extensions = cbm_source_extensions();
+    cbm_set_user_lang_config(previous);
+    return w->extensions != NULL;
+}
+
+static bool start(cbm_folder_watch_t *w) {
+    const DWORD wanted = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
+                         FILE_NOTIFY_CHANGE_SIZE;
+    HANDLE event = w->pending.hEvent;
+    ResetEvent(event);
+    w->pending = (OVERLAPPED){.hEvent = event};
+    w->waiting = ReadDirectoryChangesExW(w->folder, w->buffer, BUFFER, TRUE, wanted, NULL, &w->pending, NULL,
+                                         ReadDirectoryNotifyExtendedInformation);
+    return w->waiting;
+}
+
+cbm_folder_watch_t *cbm_folder_watch_open(const char *root) {
+    cbm_folder_watch_t *w = calloc(1, sizeof(*w));
+    wchar_t *wide = cbm_path_to_wide(root);
+    if (!w || !wide) {
+        free(w);
+        free(wide);
+        return NULL;
+    }
+    w->folder = CreateFileW(wide, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    free(wide);
+    w->pending.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    w->buffer = malloc(BUFFER);
+    w->root = _strdup(root);
+    if (w->folder == INVALID_HANDLE_VALUE || !w->pending.hEvent || !w->buffer || !w->root || !load_config(w) ||
+        !start(w)) {
+        cbm_folder_watch_close(w);
+        return NULL;
+    }
+    return w;
+}
+
+unsigned cbm_folder_watch_poll(cbm_folder_watch_t *w) {
+    enum { MOST = 1000 };
+    unsigned changed = 0;
+    for (int i = 0; i < MOST; i++) {
+        DWORD bytes = 0;
+        if (w->waiting && !GetOverlappedResult(w->folder, &w->pending, &bytes, FALSE)) {
+            if (GetLastError() == ERROR_IO_INCOMPLETE) {
+                return changed;
+            }
+            bytes = 0;
+        }
+        if (!bytes) {
+            changed = CBM_CHANGED_ALL; /* too many at once, or the watch broke */
+        }
+        for (const char *p = (const char *)w->buffer; bytes;) {
+            const FILE_NOTIFY_EXTENDED_INFORMATION *change = (const void *)p;
+            changed |= look_at(w, change);
+            if (!change->NextEntryOffset) {
+                break;
+            }
+            p += change->NextEntryOffset;
+        }
+        if ((w->config_changed && !load_config(w)) || !start(w)) {
+            break; /* the next poll tries again */
+        }
+    }
+    return CBM_CHANGED_ALL;
+}
+
+void cbm_folder_watch_close(cbm_folder_watch_t *w) {
+    if (!w) {
+        return;
+    }
+    if (w->waiting) {
+        DWORD bytes;
+        CancelIoEx(w->folder, &w->pending);
+        GetOverlappedResult(w->folder, &w->pending, &bytes, TRUE);
+    }
+    if (w->folder != INVALID_HANDLE_VALUE) {
+        CloseHandle(w->folder);
+    }
+    if (w->pending.hEvent) {
+        CloseHandle(w->pending.hEvent);
+    }
+    free(w->buffer);
+    free((void *)w->extensions);
+    cbm_userconfig_free(w->config);
+    free(w->root);
+    free(w);
+}

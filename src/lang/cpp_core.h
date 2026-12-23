@@ -191,8 +191,10 @@ static void end_body(scanner_t *s, const char *end) {
         uint32_t line = line_at(s, offset_of(s, end));
         for (int32_t i = st->body_first; i >= 0 && i <= st->body_last; i++) {
             set_end_line(s, i, line);
+            set_end_offset(s, i, offset_of(s, end));
         }
         set_end_line(s, st->body_twin, line);
+        set_end_offset(s, st->body_twin, offset_of(s, end));
     }
     new_declaration(s);
 }
@@ -339,6 +341,10 @@ static void open_type(scanner_t *s, uint32_t key, const head_t *h, decl_t *d) {
         slice_t unnamed = {NULL, 0, token(s, key)->pos};
         own = add_symbol(s, kind, unnamed, none, d->flags | CBM_SYMF_DEFINITION);
     }
+    if (own >= 0) {
+        s->sink->items[own].decl_offset = declaration_start(s);
+        s->sink->items[own].body_offset = offset_of(s, s->p);
+    }
     slice_t name = h->has_name ? token_text(s, token(s, h->name.name)) : (slice_t){NULL, 0, 0};
     s->st.is_typedef = d->is_typedef;
     open_class(s, kind == CBM_SYM_ENUM ? IN_ENUM : IN_CLASS, own, name.text, name.len, '}');
@@ -369,6 +375,10 @@ static void open_namespace(scanner_t *s, uint32_t key) {
             set_parent(s, index, own >= 0 ? own : outer);
             own = index;
         }
+    }
+    if (own >= 0) {
+        s->sink->items[own].decl_offset = token(s, key)->pos;
+        s->sink->items[own].body_offset = offset_of(s, s->p);
     }
     scope_t *scope = push_scope(s, IN_NAMESPACE, own, '}');
     scope->indent = s->recovering ? line_indent(s, s->p) : 0;
@@ -529,6 +539,8 @@ static void pop_scope(scanner_t *s) {
         uint32_t line = line_at(s, offset_of(s, s->p));
         set_end_line(s, closed.own, line);
         set_end_line(s, closed.twin, line);
+        set_end_offset(s, closed.own, offset_of(s, s->p));
+        set_end_offset(s, closed.twin, offset_of(s, s->p));
     }
     if (closed.type) {
         after_type(s, &closed);
@@ -687,6 +699,9 @@ static bool read_template(scanner_t *s, const char *end) {
     }
     separate_line(s, KW_TEMPLATE);
     s->st.flags |= CBM_SYMF_TEMPLATE;
+    if (!s->st.template_pos) {
+        s->st.template_pos = offset_of(s, p);
+    }
     s->st.template_header = true;
     s->st.angles = 1;
     s->p = p + 1;
@@ -1060,6 +1075,7 @@ static void read_all(scanner_t *s) {
         const scope_t *scope = top_scope(s);
         s->broken |= scope->close != 0;
         set_end_line(s, scope->own, line_at(s, offset_of(s, s->end)));
+        set_end_offset(s, scope->own, offset_of(s, s->end));
         s->st.scopes--;
     }
 }

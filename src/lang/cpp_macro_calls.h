@@ -139,6 +139,9 @@ static void start_body(scanner_t *s, int32_t first, int32_t last) {
     st->body_last = last;
     st->body_twin = -1;
     st->body_indent = s->recovering ? line_indent(s, s->p) : 0;
+    for (int32_t i = first; i >= 0 && i <= last; i++) {
+        s->sink->items[i].body_offset = offset_of(s, s->p);
+    }
     s->p++;
 }
 
@@ -224,6 +227,7 @@ static void report_each(scanner_t *s, const cpp_macro_t *row, const token_t *gro
 static int32_t report_rows(scanner_t *s, const cpp_macro_t *row, int rows, const token_t *group, int32_t *last) {
     int32_t first = -1;
     *last = -1;
+    uint32_t before = s->sink->count;
     for (int i = 0; i < rows; i++) {
         argument_t a;
         if (i && row[i].arg == ARG_STRING && !get_argument(s, group, ARG_STRING, &a)) {
@@ -248,6 +252,10 @@ static int32_t report_rows(scanner_t *s, const cpp_macro_t *row, int rows, const
             set_end_line(s, index, line_at(s, group->end));
         }
     }
+    for (uint32_t i = before; i < s->sink->count; i++) {
+        s->sink->items[i].decl_offset = group->pos;
+        s->sink->items[i].end_offset = group->end;
+    }
     return first;
 }
 
@@ -267,6 +275,7 @@ static void close_macro_scope(scanner_t *s) {
     if (scope && !scope->close) {
         set_end_line(s, scope->own, line_at(s, offset_of(s, s->p)));
         set_end_line(s, scope->twin, line_at(s, offset_of(s, s->p)));
+        set_end_offset(s, scope->own, offset_of(s, s->p));
         s->st.scopes--;
     }
 }
@@ -320,6 +329,9 @@ static void open_block(scanner_t *s, const cpp_macro_t *row, const token_t *grou
     int32_t own = *brace == '{' || row->action != MA_NAMESPACE ? report_rows(s, row, 1, group, &last) : -1;
     if (*brace == '{' && s->st.scopes < MAX_SCOPES) {
         s->p = brace;
+        if (own >= 0) {
+            s->sink->items[own].body_offset = offset_of(s, brace);
+        }
         bool is_enum = row->action == MA_ENUM_BRACE;
         scope_kind_t kind = is_enum ? IN_ENUM : row->action == MA_NAMESPACE ? IN_NAMESPACE : IN_CLASS;
         const char *name = own >= 0 ? s->sink->items[own].name : NULL;

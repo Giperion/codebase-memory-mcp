@@ -52,6 +52,10 @@ typedef struct {
     uint32_t qualifier_len;
     int32_t parent;       /* index of the enclosing symbol in the same sink, -1 at file level */
     uint32_t name_offset; /* byte offset in the file of the name, or of the macro argument it was made from */
+    uint32_t decl_offset; /* where the declaration starts, with "template <" but without annotations; for a name that a
+                           * macro call makes: the '(' of the call */
+    uint32_t body_offset; /* its '{', 0 = none */
+    uint32_t end_offset;  /* behind its last character */
     uint32_t line;     /* 1-based line of the name; of the body if the name comes last: typedef struct { ... } Name */
     uint32_t end_line; /* last line of the definition */
     uint16_t flags;    /* CBM_SYMF_* */
@@ -78,6 +82,49 @@ int32_t cbm_sym_sink_add(cbm_sym_sink_t *sink);
 /* Copies text into the arena. NULL when out of memory. */
 const char *cbm_sym_sink_text(cbm_sym_sink_t *sink, const char *text, size_t len);
 
+/* ---- references: the source as tokens ----
+ * A language that has them can be asked who uses a name (refs/refs.h). A token below CBM_FIRST_NAME means whatever the
+ * language wants; the others are names: names[token - CBM_FIRST_NAME]. */
+enum { CBM_FIRST_NAME = 256, CBM_MAX_FILE_NAMES = 65536 - CBM_FIRST_NAME };
+
+typedef struct {
+    const char *text; /* points into the source; not terminated */
+    uint64_t hash;    /* cbm_name_hash() */
+    uint32_t len;
+} cbm_token_name_t;
+
+enum {
+    CBM_PLACE_QUALIFIED = 1, /* the scope is written at the definition itself: "A::f" */
+    CBM_PLACE_MADE = 2,      /* the name does not stand at `name`: a macro makes it */
+    CBM_PLACE_OPEN = 4       /* its members belong to the scope around as well: a plain enum */
+};
+typedef struct {
+    uint32_t name, decl, body, end; /* token numbers; body: its '{', UINT32_MAX = none; end: behind it */
+    uint8_t marks;                  /* CBM_PLACE_* */
+} cbm_token_place_t;
+
+/* Per-thread output buffer, reused from file to file. */
+typedef struct {
+    uint16_t *tokens;
+    uint32_t *positions; /* of each token: byte offset in the source */
+    uint32_t count, cap;
+    uint8_t *lines; /* tokens on each line; 255 = 255 of them and more in the next entry */
+    uint32_t line_count, line_cap;
+    cbm_token_name_t *names; /* each name of the file once */
+    uint32_t name_count, name_cap;
+    cbm_token_place_t *places; /* one per symbol */
+    uint32_t place_count, place_cap;
+    uint16_t *links; /* index in `names`: files that the source includes, as written */
+    uint32_t link_count, link_cap;
+    void *scratch;  /* one malloc block of the module */
+    bool truncated; /* more than CBM_MAX_FILE_NAMES names: the last ones are missing */
+    bool failed;    /* out of memory */
+} cbm_token_sink_t;
+
+void cbm_token_sink_init(cbm_token_sink_t *sink);
+void cbm_token_sink_reset(cbm_token_sink_t *sink); /* keep the memory, drop the contents */
+void cbm_token_sink_free(cbm_token_sink_t *sink);
+
 typedef struct {
     const char *name;              /* "c++", stable: stored in the index */
     const char *const *extensions; /* with the dot, lower case, NULL-terminated */
@@ -85,6 +132,9 @@ typedef struct {
     /* `source` has `len` bytes followed by at least 32 readable zero bytes. `path` is for diagnostics and for rules
      * that depend on the file name; it may be NULL. */
     void (*scan)(const char *path, const char *source, size_t len, cbm_sym_sink_t *sink);
+    /* The same source as tokens, after scan() gave its symbols. NULL if the language has no references. */
+    void (*tokenize)(const char *path, const char *source, size_t len, const cbm_sym_sink_t *symbols,
+                     cbm_token_sink_t *out);
 } cbm_lang_module_t;
 
 /* All modules, NULL-terminated. A module without scan() (C#, Rust, Verse later) is not listed until it has one. */

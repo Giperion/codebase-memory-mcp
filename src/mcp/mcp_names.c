@@ -18,6 +18,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <psapi.h>
+
 static char *format_text(const char *format, ...) {
     va_list args, copy;
     va_start(args, format);
@@ -262,6 +264,33 @@ void cbm_names_run_describe(const cbm_names_run_t *run, yyjson_mut_doc *doc, yyj
     add_text(doc, names, "error", run->refusal ? run->refusal : r->error);
 }
 
+bool cbm_names_run_load(cbm_names_run_t *run, const char *args, const char *project) {
+    *run = (cbm_names_run_t){0};
+    cbm_name_project_t *p = &run->project;
+    cbm_name_project_t last = {0};
+    cbm_third_party_t third_party;
+    if (!cbm_name_project_load(project, p) || !cbm_third_party_parse(p->third_party, &third_party)) {
+        cbm_names_run_free(run);
+        return false;
+    }
+    /* The files to leave out are chosen anew: some may have changed, and this attempt may add one. */
+    last.program = p->program;
+    last.graph_skips = p->graph_skips;
+    last.graph_skip_count = p->graph_skip_count;
+    p->graph_skips = NULL;
+    p->graph_skip_count = 0;
+    take_graph_skips(p, &last, args);
+    last.program = NULL;
+    cbm_name_project_free(&last);
+    run->published = true;
+    run->report.uproject = p->uproject_used ? _strdup(p->uproject_used) : NULL;
+    if (!cbm_name_project_save(p) || !set_selection(run, third_party)) {
+        cbm_names_run_free(run);
+        return false;
+    }
+    return true;
+}
+
 void cbm_names_run_free(cbm_names_run_t *run) {
     cbm_name_project_free(&run->project);
     cbm_name_report_free(&run->report);
@@ -279,6 +308,14 @@ bool cbm_names_describe_project(const char *project, yyjson_mut_doc *doc, yyjson
     yyjson_mut_obj_add_str(doc, names, "status", cbm_name_project_exists(project) ? "ready" : "missing");
     add_text(doc, names, "indexed_at", p.indexed_at);
     add_project(doc, names, &p);
+    if (p.graph_skip_count) { /* files of C# and Rust that broke the graph stage, until they change */
+        yyjson_mut_val *list = yyjson_mut_obj_add_arr(doc, root, "graph_without");
+        for (size_t i = 0; i < p.graph_skip_count; i++) {
+            char *text = format_text("%s: %s", p.graph_skips[i].path, p.graph_skips[i].phase);
+            yyjson_mut_arr_add_strcpy(doc, list, text ? text : "");
+            free(text);
+        }
+    }
     cbm_name_project_free(&p);
     return true;
 }
@@ -288,6 +325,7 @@ bool cbm_names_describe_project(const char *project, yyjson_mut_doc *doc, yyjson
 struct cbm_name_cache {
     cbm_name_project_t project;
     cbm_name_index_t *index;
+    cbm_refs_t *refs;
     WIN32_FILE_ATTRIBUTE_DATA stamp;
 };
 
@@ -297,6 +335,7 @@ cbm_name_cache_t *cbm_name_cache_new(void) {
 
 void cbm_name_cache_drop(cbm_name_cache_t *cache) {
     if (cache) {
+        cbm_refs_close(cache->refs);
         cbm_name_index_close(cache->index);
         cbm_name_project_free(&cache->project);
         *cache = (cbm_name_cache_t){0};
@@ -333,6 +372,41 @@ static const cbm_name_index_t *open_index(cbm_name_cache_t *cache, const char *p
         cache->stamp = stamp;
     }
     return cache->index;
+}
+
+const cbm_name_index_t *cbm_name_cache_index(cbm_name_cache_t *cache, const char *project) {
+    return open_index(cache, project);
+}
+
+const cbm_name_project_t *cbm_name_cache_project(const cbm_name_cache_t *cache) {
+    return cache && cache->index ? &cache->project : NULL;
+}
+
+cbm_refs_t *cbm_name_cache_refs(cbm_name_cache_t *cache, const char *project, const char **why) {
+    char path[CBM_SZ_4K];
+    *why = "there is no index";
+    if (!open_index(cache, project) || !cbm_name_project_index_path(project, path, sizeof(path))) {
+        return NULL;
+    }
+    if (!cache->refs) {
+        cache->refs = cbm_refs_open(path, 0, why);
+    }
+    return cache->refs;
+}
+
+void cbm_name_cache_close_refs(cbm_name_cache_t *cache) {
+    cbm_refs_close(cache->refs);
+    cache->refs = NULL;
+}
+
+void cbm_name_cache_trim(cbm_name_cache_t *cache) {
+    static const size_t MOST = (size_t)2 << 30; /* what is known about classes only grows */
+    PROCESS_MEMORY_COUNTERS memory = {0};
+    if (cache && cache->refs && GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)) &&
+        memory.PagefileUsage > MOST) {
+        cbm_name_cache_close_refs(cache);
+        cbm_mem_collect();
+    }
 }
 
 static bool contains_path(const char *root, const char *path) {
@@ -425,26 +499,35 @@ static void add_flag(char *text, size_t cap, const char *flag) {
     snprintf(text + used, cap - used, "%s%s", used ? " " : "", flag);
 }
 
-/* Only what helps to choose between the answers or to use the symbol. */
-static void describe_flags(const cbm_name_hit_t *hit, char *text, size_t cap) {
+bool cbm_names_parse_kinds(const char *text, uint32_t *kinds, char **error) {
+    bool known = parse_kinds(text, kinds);
+    if (!known) {
+        *error = format_text("unknown kind '%s'; use type, class, struct, union, interface, enum, enum_member, alias, "
+                             "delegate, function, method, field, variable, macro, namespace or test",
+                             text);
+    }
+    return known;
+}
+
+void cbm_names_describe_flags(uint8_t kind, uint16_t flags, char *text, size_t cap) {
     text[0] = '\0';
-    bool callable = hit->kind == CBM_SYM_FUNCTION || hit->kind == CBM_SYM_METHOD;
-    if (hit->flags & CBM_SYMF_FORWARD) {
+    bool callable = kind == CBM_SYM_FUNCTION || kind == CBM_SYM_METHOD;
+    if (flags & CBM_SYMF_FORWARD) {
         add_flag(text, cap, "forward");
     }
-    if (callable && !(hit->flags & CBM_SYMF_DEFINITION)) {
+    if (callable && !(flags & CBM_SYMF_DEFINITION)) {
         add_flag(text, cap, "declaration");
     }
-    if (hit->flags & CBM_SYMF_DEPRECATED) {
+    if (flags & CBM_SYMF_DEPRECATED) {
         add_flag(text, cap, "deprecated");
     }
-    if (hit->flags & CBM_SYMF_NON_PUBLIC) {
+    if (flags & CBM_SYMF_NON_PUBLIC) {
         add_flag(text, cap, "non-public");
     }
-    if (hit->flags & CBM_SYMF_VIRTUAL) {
+    if (flags & CBM_SYMF_VIRTUAL) {
         add_flag(text, cap, "virtual");
     }
-    if (hit->flags & CBM_SYMF_REFLECTED) {
+    if (flags & CBM_SYMF_REFLECTED) {
         add_flag(text, cap, "reflected");
     }
 }
@@ -453,7 +536,7 @@ static void add_hits(yyjson_mut_doc *doc, yyjson_mut_val *root, const cbm_name_r
     char flags[128];
     bool any_flags = false;
     for (int i = 0; i < result->count && !any_flags; i++) {
-        describe_flags(&result->hits[i], flags, sizeof(flags));
+        cbm_names_describe_flags(result->hits[i].kind, result->hits[i].flags, flags, sizeof(flags));
         any_flags = flags[0] != '\0';
     }
     yyjson_mut_val *rows = yyjson_mut_obj_add_arr(doc, root, "symbols");
@@ -466,7 +549,7 @@ static void add_hits(yyjson_mut_doc *doc, yyjson_mut_val *root, const cbm_name_r
         yyjson_mut_obj_add_strcpy(doc, row, "scope", hit->scope);
         yyjson_mut_obj_add_strcpy(doc, row, "at", at ? at : "");
         if (any_flags) {
-            describe_flags(hit, flags, sizeof(flags));
+            cbm_names_describe_flags(hit->kind, hit->flags, flags, sizeof(flags));
             yyjson_mut_obj_add_strcpy(doc, row, "flags", flags);
         }
         free(at);
@@ -487,12 +570,14 @@ static const char *nothing_found_hint(const cbm_name_project_t *project, const c
     return "Not in the indexed files. Try a shorter fragment; a name may also be glued together by macros: grep.";
 }
 
-static char *answer(const cbm_name_project_t *project, const cbm_name_query_t *query, const cbm_name_result_t *result) {
+static char *answer(const cbm_name_project_t *project, const cbm_name_query_t *query, const cbm_name_result_t *result,
+                    const char *notice) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "project", project->name);
     yyjson_mut_obj_add_str(doc, root, "root", project->root);
+    add_text(doc, root, "outdated", notice);
     yyjson_mut_obj_add_uint(doc, root, "total", result->total);
     yyjson_mut_obj_add_int(doc, root, "shown", result->count);
     if (result->count) {
@@ -507,7 +592,8 @@ static char *answer(const cbm_name_project_t *project, const cbm_name_query_t *q
     return json;
 }
 
-static char *search(cbm_name_cache_t *cache, const char *project, cbm_name_query_t *query, char **error) {
+static char *search(cbm_name_cache_t *cache, const char *project, cbm_name_query_t *query, const char *notice,
+                    char **error) {
     const cbm_name_index_t *index = open_index(cache, project);
     cbm_name_result_t result;
     if (!index) {
@@ -521,7 +607,7 @@ static char *search(cbm_name_cache_t *cache, const char *project, cbm_name_query
         query->include_forward = true;
         done = cbm_name_index_search(index, query, &result);
     }
-    char *json = done ? answer(&cache->project, query, &result) : NULL;
+    char *json = done ? answer(&cache->project, query, &result, notice) : NULL;
     if (done) {
         cbm_name_result_free(&result);
     }
@@ -531,7 +617,7 @@ static char *search(cbm_name_cache_t *cache, const char *project, cbm_name_query
     return json;
 }
 
-char *cbm_names_find(cbm_name_cache_t *cache, const char *project, const char *args, char **error) {
+char *cbm_names_find(cbm_name_cache_t *cache, const char *project, const char *args, const char *notice, char **error) {
     enum { DEFAULT_LIMIT = 20, MAX_LIMIT = 200 };
     *error = NULL;
     char *name = cbm_mcp_get_string_arg(args, "name");
@@ -543,11 +629,7 @@ char *cbm_names_find(cbm_name_cache_t *cache, const char *project, const char *a
     char *json = NULL;
     if (!name || !name[strspn(name, " \t")]) {
         *error = _strdup("name is required: a fragment of the symbol's name");
-    } else if (!parse_kinds(kind, &kinds)) {
-        *error = format_text("unknown kind '%s'; use type, class, struct, union, interface, enum, enum_member, alias, "
-                             "delegate, function, method, field, variable, macro, namespace or test",
-                             kind);
-    } else {
+    } else if (cbm_names_parse_kinds(kind, &kinds, error)) {
         bool cpp = lang && (cbm_strcasecmp(lang, "cpp") == 0 || cbm_strcasecmp(lang, "c") == 0);
         cbm_name_query_t query = {.text = name,
                                   .kinds = kinds,
@@ -559,7 +641,7 @@ char *cbm_names_find(cbm_name_cache_t *cache, const char *project, const char *a
                                   .limit = limit < 1           ? 1
                                            : limit > MAX_LIMIT ? MAX_LIMIT
                                                                : limit};
-        json = search(cache, project, &query, error);
+        json = search(cache, project, &query, notice, error);
     }
     free(name);
     free(kind);

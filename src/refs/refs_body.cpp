@@ -1,0 +1,548 @@
+// The function around a place: its tokens without preprocessor lines, and the local names.
+#include "refs/refs_shared.h"
+
+#include "refs/refs_data.h"
+
+#include <algorithm>
+
+namespace refs {
+
+Resolver::Resolver(const RefIndex &ix, Shared &shared)
+    : ix(ix), shared(shared), cache(1u << 16), lookups(1u << 14), choices(1u << 16) {
+    auto name = [&](const char *text) { return ix.find_name(text); };
+    n_super = name(cbm_refs_names.super);
+    n_this_class = name(cbm_refs_names.this_class);
+    n_static_class = name(cbm_refs_names.static_class);
+    n_static_struct = name(cbm_refs_names.static_struct);
+    n_make = name(cbm_refs_names.make);
+    n_make_and_assign = name(cbm_refs_names.make_and_assign);
+    n_arrow = name("operator->");
+    n_star = name("operator*");
+    n_square = name("operator[]");
+    n_call = name("operator()");
+    n_begin = name("begin");
+    n_assign = name("operator=");
+    n_equal = name("operator==");
+    n_initializer_list = name("initializer_list");
+}
+Resolver::~Resolver() = default;
+
+void Resolver::read_regions(uint32_t file) const {
+    if (regions_file == file) {
+        return;
+    }
+    regions_file = file;
+    regions.clear();
+    const ni_file_t &f = ix.files[file];
+    for (uint32_t s = f.first; s < f.first + f.count; s++) {
+        regions.push_back({ix.decls[s].decl_token, s});
+    }
+    if (!std::is_sorted(regions.begin(), regions.end())) {
+        std::sort(regions.begin(), regions.end());
+    }
+}
+
+uint32_t Resolver::enclosing(uint32_t file, uint32_t token) const {
+    read_regions(file);
+    auto it = std::upper_bound(regions.begin(), regions.end(), std::pair<uint32_t, uint32_t>{token, NONE});
+    for (int tries = 0; it != regions.begin() && tries < 64; tries++) {
+        --it;
+        for (uint32_t s = it->second; s != NONE; s = ix.decls[s].parent) {
+            const ni_decl_t &sym = ix.decls[s];
+            if (sym.decl_token <= token && token < sym.end_token) {
+                return s;
+            }
+        }
+        if (ix.decls[it->second].kind != CBM_SYM_MACRO) {
+            break;
+        }
+    }
+    return NONE;
+}
+
+uint32_t Resolver::enclosing_scope(uint32_t file, uint32_t token) const {
+    uint32_t s = enclosing(file, token);
+    return s == NONE ? 0 : ix.decls[s].inner;
+}
+
+uint32_t Body::index_of(uint32_t token) const {
+    auto it = std::lower_bound(origin.begin(), origin.end(), token);
+    return it != origin.end() && *it == token ? uint32_t(it - origin.begin()) : NONE;
+}
+
+// Of a conditional all branches are taken if each has balanced brackets, else only the first.
+void Resolver::copy_tokens(uint32_t file, uint32_t first, uint32_t last, Body &b) {
+    struct Frame {
+        size_t out;
+        int braces, parens;
+        bool only_first;
+    };
+    std::vector<Frame> frames;
+    View v = file_view(file);
+    int braces = 0, parens = 0;
+    b.tokens.clear();
+    b.origin.clear();
+    auto skip_line = [&](uint32_t i) {
+        while (i < last && v.t[i] != TK_LINE_END) {
+            i++;
+        }
+        return i;
+    };
+    for (uint32_t i = first; i < last; i++) {
+        uint16_t t = v.t[i];
+        if (t >= TK_DEFINE && t <= TK_LINE_END) {
+            bool opens = t == TK_IF || t == TK_IFDEF || t == TK_IFNDEF;
+            if (opens) {
+                frames.push_back({b.tokens.size(), braces, parens, false});
+            } else if (t == TK_ENDIF || t == TK_ELSE_IF || t == TK_ELIF) {
+                if (frames.empty()) {
+                    i = t == TK_ELIF ? skip_line(i) : i;
+                    continue;
+                }
+                Frame &f = frames.back();
+                bool changed = braces != f.braces || parens != f.parens;
+                if (f.only_first) { // the end of a later branch
+                    if (changed) {
+                        b.tokens.resize(f.out);
+                        b.origin.resize(f.out);
+                        braces = f.braces;
+                        parens = f.parens;
+                    }
+                } else if (changed && t != TK_ENDIF) {
+                    int depth = 0; // drop the rest
+                    for (i++; i < last; i++) {
+                        depth += v.t[i] == TK_IF || v.t[i] == TK_IFDEF || v.t[i] == TK_IFNDEF;
+                        if (v.t[i] == TK_ENDIF && depth-- == 0) {
+                            break;
+                        }
+                    }
+                    frames.pop_back();
+                    continue;
+                }
+                if (t == TK_ENDIF) {
+                    frames.pop_back();
+                } else {
+                    f = {b.tokens.size(), braces, parens, true};
+                }
+            }
+            if (opens || t == TK_ELIF || t == TK_DEFINE || t == TK_INCLUDE || t == TK_INCLUDE_BY) {
+                i = skip_line(i);
+            }
+            continue;
+        }
+        braces += (t == '{') - (t == '}');
+        parens += (t == '(') - (t == ')');
+        b.tokens.push_back(t);
+        b.origin.push_back(i);
+    }
+    b.tokens.push_back(TK_END);
+    b.view = {b.tokens.data(), uint32_t(b.tokens.size() - 1), ix.local_names + ix.files[file].names, nullptr};
+}
+
+std::vector<uint32_t> Resolver::match_brackets(const std::vector<uint16_t> &tokens) {
+    std::vector<uint32_t> stack, match(tokens.size(), NONE);
+    for (uint32_t i = 0; i < tokens.size(); i++) {
+        uint16_t t = tokens[i];
+        if (t == '(' || t == '[' || t == '{') {
+            stack.push_back(i);
+        } else if (t == ')' || t == ']' || t == '}') {
+            uint16_t open = t == ')' ? '(' : t == ']' ? '[' : '{';
+            size_t n = stack.size();
+            while (n > 0 && tokens[stack[n - 1]] != open) {
+                n--;
+            }
+            if (n) {
+                match[i] = stack[n - 1];
+                match[stack[n - 1]] = i;
+                stack.resize(n - 1);
+            }
+        }
+    }
+    return match;
+}
+
+// Behind the statement that starts at i.
+uint32_t Resolver::statement_end(const View &v, uint32_t i) const {
+    for (; i < v.count; i++) {
+        uint16_t t = v.t[i];
+        if (t == '{') {
+            uint32_t close = skip_group(v, i);
+            return v.at(close + 1) == K_ELSE ? statement_end(v, close + 2) : close;
+        }
+        if (t == '(' || t == '[') {
+            i = skip_group(v, i);
+        } else if (t == ';') {
+            return v.at(i + 1) == K_ELSE ? statement_end(v, i + 2) : i;
+        } else if (t == '}') {
+            return i;
+        }
+    }
+    return v.count;
+}
+
+// If a declaration starts at i, notes the names it declares. Only the syntax counts: "A * B;" declares B.
+void Resolver::read_declaration(Body &b, uint32_t i, uint32_t scope_end, bool parameter) {
+    const View &v = b.view;
+    uint32_t type = i, j = i;
+    if (v.at(j) == K_USING && v.is_name(j + 1) && v.at(j + 2) == '=') {
+        b.locals.push_back({v.name(j + 1), j + 1, scope_end, j + 3, NONE, 0, 0, LOCAL_ALIAS, 0, {}});
+        return;
+    }
+    while ((v.at(j) >= K_CONST && v.at(j) <= K_REGISTER) || (v.at(j) >= K_TYPENAME && v.at(j) <= K_ENUM) ||
+           v.at(j) == K_TYPEDEF || (v.at(j) == '[' && v.at(j + 1) == '[')) {
+        j = v.at(j) == '[' ? skip_group(v, j) + 1 : j + 1;
+    }
+    bool is_typedef = v.at(i) == K_TYPEDEF;
+    bool is_auto = false;
+    if (v.at(j) >= K_VOID && v.at(j) <= K_AUTO) {
+        while (v.at(j) >= K_VOID && v.at(j) <= K_CONST) {
+            is_auto |= v.at(j) == K_AUTO;
+            j++;
+        }
+    } else if (v.at(j) == K_DECLTYPE && v.at(j + 1) == '(') {
+        j = skip_group(v, j + 1) + 1;
+    } else {
+        Path p;
+        if (!parse_path(v, j, false, p)) {
+            return;
+        }
+        j = p.next;
+        if (parameter && (v.at(j) == '=' || v.at(j) == ',')) {
+            return; // without a name
+        }
+    }
+    for (bool first = true;; first = false) {
+        uint8_t stars = 0;
+        for (; j < v.count; j++) {
+            uint16_t t = v.t[j];
+            if (t >= CBM_FIRST_NAME && v.at(j + 1) >= CBM_FIRST_NAME && is_annotation(v.name(j))) {
+                continue; // Type* RESTRICT Name
+            }
+            stars += t == '*';
+            if (t != '*' && t != '&' && t != TK_AND && t != K_CONST && t != K_VOLATILE && t != TK_ELLIPSIS) {
+                break;
+            }
+        }
+        if (first && is_auto && v.at(j) == '[') {
+            uint32_t close = skip_group(v, j), index = 0;
+            uint16_t next = v.at(close + 1);
+            if (next == '=' || next == ':' || next == '{' || next == '(') {
+                for (uint32_t k = j + 1; k < close; k++) {
+                    if (v.is_name(k)) {
+                        b.locals.push_back({v.name(k),
+                                            k,
+                                            scope_end,
+                                            type,
+                                            close + 2,
+                                            uint8_t(next == ':'),
+                                            uint8_t(index++),
+                                            LOCAL_BINDING,
+                                            0,
+                                            {}});
+                    }
+                }
+            }
+            return;
+        }
+        if (v.at(j) == '(' && v.at(j + 1) == '*' && v.is_name(j + 2) && v.at(j + 3) == ')' && v.at(j + 4) == '(') {
+            Local l = {v.name(j + 2), j + 2, scope_end, type, NONE, 0, 0, LOCAL_PLAIN, 2, {}};
+            l.result.kind = T_FUNCTION;
+            Type unknown;
+            unknown.why = WHY_NO_RESULT;
+            l.result.args = keep(unknown);
+            b.locals.push_back(l);
+            return;
+        }
+        if (!v.is_name(j)) {
+            return;
+        }
+        uint16_t next = v.at(j + 1);
+        bool fits = parameter ? next == ',' || next == ')' || next == '=' || next == '[' || next == TK_END ||
+                                    next >= CBM_FIRST_NAME
+                              : next == '=' || next == ';' || next == '{' || next == '(' || next == '[' ||
+                                    next == ',' || next == ')' || next == ':';
+        if (!fits) {
+            return;
+        }
+        Local l = {v.name(j), j, scope_end, type, NONE, stars, 0, LOCAL_PLAIN, 0, {}};
+        l.kind = is_typedef ? LOCAL_ALIAS : next == ':' ? LOCAL_RANGE : LOCAL_PLAIN;
+        if (next == '=' || next == ':' || next == '{' || next == '(') {
+            l.init = j + 2;
+        }
+        if (next == '[') {
+            l.pointers++;
+        }
+        l.parameter = parameter;
+        b.locals.push_back(l);
+        if (parameter || next == ':' || next == ')') {
+            return;
+        }
+        for (j++; j < v.count && v.t[j] != ',' && v.t[j] != ';' && v.t[j] != ')' && v.t[j] != '}'; j++) {
+            if (v.t[j] == '(' || v.t[j] == '[' || v.t[j] == '{') {
+                j = skip_group(v, j);
+            } else if (v.t[j] == '<') {
+                uint32_t behind = skip_angles(v, j);
+                j = behind && v.at(behind) == '(' ? behind - 1 : j;
+            }
+        }
+        if (v.at(j) != ',') {
+            return;
+        }
+        j++;
+    }
+}
+
+void Resolver::read_parameters(Body &b, uint32_t open, uint32_t scope_end) {
+    const View &v = b.view;
+    uint32_t close = skip_group(v, open);
+    for (uint32_t i = open + 1; i < close;) {
+        while (v.is_name(i) && v.at(i + 1) == '(' && shared.is_macro(v.name(i))) { // UPARAM(ref)
+            i = skip_group(v, i + 1) + 1;
+        }
+        read_declaration(b, i, scope_end, true);
+        for (; i < close && v.t[i] != ','; i++) {
+            if (v.t[i] == '(' || v.t[i] == '[' || v.t[i] == '{') {
+                i = skip_group(v, i);
+            } else if (v.t[i] == '<') {
+                uint32_t behind = skip_angles(v, i);
+                i = behind ? behind - 1 : i;
+            }
+        }
+        i++;
+    }
+}
+
+// DEFINE_FUNCTION(UActor::execFoo) { ... Stack ... }
+void Resolver::read_made_parameters(Body &b) {
+    const ni_decl_t &s = ix.decls[b.symbol];
+    body = nullptr;
+    std::unique_ptr<Expansion> e = made_by(s.file, s.decl_token);
+    for (uint32_t i = 0; e && i + 1 < e->view.count; i++) {
+        const View &v = e->view;
+        if (v.name(i) != s.name || v.t[i + 1] != '(') {
+            continue;
+        }
+        uint32_t close = skip_group(v, i + 1), next;
+        for (uint32_t k = i + 2; k < close; k = next_argument(v, k, close)) {
+            Type t = parse_type(v, k, close, b.context, next);
+            if (v.is_name(next)) {
+                Local l = {v.name(next), 0, b.view.count, NONE, NONE, 0, 0, LOCAL_PLAIN, 2, t};
+                b.locals.push_back(l);
+            }
+        }
+        break;
+    }
+}
+
+void Resolver::find_locals(Body &b) {
+    const View &v = b.view;
+    b.locals.clear();
+    const ni_decl_t &s = ix.decls[b.symbol];
+    uint32_t start = 0;
+    if (s.kind != CBM_SYM_MACRO) {
+        if ((s.flags & CBM_SYMF_VIA_MACRO) && is_function_kind(s.kind)) {
+            read_made_parameters(b);
+        }
+        uint32_t i = b.index_of(s.name_token);
+        i = i == NONE ? 0 : i;
+        if (v.at(i) == K_OPERATOR && v.at(i + 1) == '(') {
+            i += 3;
+        }
+        while (i < v.count && v.t[i] != '(' && v.t[i] != '{') {
+            i++;
+        }
+        if (v.at(i) == '(' && is_function_kind(s.kind)) {
+            read_parameters(b, i, v.count);
+        }
+        uint32_t body_start = s.body_token == NONE ? NONE : b.index_of(s.body_token);
+        start = body_start == NONE ? i : body_start;
+    }
+    std::vector<uint32_t> ends = {v.count};
+    bool begins = false, label = false;
+    uint32_t begins_at = NONE;
+    for (uint32_t i = start; i < v.count; i++) {
+        uint16_t t = v.t[i];
+        begins |= i == begins_at;
+        if ((t == K_STRUCT || t == K_CLASS) && v.is_name(i + 1) && i > start) {
+            uint32_t k = i + 1;
+            while (k < v.count && v.t[k] != '{' && v.t[k] != ';' && v.t[k] != '(' && v.t[k] != '=' && v.t[k] != '*' &&
+                   v.t[k] != '&') {
+                k++;
+            }
+            if (v.at(k) == '{') {
+                b.locals.push_back({v.name(i + 1), i + 1, ends.back(), i, k, 0, 0, LOCAL_CLASS, 2, {}});
+            }
+        }
+        if (t == '{' && i > start) { // a member function of a local class
+            uint32_t k = i - 1;
+            while (k > start &&
+                   (v.t[k] == K_CONST || v.t[k] == K_OVERRIDE || v.t[k] == K_NOEXCEPT || v.t[k] == K_FINAL)) {
+                k--;
+            }
+            uint32_t open = v.t[k] == ')' ? b.match[k] : uint32_t(NONE);
+            if (open != NONE && open > start + 1 && b.match[i] != NONE &&
+                (v.is_name(open - 1) || v.t[open - 1] == ')') &&
+                (v.t[open - 2] >= CBM_FIRST_NAME || v.t[open - 2] == '*' || v.t[open - 2] == '&' ||
+                 v.t[open - 2] == '>' || v.t[open - 2] == '(' ||
+                 (v.t[open - 2] >= K_VOID && v.t[open - 2] <= K_AUTO))) {
+                read_parameters(b, open, b.match[i]);
+            }
+        }
+        if (t == '{') {
+            ends.push_back(b.match[i] == NONE ? v.count : b.match[i]);
+            begins = true;
+        } else if (t == '}') {
+            if (ends.size() > 1) {
+                ends.pop_back();
+            }
+            begins = true;
+        } else if (t == ';' || t == K_ELSE || t == K_DO || t == K_TRY) {
+            begins = true;
+        } else if (t == ':' && label) {
+            begins = true;
+            label = false;
+        } else if (t == K_CASE || t == K_DEFAULT) {
+            label = true;
+            begins = false;
+        } else if (t == K_IF || t == K_FOR || t == K_WHILE || t == K_SWITCH || t == K_CATCH) {
+            uint32_t open = i + 1 + (v.at(i + 1) == K_CONSTEXPR);
+            if (v.at(open) == '(' && b.match[open] != NONE) {
+                begins_at = b.match[open] + 1;
+                read_declaration(b, open + 1, statement_end(v, begins_at), false);
+                i = open;
+            }
+            begins = false;
+        } else if (t == '[') {
+            uint16_t before = i ? v.t[i - 1] : uint16_t(0);
+            uint32_t close = b.match[i];
+            begins = false;
+            if (close == NONE || before >= CBM_FIRST_NAME || before == ')' || before == ']' || before == K_THIS ||
+                before == '[' || v.at(i + 1) == '[' || before == K_AUTO || before == '&' || before == TK_AND ||
+                before == '>' || before == TK_STRING) {
+                continue;
+            }
+            uint32_t j = close + 1;
+            uint32_t open = NONE;
+            if (v.at(j) == '<') {
+                uint32_t behind = skip_angles(v, j, true);
+                j = behind ? behind : j;
+            }
+            if (v.at(j) == '(') {
+                open = j;
+                j = skip_group(v, j) + 1;
+            }
+            for (uint32_t limit = j + 40; j < v.count && j < limit && v.t[j] != '{' && v.t[j] != ';' && v.t[j] != ')';
+                 j++) {}
+            if (v.at(j) != '{' || b.match[j] == NONE) {
+                continue;
+            }
+            for (uint32_t k = i + 1; k + 1 < close; k++) { // [Name = expression]
+                if (v.is_name(k) && v.t[k + 1] == '=') {
+                    b.locals.push_back({v.name(k), k, b.match[j], NONE, k + 2, 0, 0, LOCAL_PLAIN, 0, {}});
+                } else if (v.t[k] == '(' || v.t[k] == '{') {
+                    k = skip_group(v, k);
+                }
+            }
+            if (open != NONE) {
+                read_parameters(b, open, b.match[j]);
+            }
+        } else if (begins && t >= CBM_FIRST_NAME &&
+                   ((v.is_name(i + 1) && is_annotation(v.name(i))) ||
+                    (v.at(i + 1) == '(' && shared.is_macro(v.name(i)) && b.match[i + 1] != NONE &&
+                     v.at(b.match[i + 1] + 1) != ';' && v.at(b.match[i + 1] + 1) != '.' &&
+                     v.at(b.match[i + 1] + 1) != '{'))) {
+            // SCOPED_WARNING() <line end> FType Name; the macro does not end with a ';'
+            begins = v.at(i + 1) != '(';
+            begins_at = begins ? begins_at : b.match[i + 1] + 1;
+        } else if (begins && t >= CBM_FIRST_NAME && v.at(i + 1) == ':') { // a target of "goto"
+            begins = false;
+            begins_at = i + 2;
+        } else if (begins) {
+            if (t >= CBM_FIRST_NAME && v.at(i + 1) == '(' && is_annotation(v.name(i))) {
+                read_declaration(b, i + 2, ends.back(), false); // COOK_STAT(auto Timer = ...);
+            }
+            begins = false;
+            read_declaration(b, i, ends.back(), false);
+        }
+    }
+}
+
+// "using namespace A; void B::f()": the scope of B is A::B.
+uint32_t Resolver::find_scope(uint32_t scope, uint32_t file) {
+    if (!scope || class_of_scope(scope, file) != NONE) {
+        return scope;
+    }
+    const ni_scope_t &s = ix.scopes[scope];
+    for (uint32_t k : group(s.parent, s.name)) {
+        if (ix.decls[k].kind == CBM_SYM_NAMESPACE) {
+            return scope;
+        }
+    }
+    uint32_t parent = find_scope(s.parent, file);
+    Context c;
+    c.file = file;
+    c.scope = parent;
+    Found f = lookup(s.name, WANT_TYPE | WANT_NAMESPACE, c);
+    if (!f) {
+        f = lookup_anywhere(s.name, WANT_TYPE, c, -1);
+    }
+    uint32_t cls = f ? choose(f.group, WANT_TYPE | WANT_NAMESPACE, file) : uint32_t(NONE);
+    return cls == NONE ? scope : ix.decls[cls].inner;
+}
+
+void Resolver::load(uint32_t file, uint32_t token, uint32_t symbol, Body &b) {
+    if (b.file == file && b.symbol == symbol && token >= b.first && token < b.last && b.round == scratch_round) {
+        return;
+    }
+    begin();
+    b.round = scratch_round;
+    b.file = file;
+    b.symbol = symbol;
+    b.locals.clear();
+    b.known.clear();
+    b.context = Context();
+    b.context.file = file;
+    const ni_decl_t *s = symbol == NONE ? nullptr : &ix.decls[symbol];
+    bool whole = s && !(is_class_kind(s->kind) || s->kind == CBM_SYM_ENUM || s->kind == CBM_SYM_NAMESPACE);
+    if (whole) {
+        b.first = s->decl_token;
+        b.last = s->end_token;
+        b.context.scope = s->kind == CBM_SYM_MACRO ? 0 : s->scope;
+        b.context.declaration = symbol;
+        if (s->marks & CBM_PLACE_QUALIFIED) {
+            b.context.scope = find_scope(s->scope, file);
+        }
+        if (s->parent != NONE && s->kind != CBM_SYM_MACRO && !(s->marks & CBM_PLACE_QUALIFIED) &&
+            is_class_kind(ix.decls[s->parent].kind)) {
+            b.context.self.kind = T_CLASS;
+            b.context.self.symbol = s->parent;
+        }
+        if (is_function_kind(s->kind)) {
+            Function f = function(symbol);
+            b.context.constant = f.known && file_view(file).at(f.close + 1) == K_CONST;
+            b.last += b.last < ix.files[file].token_count; // the closing brace may be left out by the scanner
+        }
+    } else { // the declaration around the place
+        enum { REACH = 400 };
+        View v = file_view(file);
+        auto ends = [&](uint16_t t) { return t == ';' || t == '{' || t == '}' || t == TK_LINE_END; };
+        b.first = b.last = token;
+        while (b.first > 0 && token - b.first < REACH && !ends(v.t[b.first - 1])) {
+            b.first--;
+        }
+        while (b.last < v.count && b.last - token < REACH && !ends(v.t[b.last])) {
+            b.last++;
+        }
+        b.last = std::max(b.last, token + 1);
+        b.context.scope = s ? s->inner : 0;
+        b.context.declaration = symbol;
+    }
+    copy_tokens(file, b.first, b.last, b);
+    b.match = match_brackets(b.tokens);
+    b.view.match = b.match.data();
+    if (whole) {
+        find_locals(b);
+    }
+}
+
+} // namespace refs

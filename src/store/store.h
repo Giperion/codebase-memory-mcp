@@ -27,8 +27,10 @@ typedef struct cbm_store cbm_store_t;
  * rebuild (pipeline.c, format_change_reindex).
  *   1-7  the upstream formats.
  *   8    C-family/C#/Rust core: no tables or edge columns of the removed
- *        features (vectors, summaries, observed calls, url_path_gen). */
-#define CBM_INDEX_FORMAT_VERSION 8
+ *        features (vectors, summaries, observed calls, url_path_gen).
+ *   9    without C and C++, which src/refs answers for: a rebuild is much
+ *        faster than taking their files out one by one. */
+#define CBM_INDEX_FORMAT_VERSION 9
 #define CBM_STORE_CANCELLED (-3)
 #define CBM_STORE_SCAN_LIMIT (-4)
 

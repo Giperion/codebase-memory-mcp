@@ -1,567 +1,89 @@
-/* Joins the shards into one index file. The result does not depend on which shard got which file. */
-#include "names/name_internal.h"
+/* Writes the index file. Everything is filled in by many threads, each in its own part; what they write does not depend
+ * on their order. */
+#include "names/name_join.h"
 
 #include "names/name_match.h"
 #include "names/name_rank.h"
 #include "names/pool.h"
 
 enum {
-    NAME_PARTS = 256, /* names are made unique per part of the hash range */
     SYMBOL_PARTS = 1024,
-    SORT_CHUNK = 8192,
-    SMALL_LEVEL = 20000,
+    SYMBOL_CHUNK = 32768,
+    FILE_CHUNK = 32,
+    NAME_CHUNK = 4096,
     REPEATS_SHOWN = 2, /* overloads listed among the best hits per scope and file */
     REPEAT_LOOKBACK = 32
 };
 
 typedef struct {
-    uint64_t key;
-    const char *text;
-    uint32_t len, from; /* from: number before sorting */
-} name_row_t;
-
-typedef struct {
-    const char *path;
-    uint32_t shard, local;
-} file_row_t;
-
-typedef struct {
     uint64_t order; /* name, then the static part of the ranking */
-    uint64_t place; /* file, line */
-    uint32_t scope, end_line, meta, ordinal;
+    uint32_t file, line, decl;
 } symbol_row_t;
 
 typedef struct {
-    uint32_t shard, local;
-} name_ref_t;
-
-/* What finish() knows about one shard. */
-typedef struct {
-    uint32_t *names; /* local name -> name */
-    uint32_t *scopes;
-    uint32_t *files;
-    uint32_t *by_depth; /* scopes ordered by depth */
-    uint32_t depth_first[NI_MAX_DEPTH + 2];
-    uint32_t name_part[NAME_PARTS + 1];
-    uint32_t symbol_part[SYMBOL_PARTS + 1];
-} shard_map_t;
-
-typedef struct {
-    cbm_name_builder_t *b;
-    shard_map_t *maps;
-    int shards;
-    _Atomic bool failed;
-
-    name_ref_t *refs; /* all shard names, by part */
-    uint32_t part_first[NAME_PARTS + 1], part_names[NAME_PARTS], part_base[NAME_PARTS + 1];
-    name_row_t *part_rows; /* unique names, each part at part_first[] */
-    name_row_t *names;
-    uint32_t *name_ids; /* number before sorting -> name */
-    uint32_t name_count;
-
-    file_row_t *files;
-    uint32_t file_count;
-    uint64_t path_bytes;
-
-    ni_scope_t *scopes;
-    uint64_t *scope_keys;
-    uint32_t *level_first; /* per shard */
-    uint32_t scope_count, level_scopes, depth;
-
-    symbol_row_t *symbols;
+    ni_join_t join;
+    ni_output_t out;
     ni_fame_t *fame; /* per name */
-    uint32_t symbol_count;
+    symbol_row_t *symbols;
+    uint32_t (*parts)[SYMBOL_PARTS]; /* per chunk of declarations: first how many, then where */
     uint32_t symbol_first[SYMBOL_PARTS + 1];
+    uint32_t *cursor; /* per name: where the next file goes in NI_POSTINGS */
+} writer_t;
 
-    char *out;
-    uint64_t out_size;
-} join_t;
-
-static void parallel(int count, void (*run)(int index, void *context), void *ctx) {
-    cbm_pool_for(count, 0, run, ctx);
+static int chunks(uint64_t count, uint32_t size) {
+    return (int)((count + size - 1) / size);
 }
 
-/* ---- parallel merge sort ---- */
-
-typedef int (*compare_t)(const void *, const void *);
-
-typedef struct {
-    char *from, *to;
-    size_t count, size, run;
-    compare_t compare;
-} sort_t;
-
-static size_t smaller(size_t a, size_t b) {
-    return a < b ? a : b;
+static uint32_t chunk_end(int chunk, uint32_t size, uint32_t count) {
+    uint64_t end = (chunk + 1ull) * size;
+    return end < count ? (uint32_t)end : count;
 }
 
-static void sort_chunk(int i, void *ctx) {
-    sort_t *s = ctx;
-    size_t first = (size_t)i * s->run;
-    qsort(s->from + first * s->size, smaller(s->run, s->count - first), s->size, s->compare);
+static void *section(const writer_t *w, ni_section_t id) {
+    return w->out.base + ((const ni_header_t *)(const void *)w->out.base)->span[id].offset;
 }
 
-/* Merges a[] and b[] up to `limit` elements. */
-static void merge(const sort_t *s, const char *a, const char *a_end, const char *b, const char *b_end, char *to,
-                  size_t limit) {
-    for (; limit; limit--, to += s->size) {
-        const char **best = b == b_end || (a != a_end && s->compare(a, b) <= 0) ? &a : &b;
-        memcpy(to, *best, s->size);
-        *best += s->size;
-    }
-}
+/* ---- the layout ---- */
 
-/* How many elements of a[] are among the first `rank` of a[] and b[] together. */
-static size_t split(const sort_t *s, const char *a, size_t a_count, const char *b, size_t b_count, size_t rank) {
-    size_t low = rank > b_count ? rank - b_count : 0;
-    size_t high = smaller(rank, a_count);
-    while (low < high) {
-        size_t mid = low + (high - low) / 2;
-        if (s->compare(a + mid * s->size, b + (rank - mid - 1) * s->size) <= 0) {
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
-    }
-    return low;
-}
-
-/* Every task writes SORT_CHUNK elements of the output, so the last merges run in parallel too. */
-static void merge_chunk(int i, void *ctx) {
-    sort_t *s = ctx;
-    size_t first = (size_t)i * SORT_CHUNK;
-    size_t pair = first / (2 * s->run) * (2 * s->run);
-    const char *a = s->from + pair * s->size;
-    size_t a_count = smaller(s->run, s->count - pair);
-    const char *b = a + a_count * s->size;
-    size_t b_count = smaller(s->run, s->count - pair - a_count);
-    size_t skip_a = split(s, a, a_count, b, b_count, first - pair);
-    size_t skip_b = first - pair - skip_a;
-    merge(s, a + skip_a * s->size, a + a_count * s->size, b + skip_b * s->size, b + b_count * s->size,
-          s->to + first * s->size, smaller(SORT_CHUNK, s->count - first));
-}
-
-static bool parallel_sort(void *items, size_t count, size_t size, compare_t compare) {
-    if (count <= SORT_CHUNK) {
-        qsort(items, count, size, compare);
-        return true;
-    }
-    char *spare = malloc(count * size);
-    if (!spare) {
-        return false;
-    }
-    int chunks = (int)((count + SORT_CHUNK - 1) / SORT_CHUNK);
-    sort_t s = {items, spare, count, size, SORT_CHUNK, compare};
-    parallel(chunks, sort_chunk, &s);
-    for (; s.run < count; s.run *= 2) {
-        parallel(chunks, merge_chunk, &s);
-        char *swap = s.from;
-        s.from = s.to;
-        s.to = swap;
-    }
-    if (s.from != items) {
-        memcpy(items, s.from, count * size);
-    }
-    free(spare);
-    return true;
-}
-
-/* ---- names ---- */
-
-static uint32_t name_part_of(uint64_t hash) {
-    return (uint32_t)(hash >> 56);
-}
-
-static void count_names(int i, void *ctx) {
-    join_t *j = ctx;
-    const ni_shard_t *s = &j->b->shards[i];
-    for (uint32_t n = 0; n < s->name_count; n++) {
-        j->maps[i].name_part[name_part_of(s->names[n].hash)]++;
-    }
-}
-
-static void place_names(int i, void *ctx) {
-    join_t *j = ctx;
-    const ni_shard_t *s = &j->b->shards[i];
-    for (uint32_t n = 0; n < s->name_count; n++) {
-        j->refs[j->maps[i].name_part[name_part_of(s->names[n].hash)]++] = (name_ref_t){(uint32_t)i, n};
-    }
-}
-
-/* Turns the counts of all shards into the places where each shard writes. */
-static uint32_t to_places(join_t *j, size_t counters, int parts, uint32_t *part_first) {
-    uint32_t next = 0;
-    for (int part = 0; part < parts; part++) {
-        part_first[part] = next;
-        for (int i = 0; i < j->shards; i++) {
-            uint32_t *counter = (uint32_t *)((char *)&j->maps[i] + counters) + part;
-            uint32_t count = *counter;
-            *counter = next;
-            next += count;
-        }
-    }
-    return part_first[parts] = next;
-}
-
-static uint64_t name_key(const char *text, uint32_t len) {
-    uint64_t key = len;
-    for (uint32_t i = 0; i < 6; i++) {
-        key = key << 8 | (i < len ? (uint8_t)cbm_name_lower(text[i]) : 0);
-    }
-    return key;
-}
-
-static void unite_names(int part, void *ctx) {
-    join_t *j = ctx;
-    uint32_t first = j->part_first[part];
-    uint32_t count = j->part_first[part + 1] - first;
-    uint32_t slots = 16;
-    while (slots < count * 2ull && slots < 1u << 31) {
-        slots *= 2;
-    }
-    struct {
-        uint64_t hash;
-        uint32_t row;
-    } *table = calloc(slots, sizeof(*table));
-    if (!table) {
-        j->failed = true;
-        return;
-    }
-    name_row_t *rows = j->part_rows + first;
-    uint32_t used = 0;
+/* Counts the lengths and the characters of names [first, first + count). */
+static uint32_t count_lengths(const ni_join_t *j, uint32_t first, uint32_t count, uint64_t *text) {
+    uint32_t lengths = 0;
+    *text = 0;
     for (uint32_t i = first; i < first + count; i++) {
-        name_ref_t ref = j->refs[i];
-        const ni_new_name_t *name = &j->b->shards[ref.shard].names[ref.local];
-        uint32_t slot = (uint32_t)name->hash & (slots - 1);
-        for (; table[slot].row; slot = (slot + 1) & (slots - 1)) {
-            const name_row_t *row = &rows[table[slot].row - 1];
-            if (table[slot].hash == name->hash && row->len == name->len &&
-                memcmp(row->text, name->text, name->len) == 0) {
-                break;
-            }
-        }
-        if (!table[slot].row) {
-            rows[used] = (name_row_t){name_key(name->text, name->len), name->text, name->len, 0};
-            table[slot].hash = name->hash;
-            table[slot].row = ++used;
-        }
-        j->maps[ref.shard].names[ref.local] = table[slot].row - 1;
+        lengths += i == first || j->names[i].len != j->names[i - 1].len;
+        *text += j->names[i].len;
     }
-    j->part_names[part] = used;
-    free(table);
+    return lengths;
 }
 
-static int compare_names(const void *left, const void *right) {
-    const name_row_t *a = left;
-    const name_row_t *b = right;
-    if (a->key != b->key) {
-        return a->key < b->key ? -1 : 1;
-    }
-    return ni_compare_folded(a->text, a->len, b->text, b->len);
-}
-
-static void number_names(int i, void *ctx) {
-    join_t *j = ctx;
-    const ni_shard_t *s = &j->b->shards[i];
-    for (uint32_t n = 0; n < s->name_count; n++) {
-        uint32_t *name = &j->maps[i].names[n];
-        *name = j->name_ids[j->part_base[name_part_of(s->names[n].hash)] + *name];
-    }
-}
-
-static bool join_names(join_t *j) {
-    parallel(j->shards, count_names, j);
-    uint32_t total = to_places(j, offsetof(shard_map_t, name_part), NAME_PARTS, j->part_first);
-    j->refs = malloc((total + 1ull) * sizeof(*j->refs));
-    j->part_rows = malloc((total + 1ull) * sizeof(*j->part_rows));
-    if (!j->refs || !j->part_rows) {
-        return false;
-    }
-    parallel(j->shards, place_names, j);
-    parallel(NAME_PARTS, unite_names, j);
-    if (j->failed) {
-        return false;
-    }
-    for (int part = 0; part < NAME_PARTS; part++) {
-        name_row_t *rows = j->part_rows + j->part_first[part];
-        j->part_base[part] = j->name_count;
-        for (uint32_t i = 0; i < j->part_names[part]; i++) {
-            rows[i].from = j->name_count + i;
-        }
-        memmove(j->part_rows + j->name_count, rows, j->part_names[part] * sizeof(*rows));
-        j->name_count += j->part_names[part];
-    }
-    j->names = j->part_rows;
-    j->name_ids = malloc((j->name_count + 1ull) * sizeof(*j->name_ids));
-    if (!j->name_ids || !parallel_sort(j->names, j->name_count, sizeof(*j->names), compare_names)) {
-        return false;
-    }
-    for (uint32_t i = 0; i < j->name_count; i++) {
-        j->name_ids[j->names[i].from] = i;
-    }
-    parallel(j->shards, number_names, j);
-    return true;
-}
-
-/* ---- files ---- */
-
-static int compare_files(const void *left, const void *right) {
-    const file_row_t *a = left;
-    const file_row_t *b = right;
-    int order = ni_compare_folded(a->path, strlen(a->path), b->path, strlen(b->path));
-    return order ? order : a->shard != b->shard ? (a->shard < b->shard ? -1 : 1) : a->local < b->local ? -1 : 1;
-}
-
-static bool join_files(join_t *j) {
-    uint64_t total = 0;
-    for (int i = 0; i < j->shards; i++) {
-        total += j->b->shards[i].file_count;
-    }
-    j->files = total < UINT32_MAX ? malloc((total + 1) * sizeof(*j->files)) : NULL;
-    if (!j->files) {
-        return false;
-    }
-    for (int i = 0; i < j->shards; i++) {
-        const ni_shard_t *s = &j->b->shards[i];
-        for (uint32_t n = 0; n < s->file_count; n++) {
-            j->files[j->file_count++] = (file_row_t){s->files[n].path, (uint32_t)i, n};
-            j->path_bytes += strlen(s->files[n].path) + 1;
-        }
-    }
-    if (!parallel_sort(j->files, j->file_count, sizeof(*j->files), compare_files)) {
-        return false;
-    }
-    for (uint32_t i = 0; i < j->file_count; i++) {
-        j->maps[j->files[i].shard].files[j->files[i].local] = i;
-    }
-    return true;
-}
-
-/* ---- scopes: level by level, so that parents are numbered first ---- */
-
-static void sort_by_depth(int i, void *ctx) {
-    join_t *j = ctx;
-    const ni_shard_t *s = &j->b->shards[i];
-    shard_map_t *m = &j->maps[i];
-    for (uint32_t n = 0; n < s->scope_count; n++) {
-        m->depth_first[s->scopes[n].depth + 1]++;
-    }
-    for (int d = 0; d <= NI_MAX_DEPTH; d++) {
-        m->depth_first[d + 1] += m->depth_first[d];
-    }
-    uint32_t next[NI_MAX_DEPTH + 1];
-    memcpy(next, m->depth_first, sizeof(next));
-    for (uint32_t n = 0; n < s->scope_count; n++) {
-        m->by_depth[next[s->scopes[n].depth]++] = n;
-    }
-}
-
-static uint64_t scope_key(const join_t *j, int shard, uint32_t place) {
-    const ni_new_scope_t *scope = &j->b->shards[shard].scopes[j->maps[shard].by_depth[place]];
-    return (uint64_t)j->maps[shard].scopes[scope->parent] << 32 | j->maps[shard].names[scope->name];
-}
-
-static void collect_level(int i, void *ctx) {
-    join_t *j = ctx;
-    const shard_map_t *m = &j->maps[i];
-    uint64_t *to = j->scope_keys + j->level_first[i];
-    for (uint32_t n = m->depth_first[j->depth]; n < m->depth_first[j->depth + 1]; n++) {
-        *to++ = scope_key(j, i, n);
-    }
-}
-
-static int compare_keys(const void *left, const void *right) {
-    uint64_t a = *(const uint64_t *)left;
-    uint64_t b = *(const uint64_t *)right;
-    return a < b ? -1 : a > b;
-}
-
-/* The unique keys of the level are in scope_keys[0 .. level_scopes). */
-static void number_level(int i, void *ctx) {
-    join_t *j = ctx;
-    shard_map_t *m = &j->maps[i];
-    for (uint32_t n = m->depth_first[j->depth]; n < m->depth_first[j->depth + 1]; n++) {
-        uint64_t key = scope_key(j, i, n);
-        uint32_t low = 0;
-        for (uint32_t high = j->level_scopes; high - low > 1;) {
-            uint32_t mid = low + (high - low) / 2;
-            *(j->scope_keys[mid] <= key ? &low : &high) = mid;
-        }
-        m->scopes[m->by_depth[n]] = j->scope_count + low;
-    }
-}
-
-static bool join_level(join_t *j) {
-    uint32_t count = 0;
-    for (int i = 0; i < j->shards; i++) {
-        j->level_first[i] = count;
-        count += j->maps[i].depth_first[j->depth + 1] - j->maps[i].depth_first[j->depth];
-    }
-    int threads = count < SMALL_LEVEL ? 1 : 0;
-    cbm_pool_for(j->shards, threads, collect_level, j);
-    if (!parallel_sort(j->scope_keys, count, sizeof(uint64_t), compare_keys)) {
-        return false;
-    }
-    uint32_t unique = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        uint64_t key = j->scope_keys[i];
-        if (!unique || j->scope_keys[unique - 1] != key) {
-            j->scopes[j->scope_count + unique] = (ni_scope_t){(uint32_t)(key >> 32), (uint32_t)key};
-            j->scope_keys[unique++] = key;
-        }
-    }
-    j->level_scopes = unique;
-    cbm_pool_for(j->shards, threads, number_level, j);
-    j->scope_count += unique;
-    return true;
-}
-
-static bool join_scopes(join_t *j) {
-    uint64_t total = 1;
-    for (int i = 0; i < j->shards; i++) {
-        total += j->b->shards[i].scope_count;
-    }
-    j->scopes = total < UINT32_MAX ? malloc(total * sizeof(*j->scopes)) : NULL;
-    j->scope_keys = malloc(total * sizeof(*j->scope_keys));
-    j->level_first = malloc((size_t)j->shards * sizeof(*j->level_first));
-    if (!j->scopes || !j->scope_keys || !j->level_first) {
-        return false;
-    }
-    parallel(j->shards, sort_by_depth, j);
-    j->scopes[0] = (ni_scope_t){0, 0};
-    j->scope_count = 1;
-    for (int i = 0; i < j->shards; i++) {
-        j->maps[i].scopes[0] = 0;
-    }
-    for (j->depth = 1; j->depth <= NI_MAX_DEPTH; j->depth++) {
-        if (!join_level(j)) {
-            return false;
-        }
-        if (!j->level_scopes) {
-            break;
-        }
-    }
-    return true;
-}
-
-/* ---- symbols ---- */
-
-static uint32_t symbol_part_of(const join_t *j, uint32_t name) {
-    return (uint32_t)((uint64_t)name * SYMBOL_PARTS / j->name_count);
-}
-
-static void count_symbols(int i, void *ctx) {
-    join_t *j = ctx;
-    const ni_shard_t *s = &j->b->shards[i];
-    for (uint32_t n = 0; n < s->symbol_count; n++) {
-        j->maps[i].symbol_part[symbol_part_of(j, j->maps[i].names[s->symbols[n].name])]++;
-    }
-    for (uint32_t f = 0; f < s->file_count; f++) {
-        ni_rank_file(&s->files[f], j->b->project);
-        for (uint32_t n = s->files[f].first; n < s->files[f].first + s->files[f].count; n++) {
-            ni_count_fame(&s->files[f], &s->symbols[n], &j->fame[j->maps[i].names[s->symbols[n].name]]);
-        }
-    }
-}
-
-static symbol_row_t symbol_row(const join_t *j, int shard, const ni_new_file_t *file, uint32_t file_id,
-                               uint32_t ordinal) {
-    const ni_shard_t *s = &j->b->shards[shard];
-    const ni_new_symbol_t *in = &s->symbols[file->first + ordinal];
-    const ni_new_scope_t *scope = &s->scopes[in->scope];
-    const uint32_t *names = j->maps[shard].names;
-    bool nested = in->scope != 0;
-    uint32_t order = ni_rank_symbol(file, in, &s->names[in->name], nested ? &s->names[scope->name] : NULL,
-                                    &j->fame[names[in->name]], nested ? &j->fame[names[scope->name]] : NULL);
-    return (symbol_row_t){.order = (uint64_t)names[in->name] << 32 | order,
-                          .place = (uint64_t)file_id << 32 | in->line,
-                          .scope = j->maps[shard].scopes[in->scope],
-                          .end_line = in->end_line,
-                          .meta = ni_meta(in->flags, in->kind),
-                          .ordinal = ordinal};
-}
-
-static void place_symbols(int i, void *ctx) {
-    join_t *j = ctx;
-    const ni_shard_t *s = &j->b->shards[i];
-    for (uint32_t f = 0; f < s->file_count; f++) {
-        for (uint32_t n = 0; n < s->files[f].count; n++) {
-            symbol_row_t row = symbol_row(j, i, &s->files[f], j->maps[i].files[f], n);
-            j->symbols[j->maps[i].symbol_part[symbol_part_of(j, (uint32_t)(row.order >> 32))]++] = row;
-        }
-    }
-}
-
-static int compare_symbols(const void *left, const void *right) {
-    const symbol_row_t *a = left;
-    const symbol_row_t *b = right;
-    if (a->order != b->order) {
-        return a->order < b->order ? -1 : 1;
-    }
-    if (a->place != b->place) {
-        return a->place < b->place ? -1 : 1;
-    }
-    return a->ordinal < b->ordinal ? -1 : 1;
-}
-
-static bool join_symbols(join_t *j) {
-    uint64_t total = 0;
-    for (int i = 0; i < j->shards; i++) {
-        total += j->b->shards[i].symbol_count;
-    }
-    j->symbols = total < UINT32_MAX ? malloc((total + 1) * sizeof(*j->symbols)) : NULL;
-    j->fame = calloc(j->name_count + 1ull, sizeof(*j->fame));
-    if (!j->symbols || !j->fame) {
-        return false;
-    }
-    if (total) {
-        parallel(j->shards, count_symbols, j);
-        to_places(j, offsetof(shard_map_t, symbol_part), SYMBOL_PARTS, j->symbol_first);
-        parallel(j->shards, place_symbols, j);
-    }
-    j->symbol_count = (uint32_t)total;
-    return true;
-}
-
-/* ---- the file ---- */
-
-static void *section(join_t *j, ni_section_t id) {
-    return j->out + ((ni_header_t *)j->out)->span[id].offset;
-}
-
-static uint32_t count_lengths(const join_t *j) {
-    uint32_t count = 0;
-    for (uint32_t i = 0; i < j->name_count; i++) {
-        count += i == 0 || j->names[i].len != j->names[i - 1].len;
-    }
-    return count;
-}
-
-static const char *project_of(const join_t *j) {
+static const char *project_of(const ni_join_t *j) {
     return j->b->project ? j->b->project : "";
 }
 
-static bool lay_out(join_t *j) {
-    uint64_t text = 0;
-    for (uint32_t i = 0; i < j->name_count; i++) {
-        text += j->names[i].len;
-    }
+static bool lay_out(writer_t *w, const char *path) {
+    const ni_join_t *j = &w->join;
+    uint64_t text, word_text;
     ni_header_t head = {.magic = NI_MAGIC,
                         .version = NI_VERSION,
                         .sections = NI_SECTION_COUNT,
+                        .settled = ni_system_start(),
                         .names = j->name_count,
+                        .words = j->word_count,
                         .scopes = j->scope_count,
                         .symbols = j->symbol_count,
                         .files = j->file_count,
                         .langs = j->b->lang_count,
-                        .lengths = count_lengths(j)};
+                        .lengths = count_lengths(j, 0, j->name_count, &text),
+                        .word_lengths = count_lengths(j, j->name_count, j->word_count, &word_text)};
     uint64_t names = 4ull * j->name_count;
     uint64_t symbols = 4ull * j->symbol_count;
     const uint64_t sizes[NI_SECTION_COUNT] = {[NI_ROOT] = strlen(j->b->root) + 1 + strlen(project_of(j)) + 1,
                                               [NI_LANGS] = head.langs * sizeof(ni_lang_t),
                                               [NI_LENGTHS] = (head.lengths + 1ull) * sizeof(ni_length_t),
+                                              [NI_WORD_LENGTHS] = (head.word_lengths + 1ull) * sizeof(ni_length_t),
                                               [NI_LETTERS] = 2 * names,
                                               [NI_TEXT] = text,
+                                              [NI_WORD_TEXT] = word_text,
                                               [NI_GROUPS] = names + 4,
                                               [NI_VISIBLE] = names,
                                               [NI_KINDS] = names,
@@ -573,208 +95,442 @@ static bool lay_out(join_t *j) {
                                               [NI_SYM_META] = symbols,
                                               [NI_SYM_ORDER] = symbols / 2,
                                               [NI_FILES] = j->file_count * sizeof(ni_file_t),
-                                              [NI_FILE_SYMS] = symbols,
-                                              [NI_PATHS] = j->path_bytes + 1};
+                                              [NI_PATHS] = j->path_bytes + 1,
+                                              [NI_DECLS] = j->symbol_count * sizeof(ni_decl_t),
+                                              [NI_BY_SCOPE] = symbols,
+                                              [NI_NAME_FILES] = names + 4ull * j->word_count + 4,
+                                              [NI_POSTINGS] = 4 * j->local_name_count,
+                                              [NI_TOKENS] = 2 * j->token_count,
+                                              [NI_LINES] = j->line_count,
+                                              [NI_LOCAL_NAMES] = 4 * j->local_name_count,
+                                              [NI_LINKS] = j->link_count * sizeof(ni_link_t)};
     uint64_t end = sizeof(head);
     for (int i = 0; i < NI_SECTION_COUNT; i++) {
         head.span[i].offset = (end + NI_ALIGN - 1) / NI_ALIGN * NI_ALIGN;
         head.span[i].size = sizes[i];
         end = head.span[i].offset + sizes[i];
     }
-    j->out_size = head.file_size = end + CBM_NM_READABLE;
-    j->out = VirtualAlloc(NULL, j->out_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!j->out) {
+    head.file_size = end + CBM_NM_READABLE;
+    if (j->local_name_count >= UINT32_MAX || !ni_output_open(&w->out, path, head.file_size)) {
         return false;
     }
-    memcpy(j->out, &head, sizeof(head));
+    memcpy(w->out.base, &head, sizeof(head));
     return true;
 }
 
-static void write_lengths(join_t *j) {
-    ni_length_t *next = section(j, NI_LENGTHS);
+static void write_lengths(const ni_join_t *j, uint32_t first, uint32_t count, ni_length_t *next) {
     uint64_t text = 0;
-    for (uint32_t i = 0; i < j->name_count; i++) {
-        if (i == 0 || j->names[i].len != j->names[i - 1].len) {
-            *next++ = (ni_length_t){j->names[i].len, i, text};
-        }
-        text += j->names[i].len;
-    }
-    *next = (ni_length_t){0, j->name_count, text};
-}
-
-/* Sorted by name: which thread met a language first must not show. `ids`: number in the builder -> number in the file.
- */
-static void write_langs(join_t *j, uint32_t *ids) {
-    ni_lang_t *langs = section(j, NI_LANGS);
-    uint32_t count = j->b->lang_count;
     for (uint32_t i = 0; i < count; i++) {
-        ids[i] = 0;
-        for (uint32_t k = 0; k < count; k++) {
-            ids[i] += strcmp(j->b->langs[k].name, j->b->langs[i].name) < 0;
+        const ni_name_row_t *name = &j->names[first + i];
+        if (i == 0 || name->len != name[-1].len) {
+            *next++ = (ni_length_t){name->len, i, text};
         }
-        langs[ids[i]] = j->b->langs[i];
+        text += name->len;
+    }
+    *next = (ni_length_t){0, count, text};
+}
+
+static void write_langs(writer_t *w) {
+    const cbm_name_builder_t *b = w->join.b;
+    ni_lang_t *langs = section(w, NI_LANGS);
+    for (uint32_t i = 0; i < b->lang_count; i++) {
+        langs[ni_lang_place(b, i)] = b->langs[i];
     }
 }
 
-static void write_files(join_t *j) {
-    uint32_t lang_ids[NI_MAX_LANGS];
-    write_langs(j, lang_ids);
-    ni_file_t *files = section(j, NI_FILES);
-    char *paths = section(j, NI_PATHS);
-    uint64_t path = 0;
-    uint32_t symbols = 0;
-    for (uint32_t i = 0; i < j->file_count; i++) {
-        const ni_new_file_t *in = &j->b->shards[j->files[i].shard].files[j->files[i].local];
-        files[i] =
-            (ni_file_t){in->size, in->mtime, in->changed, path, in->flags, lang_ids[in->lang], symbols, in->count};
-        size_t bytes = strlen(in->path) + 1;
-        memcpy(paths + path, in->path, bytes);
-        path += bytes;
-        symbols += in->count;
+static void write_small_sections(writer_t *w) {
+    const ni_join_t *j = &w->join;
+    char *root = section(w, NI_ROOT);
+    memcpy(root, j->b->root, strlen(j->b->root) + 1);
+    memcpy(root + strlen(j->b->root) + 1, project_of(j), strlen(project_of(j)) + 1);
+    write_langs(w);
+    write_lengths(j, 0, j->name_count, section(w, NI_LENGTHS));
+    write_lengths(j, j->name_count, j->word_count, section(w, NI_WORD_LENGTHS));
+    memcpy(section(w, NI_SCOPES), j->scopes, j->scope_count * sizeof(ni_scope_t));
+}
+
+/* ---- file by file ---- */
+
+/* Where the data of a file is: in the shard that scanned it, or in the old index. */
+typedef struct {
+    const ni_decl_t *decls;
+    const uint16_t *tokens;
+    const uint8_t *lines;
+    const uint32_t *local_names;
+} file_source_t;
+
+static file_source_t source_of(const ni_join_t *j, const ni_file_row_t *row) {
+    const ni_new_file_t *in = row->in;
+    if (in->taken_over) {
+        return (file_source_t){j->old->decls + in->first, j->old->tokens + in->tokens, j->old->lines + in->lines,
+                               j->old->local_names + in->names};
     }
+    const ni_shard_t *s = &j->b->shards[row->shard];
+    return (file_source_t){s->symbols + in->first, s->tokens + in->tokens, s->lines + in->lines,
+                           s->local_names + in->names};
+}
+
+static void write_decls(writer_t *w, uint32_t file, const ni_decl_t *from) {
+    const ni_join_t *j = &w->join;
+    const ni_file_row_t *row = &j->files[file];
+    const ni_file_t *placed = &j->placed[file];
+    const uint32_t *names = ni_names_of(j, row), *scopes = ni_scopes_of(j, row);
+    uint32_t parents_from = row->in->taken_over ? row->in->first : 0;
+    ni_decl_t *to = (ni_decl_t *)section(w, NI_DECLS) + placed->first;
+    for (uint32_t i = 0; i < placed->count; i++) {
+        ni_decl_t d = from[i];
+        d.name = names[d.name];
+        d.file = file;
+        d.parent = d.parent == NI_NO_ID ? NI_NO_ID : d.parent - parents_from + placed->first;
+        d.shown = scopes[d.shown];
+        d.scope = scopes[d.scope];
+        d.inner = scopes[d.inner];
+        to[i] = d;
+        ni_count_fame(row->in, &d, &w->fame[d.name]);
+    }
+}
+
+static void write_links(writer_t *w, uint32_t file) {
+    const ni_join_t *j = &w->join;
+    const ni_file_row_t *row = &j->files[file];
+    const uint32_t *names = ni_names_of(j, row);
+    const uint32_t *fresh = j->b->shards[row->shard].links;
+    ni_link_t *to = (ni_link_t *)section(w, NI_LINKS) + j->placed[file].links;
+    for (uint32_t i = 0; i < row->in->link_count; i++) {
+        uint64_t from = row->in->links + i;
+        to[i] = (ni_link_t){names[row->in->taken_over ? j->old->links[from].name : fresh[from]], NI_NO_ID};
+    }
+}
+
+static void write_file(writer_t *w, uint32_t file) {
+    const ni_join_t *j = &w->join;
+    const ni_file_row_t *row = &j->files[file];
+    ni_file_t *placed = &j->placed[file];
+    file_source_t from = source_of(j, row);
+    ni_rank_file(row->in, j->b->project);
+    placed->flags = row->in->flags;
+    memcpy((char *)section(w, NI_PATHS) + placed->path, row->in->path, strlen(row->in->path) + 1);
+    write_decls(w, file, from.decls);
+    write_links(w, file);
+    if (placed->token_count) {
+        memcpy((uint16_t *)section(w, NI_TOKENS) + placed->tokens, from.tokens, placed->token_count * sizeof(uint16_t));
+    }
+    if (placed->line_count) {
+        memcpy((uint8_t *)section(w, NI_LINES) + placed->lines, from.lines, placed->line_count);
+    }
+    const uint32_t *names = ni_names_of(j, row);
+    uint32_t *local_names = (uint32_t *)section(w, NI_LOCAL_NAMES) + placed->names;
+    uint32_t *files_of = section(w, NI_NAME_FILES);
+    for (uint32_t i = 0; i < placed->name_count; i++) {
+        uint32_t name = local_names[i] = names[from.local_names[i]];
+        __atomic_fetch_add(&files_of[name + 1], 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void write_files(int chunk, void *ctx) {
+    writer_t *w = ctx;
+    uint32_t end = chunk_end(chunk, FILE_CHUNK, w->join.file_count);
+    for (uint32_t i = (uint32_t)chunk * FILE_CHUNK; i < end; i++) {
+        write_file(w, i);
+    }
+}
+
+/* ---- the files of each name ---- */
+
+static void add_postings(int chunk, void *ctx) {
+    writer_t *w = ctx;
+    const uint32_t *local_names = section(w, NI_LOCAL_NAMES);
+    uint32_t *postings = section(w, NI_POSTINGS);
+    uint32_t end = chunk_end(chunk, FILE_CHUNK, w->join.file_count);
+    for (uint32_t i = (uint32_t)chunk * FILE_CHUNK; i < end; i++) {
+        const ni_file_t *file = &w->join.placed[i];
+        for (uint32_t k = 0; k < file->name_count; k++) {
+            uint32_t name = local_names[file->names + k];
+            postings[__atomic_fetch_add(&w->cursor[name], 1, __ATOMIC_RELAXED)] = i;
+        }
+    }
+}
+
+static int compare_ids(const void *left, const void *right) {
+    uint32_t a = *(const uint32_t *)left, b = *(const uint32_t *)right;
+    return a < b ? -1 : a > b;
+}
+
+static void sort_ids(uint32_t *ids, uint32_t count) {
+    enum { FEW = 16 };
+    if (count > FEW) {
+        qsort(ids, count, sizeof(*ids), compare_ids);
+        return;
+    }
+    for (uint32_t i = 1; i < count; i++) {
+        uint32_t id = ids[i], k = i;
+        for (; k && ids[k - 1] > id; k--) {
+            ids[k] = ids[k - 1];
+        }
+        ids[k] = id;
+    }
+}
+
+static void sort_postings(int chunk, void *ctx) {
+    writer_t *w = ctx;
+    const uint32_t *files_of = section(w, NI_NAME_FILES);
+    uint32_t *postings = section(w, NI_POSTINGS);
+    uint32_t end = chunk_end(chunk, NAME_CHUNK, w->join.name_count + w->join.word_count);
+    for (uint32_t i = (uint32_t)chunk * NAME_CHUNK; i < end; i++) {
+        sort_ids(postings + files_of[i], files_of[i + 1] - files_of[i]);
+    }
+}
+
+static bool write_postings(writer_t *w) {
+    uint32_t names = w->join.name_count + w->join.word_count;
+    uint32_t *files_of = section(w, NI_NAME_FILES);
+    w->cursor = malloc((names + 1ull) * sizeof(*w->cursor));
+    if (!w->cursor) {
+        return false;
+    }
+    for (uint32_t i = 0; i < names; i++) {
+        files_of[i + 1] += files_of[i];
+    }
+    memcpy(w->cursor, files_of, names * sizeof(*files_of));
+    cbm_pool_for(chunks(w->join.file_count, FILE_CHUNK), 0, add_postings, w);
+    cbm_pool_for(chunks(names, NAME_CHUNK), 0, sort_postings, w);
+    return true;
+}
+
+static int compare_keys(const void *left, const void *right) {
+    uint64_t a = *(const uint64_t *)left, b = *(const uint64_t *)right;
+    return a < b ? -1 : a > b;
+}
+
+/* ---- the groups: symbols by name ---- */
+
+static uint32_t symbol_part_of(const ni_join_t *j, uint32_t name) {
+    return (uint32_t)((uint64_t)name * SYMBOL_PARTS / j->name_count);
+}
+
+static void count_symbols(int chunk, void *ctx) {
+    writer_t *w = ctx;
+    const ni_decl_t *decls = section(w, NI_DECLS);
+    uint32_t end = chunk_end(chunk, SYMBOL_CHUNK, w->join.symbol_count);
+    for (uint32_t i = (uint32_t)chunk * SYMBOL_CHUNK; i < end; i++) {
+        w->parts[chunk][symbol_part_of(&w->join, decls[i].name)]++;
+    }
+}
+
+static ni_new_name_t text_of(const ni_join_t *j, uint32_t name) {
+    return (ni_new_name_t){.text = j->names[name].text, .len = j->names[name].len};
+}
+
+static symbol_row_t symbol_row(const writer_t *w, const ni_decl_t *d, uint32_t number) {
+    const ni_join_t *j = &w->join;
+    ni_new_name_t name = text_of(j, d->name);
+    uint32_t outer = d->shown ? j->scopes[d->shown].name : 0;
+    ni_new_name_t scope = d->shown ? text_of(j, outer) : name;
+    uint32_t order = ni_rank_symbol(j->files[d->file].in, d, &name, d->shown ? &scope : NULL, &w->fame[d->name],
+                                    d->shown ? &w->fame[outer] : NULL);
+    return (symbol_row_t){(uint64_t)d->name << 32 | order, d->file, d->line, number};
+}
+
+static void place_symbols(int chunk, void *ctx) {
+    writer_t *w = ctx;
+    const ni_decl_t *decls = section(w, NI_DECLS);
+    uint32_t end = chunk_end(chunk, SYMBOL_CHUNK, w->join.symbol_count);
+    for (uint32_t i = (uint32_t)chunk * SYMBOL_CHUNK; i < end; i++) {
+        w->symbols[w->parts[chunk][symbol_part_of(&w->join, decls[i].name)]++] = symbol_row(w, &decls[i], i);
+    }
+}
+
+static int compare_symbols(const void *left, const void *right) {
+    const symbol_row_t *a = left, *b = right;
+    if (a->order != b->order) {
+        return a->order < b->order ? -1 : 1;
+    }
+    if (a->file != b->file) {
+        return a->file < b->file ? -1 : 1;
+    }
+    return a->line != b->line ? (a->line < b->line ? -1 : 1) : a->decl < b->decl ? -1 : a->decl > b->decl;
+}
+
+static bool sort_symbols(writer_t *w) {
+    uint32_t count = w->join.symbol_count;
+    int chunk_count = chunks(count, SYMBOL_CHUNK);
+    w->symbols = malloc((count + 1ull) * sizeof(*w->symbols));
+    w->parts = calloc((size_t)chunk_count + 1, sizeof(*w->parts));
+    if (!w->symbols || !w->parts) {
+        return false;
+    }
+    cbm_pool_for(chunk_count, 0, count_symbols, w);
+    uint32_t next = 0;
+    for (int part = 0; part < SYMBOL_PARTS; part++) {
+        w->symbol_first[part] = next;
+        for (int i = 0; i < chunk_count; i++) {
+            uint32_t here = w->parts[i][part];
+            w->parts[i][part] = next;
+            next += here;
+        }
+    }
+    w->symbol_first[SYMBOL_PARTS] = next;
+    cbm_pool_for(chunk_count, 0, place_symbols, w);
+    return true;
 }
 
 /* Overloads and the like: from the third one on in the same scope of the same file, and for a namespace, which is
  * opened again and again, in any file. Such symbols are listed behind the better places. Rows of one rank and file
  * stand together, so a short look back is enough. */
-static bool is_repeat(const symbol_row_t *rows, uint32_t i) {
+static bool is_repeat(const symbol_row_t *rows, const ni_decl_t *decls, uint32_t i) {
     int same = 0;
-    bool any_file = ni_meta_kind(rows[i].meta) == CBM_SYM_NAMESPACE;
+    const ni_decl_t *own = &decls[rows[i].decl];
+    bool any_file = own->kind == CBM_SYM_NAMESPACE;
     for (uint32_t k = 1; k <= REPEAT_LOOKBACK && k <= i && same < REPEATS_SHOWN; k++) {
         const symbol_row_t *row = &rows[i - k];
-        if (row->order != rows[i].order || (!any_file && row->place >> 32 != rows[i].place >> 32)) {
+        if (row->order != rows[i].order || (!any_file && row->file != rows[i].file)) {
             break;
         }
-        same += row->scope == rows[i].scope;
+        same += decls[row->decl].shown == own->shown;
     }
     return same >= REPEATS_SHOWN;
 }
 
-static void write_symbols(join_t *j, uint32_t first, uint32_t end) {
-    uint32_t *file = section(j, NI_SYM_FILE);
-    uint32_t *scope = section(j, NI_SYM_SCOPE);
-    uint32_t *line = section(j, NI_SYM_LINE);
-    uint32_t *end_line = section(j, NI_SYM_END);
-    uint32_t *meta = section(j, NI_SYM_META);
-    uint16_t *order = section(j, NI_SYM_ORDER);
-    uint32_t *file_syms = section(j, NI_FILE_SYMS);
-    const ni_file_t *files = section(j, NI_FILES);
-    const symbol_row_t *rows = j->symbols + first;
+static void write_symbols(writer_t *w, uint32_t first, uint32_t end) {
+    const ni_decl_t *decls = section(w, NI_DECLS);
+    uint32_t *file = section(w, NI_SYM_FILE);
+    uint32_t *scope = section(w, NI_SYM_SCOPE);
+    uint32_t *line = section(w, NI_SYM_LINE);
+    uint32_t *end_line = section(w, NI_SYM_END);
+    uint32_t *meta = section(w, NI_SYM_META);
+    uint16_t *order = section(w, NI_SYM_ORDER);
+    const symbol_row_t *rows = w->symbols + first;
     for (uint32_t i = 0; i < end - first; i++) {
-        const symbol_row_t *row = &rows[i];
-        file[first + i] = (uint32_t)(row->place >> 32);
-        scope[first + i] = row->scope;
-        line[first + i] = (uint32_t)row->place;
-        end_line[first + i] = row->end_line;
-        meta[first + i] = row->meta | (is_repeat(rows, i) ? NI_META_REPEAT : 0);
-        order[first + i] = (uint16_t)row->order;
-        file_syms[files[row->place >> 32].first + row->ordinal] = first + i;
+        const ni_decl_t *d = &decls[rows[i].decl];
+        file[first + i] = d->file;
+        scope[first + i] = d->shown;
+        line[first + i] = d->line;
+        end_line[first + i] = d->end_line;
+        meta[first + i] = ni_meta(d->flags, d->kind) | (is_repeat(rows, decls, i) ? NI_META_REPEAT : 0);
+        order[first + i] = (uint16_t)rows[i].order;
+    }
+}
+
+/* The declarations of one group for NI_BY_SCOPE. `keys` has room for them. */
+static void write_by_scope(writer_t *w, uint32_t first, uint32_t end, uint64_t *keys) {
+    const ni_decl_t *decls = section(w, NI_DECLS);
+    uint32_t *out = (uint32_t *)section(w, NI_BY_SCOPE) + first;
+    uint32_t count = end - first;
+    /* A key has room for the scope, the forward mark and a number below 2^31: so numbers of declarations fit. */
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t decl = w->symbols[first + i].decl;
+        keys[i] = (uint64_t)decls[decl].scope << 32 | (decls[decl].flags & CBM_SYMF_FORWARD ? 1u << 31 : 0) | decl;
+    }
+    if (count > 1) {
+        qsort(keys, count, sizeof(*keys), compare_keys);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        out[i] = (uint32_t)keys[i] & INT32_MAX;
     }
 }
 
 /* One range of names with all their symbols. */
 static void write_part(int part, void *ctx) {
-    join_t *j = ctx;
-    uint32_t symbol = j->symbol_first[part];
-    uint32_t end = j->symbol_first[part + 1];
-    if (end > symbol) {
-        qsort(j->symbols + symbol, end - symbol, sizeof(*j->symbols), compare_symbols);
-        write_symbols(j, symbol, end);
+    writer_t *w = ctx;
+    const ni_join_t *j = &w->join;
+    uint32_t symbol = w->symbol_first[part];
+    uint32_t end = w->symbol_first[part + 1];
+    uint64_t *keys = malloc((end - symbol + 1ull) * sizeof(*keys));
+    if (!keys) {
+        w->join.failed = true;
+        return;
     }
-    uint64_t *letters = section(j, NI_LETTERS);
-    char *text = section(j, NI_TEXT);
-    uint32_t *groups = section(j, NI_GROUPS);
-    uint32_t *visible = section(j, NI_VISIBLE);
-    uint32_t *kinds = section(j, NI_KINDS);
+    if (end > symbol) {
+        qsort(w->symbols + symbol, end - symbol, sizeof(*w->symbols), compare_symbols);
+        write_symbols(w, symbol, end);
+    }
+    uint64_t *letters = section(w, NI_LETTERS);
+    char *text = section(w, NI_TEXT);
+    uint32_t *groups = section(w, NI_GROUPS);
+    uint32_t *visible = section(w, NI_VISIBLE);
+    uint32_t *kinds = section(w, NI_KINDS);
+    const ni_decl_t *decls = section(w, NI_DECLS);
     /* The names with symbol_part_of(name) == part. */
     uint32_t name = (uint32_t)(((uint64_t)part * j->name_count + SYMBOL_PARTS - 1) / SYMBOL_PARTS);
     uint32_t last = (uint32_t)(((uint64_t)(part + 1) * j->name_count + SYMBOL_PARTS - 1) / SYMBOL_PARTS);
-    if (name == last) {
-        return;
-    }
-    const ni_length_t *length = section(j, NI_LENGTHS);
-    while (length[1].first <= name) {
+    const ni_length_t *length = section(w, NI_LENGTHS);
+    while (name < last && length[1].first <= name) {
         length++;
     }
     for (; name < last; name++) {
         length += length[1].first == name;
-        const name_row_t *row = &j->names[name];
+        const ni_name_row_t *row = &j->names[name];
         letters[name] = cbm_name_letters(row->text, row->len);
         memcpy(text + length->text + (uint64_t)(name - length->first) * row->len, row->text, row->len);
-        groups[name] = symbol;
-        for (; symbol < end && j->symbols[symbol].order >> 32 == name; symbol++) {
-            uint32_t meta = j->symbols[symbol].meta;
-            kinds[name] |= 1u << ni_meta_kind(meta);
-            visible[name] += ni_order_step((uint32_t)j->symbols[symbol].order) < NI_STEP_FORWARD;
+        uint32_t first = groups[name] = symbol;
+        for (; symbol < end && w->symbols[symbol].order >> 32 == name; symbol++) {
+            kinds[name] |= 1u << decls[w->symbols[symbol].decl].kind;
+            visible[name] += ni_order_step((uint32_t)w->symbols[symbol].order) < NI_STEP_FORWARD;
         }
+        write_by_scope(w, first, symbol, keys);
+    }
+    free(keys);
+}
+
+static void write_words(int chunk, void *ctx) {
+    writer_t *w = ctx;
+    const ni_join_t *j = &w->join;
+    const ni_header_t *head = (const ni_header_t *)(const void *)w->out.base;
+    uint32_t word = (uint32_t)chunk * NAME_CHUNK, end = chunk_end(chunk, NAME_CHUNK, j->word_count);
+    const ni_length_t *lengths = section(w, NI_WORD_LENGTHS);
+    const ni_length_t *l = &lengths[ni_find_in_lengths(lengths, head->word_lengths, word)];
+    char *text = section(w, NI_WORD_TEXT);
+    for (; word < end; word++) {
+        l += l[1].first == word;
+        memcpy(text + l->text + (uint64_t)(word - l->first) * l->len, j->names[j->name_count + word].text, l->len);
     }
 }
 
-static void write_index(join_t *j) {
-    ni_header_t *head = (ni_header_t *)j->out;
-    char *root = section(j, NI_ROOT);
-    memcpy(root, j->b->root, strlen(j->b->root) + 1);
-    memcpy(root + strlen(j->b->root) + 1, project_of(j), strlen(project_of(j)) + 1);
-    memcpy(section(j, NI_SCOPES), j->scopes, head->span[NI_SCOPES].size);
-    write_lengths(j);
-    write_files(j);
-    parallel(SYMBOL_PARTS, write_part, j);
-    ((uint32_t *)section(j, NI_GROUPS))[j->name_count] = j->symbol_count;
-    head->body = ni_body_checksum(head, j->out);
-    head->checksum = ni_checksum(head, j->out);
+/* ---- all of it ---- */
+
+/* Their contents are in the new file. */
+static void free_piles(int shard, void *ctx) {
+    ni_shard_free_piles(&((writer_t *)ctx)->join.b->shards[shard], NI_PILE_SYMBOLS, NI_PILE_LINKS);
 }
 
-static bool allocate_maps(join_t *j) {
-    j->maps = calloc((size_t)j->shards, sizeof(*j->maps));
-    for (int i = 0; j->maps && i < j->shards; i++) {
-        const ni_shard_t *s = &j->b->shards[i];
-        shard_map_t *m = &j->maps[i];
-        m->names = malloc((s->name_count + 1ull) * sizeof(uint32_t));
-        m->scopes = malloc((s->scope_count + 1ull) * sizeof(uint32_t));
-        m->files = malloc((s->file_count + 1ull) * sizeof(uint32_t));
-        m->by_depth = malloc((s->scope_count + 1ull) * sizeof(uint32_t));
-        if (s->failed || !m->names || !m->scopes || !m->files || !m->by_depth) {
+static bool write_index(writer_t *w) {
+    ni_join_t *j = &w->join;
+    write_small_sections(w);
+    cbm_pool_for(chunks(j->file_count, FILE_CHUNK), 0, write_files, w);
+    memcpy(section(w, NI_FILES), j->placed, j->file_count * sizeof(*j->placed));
+    cbm_pool_for(j->shards, 0, free_piles, w);
+    if (!ni_resolve_links(j, section(w, NI_LINKS)) || !write_postings(w)) {
+        return false;
+    }
+    cbm_pool_for(chunks(j->word_count, NAME_CHUNK), 0, write_words, w);
+    if (j->name_count) {
+        if (!sort_symbols(w)) {
             return false;
         }
+        cbm_pool_for(SYMBOL_PARTS, 0, write_part, w);
     }
-    return j->maps != NULL;
-}
-
-static void free_join(join_t *j) {
-    for (int i = 0; j->maps && i < j->shards; i++) {
-        free(j->maps[i].names);
-        free(j->maps[i].scopes);
-        free(j->maps[i].files);
-        free(j->maps[i].by_depth);
-    }
-    free(j->maps);
-    free(j->refs);
-    free(j->part_rows);
-    free(j->name_ids);
-    free(j->files);
-    free(j->scopes);
-    free(j->scope_keys);
-    free(j->level_first);
-    free(j->symbols);
-    free(j->fame);
-    if (j->out) {
-        VirtualFree(j->out, 0, MEM_RELEASE);
-    }
-    free(j);
+    ((uint32_t *)section(w, NI_GROUPS))[j->name_count] = j->symbol_count;
+    ni_header_t *head = (ni_header_t *)(void *)w->out.base;
+    head->body = ni_body_checksum(head, w->out.base);
+    head->checksum = ni_checksum(head, w->out.base);
+    return !j->failed;
 }
 
 bool cbm_name_builder_finish(cbm_name_builder_t *b, const char *path) {
-    join_t *j = b && path ? calloc(1, sizeof(*j)) : NULL;
-    if (!j) {
+    writer_t *w = b && path ? calloc(1, sizeof(*w)) : NULL;
+    if (!w) {
         return false;
     }
-    j->b = b;
-    j->shards = b->shard_count;
-    bool done = allocate_maps(j) && join_names(j) && join_files(j) && join_scopes(j) && join_symbols(j) && lay_out(j);
-    if (done) {
-        write_index(j);
-        done = ni_publish(path, j->out, j->out_size);
-    }
-    free_join(j);
+    ni_join_t *j = &w->join;
+    bool done = ni_join_begin(j, b) && ni_join_files(j) && ni_join_names(j) && ni_join_scopes(j);
+    w->fame = done ? calloc(j->name_count + 1ull, sizeof(*w->fame)) : NULL;
+    done = w->fame && lay_out(w, path) && write_index(w) && ni_output_publish(&w->out);
+    ni_output_drop(&w->out);
+    ni_join_end(j);
+    free(w->fame);
+    free(w->symbols);
+    free(w->parts);
+    free(w->cursor);
+    free(w);
     return done;
 }

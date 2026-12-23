@@ -146,6 +146,7 @@ int cbm_config_delete(cbm_config_t *cfg, const char *key);
 /* Well-known config keys */
 #define CBM_CONFIG_AUTO_INDEX "auto_index"
 #define CBM_CONFIG_AUTO_INDEX_LIMIT "auto_index_limit"
+#define CBM_CONFIG_AUTO_UPDATE "auto_update"
 #define CBM_CONFIG_AUTO_WATCH "auto_watch"
 #define CBM_CONFIG_WATCH_NON_GIT "watch_non_git"
 #define CBM_CONFIG_IGNORE_WORKTREES "ignore_worktrees"

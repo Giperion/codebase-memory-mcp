@@ -123,6 +123,20 @@ uint64_t fnv1a(std::string_view s, uint64_t seed) {
     return h ^ (h >> 33);
 }
 
+void keep_random(Strings &items, size_t count, uint64_t seed) {
+    std::vector<std::pair<uint64_t, std::string>> order;
+    for (std::string &item : items) {
+        uint64_t hash = fnv1a(item, seed);
+        order.push_back({hash, std::move(item)});
+    }
+    std::sort(order.begin(), order.end());
+    order.resize(std::min(count, order.size()));
+    items.clear();
+    for (auto &[hash, item] : order) {
+        items.push_back(std::move(item));
+    }
+}
+
 std::string join_path(const std::string &base, std::string path) {
     std::replace(path.begin(), path.end(), '\\', '/');
     bool absolute = path.size() > 1 && path[1] == ':';
@@ -333,4 +347,13 @@ bool Process::read(std::string &buffer, double deadline) {
 uint64_t Process::memory() const {
     PROCESS_MEMORY_COUNTERS counters{};
     return process_ && GetProcessMemoryInfo(process_, &counters, sizeof counters) ? counters.PagefileUsage : 0;
+}
+
+bool Process::alive() const {
+    return process_ && WaitForSingleObject(process_, 0) == WAIT_TIMEOUT;
+}
+
+std::string own_program() {
+    wchar_t out[4096];
+    return join_path("", narrow({out, GetModuleFileNameW(nullptr, out, 4096)}));
 }

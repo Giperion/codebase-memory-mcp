@@ -1,0 +1,634 @@
+// Decides what a name in the source means, from the tokens and symbols of the reference index alone.
+//
+// Works on demand: a place is resolved by reading the function around it (declarations of locals, parameters), finding
+// the type of what stands in front of "." or "->", and looking the name up in that class and its bases. Where the
+// information does not suffice, the answer is "undecided" with a reason, not a guess.
+#pragma once
+#include "refs/refs_index.h"
+#include "refs/refs_source.h"
+
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace refs {
+
+enum TypeKind : uint8_t {
+    T_UNKNOWN,
+    T_BUILTIN,
+    T_CLASS,
+    T_PARAM,
+    T_FUNCTION,
+    T_LAMBDA,
+    T_NAMESPACE,
+    T_AUTO,
+    T_NAMED,
+    T_LOCAL,
+    T_NUMBER // as a template argument: "3" stands at token `name` of file `symbol`; NONE: it is `name`, 0 or 1
+};
+
+enum Reason : uint8_t {
+    WHY_NONE,
+    WHY_DEPENDENT,    // the type is a template parameter or "auto" parameter
+    WHY_TYPE_UNKNOWN, // a type name that is not in the index: std::, SDKs
+    WHY_NAME_UNKNOWN, // an object in the expression was not found
+    WHY_NO_MEMBER,    // the class is known, but has no such member: made by a macro, or the wrong class
+    WHY_NO_RESULT,    // a function in the expression whose result type could not be found out
+    WHY_EXPRESSION,   // syntax that is not understood
+    WHY_AMBIGUOUS,    // several functions or types of this name, none is nearer
+    WHY_NOT_FOUND,    // no visible function or type of this name
+    WHY_TOO_MUCH,     // given up: templates within templates
+    WHY_BRANCH,       // in a preprocessor branch that does not fit the function around it
+    WHY_SOURCE,       // the source is needed, and it has changed
+    WHY_COUNT
+};
+extern const char *const reason_names[WHY_COUNT];
+
+enum RefKind : uint8_t { NO_REF, LVALUE_REF, RVALUE_REF };
+
+struct Type {
+    uint32_t symbol = NONE; // T_CLASS: class or enum; T_NAMESPACE: scope id; T_BUILTIN: keyword
+    uint32_t name = NONE;   // T_PARAM, T_NAMED; T_BUILTIN: 1 = unsigned, 2 = signed is written, 4 = long long
+    TypeKind kind = T_UNKNOWN;
+    uint8_t pointers = 0;
+    uint8_t arg_count = 0;
+    Reason why = WHY_NONE;
+    RefKind ref = NO_REF;        // of an expression: LVALUE_REF if it has a name or a place, else it is a temporary
+    bool constant = false;       // what it is, or what it points to
+    bool likely = false;         // something on the way was chosen by likelihood
+    bool vague = false;          // a number like 1.0f or 1.0: float or double
+    bool zero = false;           // the number 0, which can be a pointer
+    const Type *args = nullptr;  // template arguments; T_FUNCTION: the result
+    const Type *outer = nullptr; // the class it is a member of, if that has arguments
+};
+
+struct Env { // values of template parameters
+    uint32_t name;
+    Type type;
+    const Env *next;
+};
+
+struct Context {
+    uint32_t file = 0;
+    uint32_t scope = 0;          // where lookup starts
+    uint32_t declaration = NONE; // its template header counts
+    Type self;                   // the class with the arguments of this use, if known
+    const Env *env = nullptr;
+    bool constant = false; // in a method that does not change its object
+};
+
+// Tokens to parse: a file as it is, or a function made free of preprocessor lines.
+struct View {
+    const uint16_t *t = nullptr;
+    uint32_t count = 0;
+    const uint32_t *names = nullptr;
+    const uint32_t *match = nullptr; // partner of each bracket, NONE if there is none
+    uint32_t place = NONE;           // of an expanded macro: where the call stands in the body
+    uint32_t name(uint32_t i) const {
+        return t[i] >= CBM_FIRST_NAME ? names[t[i] - CBM_FIRST_NAME] : NONE;
+    }
+    bool is_name(uint32_t i) const {
+        return i < count && t[i] >= CBM_FIRST_NAME;
+    }
+    uint16_t at(uint32_t i) const {
+        return i < count ? t[i] : uint16_t(TK_END);
+    }
+};
+
+struct Expansion { // of a macro call
+    std::vector<uint16_t> tokens;
+    std::vector<uint32_t> names, match, origin; // origin: index in the text with the call, NONE if from the macro
+    View view;
+};
+
+struct Made {        // a member that a macro call in the class declares
+    uint32_t symbol; // one that the scanner reports for the same call, or NONE
+    uint32_t open;   // '(' of the call
+    bool function;
+};
+
+enum LocalKind : uint8_t { LOCAL_PLAIN, LOCAL_RANGE, LOCAL_BINDING, LOCAL_ALIAS, LOCAL_CLASS };
+struct Local {
+    uint32_t name, at, end;  // visible in (at, end)
+    uint32_t type, init;     // where they start, init NONE if there is none
+    uint8_t pointers, index; // index: of a structured binding
+    LocalKind kind;
+    uint8_t state; // 0 = type not asked for yet, 1 = being found out, 2 = known
+    Type result;
+    bool parameter = false;
+};
+
+// One function, or the declaration around a place outside of functions.
+struct Body {
+    uint32_t file = NONE, first = NONE, last = 0, symbol = NONE;
+    uint32_t round = 0; // of the memory that its types are in
+    std::vector<uint16_t> tokens;
+    std::vector<uint32_t> origin, match; // place in the file
+    std::vector<Local> locals;
+    struct Known { // type of the expression that starts at a token, if it ends before another one
+        Type type;
+        uint32_t next;
+    };
+    std::unordered_map<uint64_t, Known> known;
+    View view;
+    Context context;
+    uint32_t index_of(uint32_t token) const; // NONE: in a branch that was dropped
+};
+
+enum UseKind : uint8_t {
+    USE_NONE, // a local name, a label, the declaration itself
+    USE_CALL,
+    USE_CONSTRUCT, // symbol is the constructor, or the class if it declares none
+    USE_FUNCTION,  // named without a call: &A::f
+    USE_VALUE,     // field, variable, enumerator
+    USE_TYPE,
+    USE_NAMESPACE,
+    USE_MACRO,
+    USE_UNKNOWN
+};
+
+struct Use {
+    UseKind kind = USE_NONE;
+    Reason why = WHY_NONE;
+    bool decided = false, likely = false, called = false;
+    bool limited = false;   // undecided, and a limit was hit on the way
+    bool qualified = false; // A::f(): no virtual dispatch
+    bool generated = false; // in code that the header tool writes
+    bool sign = false;      // written as an operator
+    uint32_t symbol = NONE; // the declaration that is meant, the first one if overloads remain
+    uint32_t owner = NONE;  // the class that declares it
+    uint16_t overloads = 0; // that fit the number of arguments
+    uint32_t made = NONE;   // the name, if a macro in the class `owner` declares it
+};
+
+struct Path {
+    struct Part {
+        uint32_t at, args, args_end; // template arguments between them, 0 = none
+    };
+    Part parts[12];
+    uint32_t count = 0, next = 0;
+    bool global = false;
+};
+
+struct Function { // what a declaration says
+    uint16_t min_args = 0, max_args = 0;
+    bool known = false, pack = false; // pack: "Args... args"
+    uint32_t open = 0, close = 0;     // its parentheses
+};
+
+struct Sign {              // of an operator
+    std::string_view text; // "=="
+    uint32_t name;         // "operator==", NONE if nobody declares it
+};
+
+struct Shared; // caches of all threads
+
+class Resolver {
+  public:
+    explicit Resolver(const RefIndex &ix, Shared &shared);
+    ~Resolver();
+
+    // The innermost function, macro, variable ... around a token, or a class; NONE at file level.
+    uint32_t enclosing(uint32_t file, uint32_t token) const;
+    // One body at a time: types found for the last one are gone.
+    void load(uint32_t file, uint32_t token, uint32_t enclosing, Body &body);
+    Use resolve(Body &body, uint32_t token); // `token`: number in the file
+    // The same for a token that can be an operator. USE_NONE: it calls no function. `wanted`: name of the only operator
+    // of interest, which saves looking into the source.
+    Use resolve_sign(Body &body, uint32_t token, uint32_t wanted = NONE);
+    static bool is_sign(uint16_t token);
+    // The same for a token that stands for a word: only macros count. `wanted`: the only name of interest.
+    Use resolve_keyword(uint32_t file, uint32_t token, uint32_t wanted = NONE);
+    // The constructor that runs for the type or field that is named here, if there is no call to be seen: "FType
+    // Name(1);"
+    Use resolve_object(Body &body, uint32_t token);
+    uint32_t operator_key(uint32_t symbol, size_t parameter); // see Shared::Operators
+
+    const std::vector<Type> &bases(uint32_t cls);
+    bool derives_from(uint32_t cls, uint32_t base);
+    void add_bases(std::vector<Type> &above, size_t i, uint32_t file);
+    Function function(uint32_t symbol);
+    uint32_t class_of_scope(uint32_t scope, uint32_t file);
+    bool is_virtual(uint32_t symbol, uint32_t owner);
+    // The functions of base classes that `symbol` of class `owner` overrides: (class, function)
+    typedef std::vector<std::pair<uint32_t, uint32_t>> Overridden;
+    void overridden(uint32_t symbol, uint32_t owner, Overridden &out);
+    // Would `symbol` override `base`, if `base` is virtual and in a base class? Unknown types fit.
+    bool fits_override(uint32_t symbol, uint32_t base);
+    // A definition outside of the class, which declares it, too.
+    bool is_repeated(uint32_t symbol) const {
+        const ni_decl_t &s = ix.decls[symbol];
+        return (s.marks & CBM_PLACE_QUALIFIED) && ix.symbols_in(s.scope, s.name).size() > 1;
+    }
+    static bool is_destructor(std::string_view name) {
+        return name.starts_with("~");
+    }
+    uint32_t real_class(uint32_t cls) const; // where the members of FString are: class UE_STRING_CLASS
+    std::string text(const Type &t) const;
+    uint32_t arguments(const View &v, uint32_t open) const {
+        return count_arguments(v, open);
+    }
+    Type type_before(Body &body, uint32_t i, uint32_t *start = nullptr); // of the expression that ends at token i - 1
+
+    // The class that an alias stands for, NONE if it is something else.
+    uint32_t class_behind(uint32_t alias);
+    // A member of the class or of its bases, and the class that has it.
+    uint32_t member_of(uint32_t cls, uint32_t name, uint32_t *owner);
+    // All these names stand in the parameters of the function, or are classes there.
+    bool has_parameters(uint32_t function, const std::vector<std::string> &names);
+    uint32_t super_name() const {
+        return n_super;
+    }
+
+    // Does an #include lead from `file` to `other`?
+    bool sees(uint32_t file, uint32_t other) {
+        if (file == other) {
+            return true;
+        }
+        const std::vector<uint32_t> &c = included(file);
+        return std::binary_search(c.begin(), c.end(), other);
+    }
+
+    // Third-party code that includes nothing of ours: it does not know our classes, even if it uses names like theirs.
+    bool is_stranger(uint32_t file);
+
+    // For questions that are not about a place: starts with a fresh limit.
+    enum { MOST_TRIES = 64 };
+    void begin() {
+        start_place();
+        reset_scratch();
+    }
+    // Runs ask() until no limit is hit. False if that does not happen: the answer may lack something.
+    template <class F> bool try_hard(F ask) {
+        uint32_t before = 0;
+        for (int i = 0; i < MOST_TRIES && (!i || learnt != before); i++) {
+            before = learnt;
+            begin();
+            ask();
+            if (!limited) {
+                blocked = Blocked();
+                return true;
+            }
+            unblock();
+        }
+        return false;
+    }
+
+    const RefIndex &ix;
+    bool any_overload = false; // the class of a method is enough, do not look for the best overload
+
+  private:
+    struct Found {
+        Type owner; // class, or T_UNKNOWN for a namespace
+        Range group;
+        uint32_t scope = NONE;
+        bool likely = false;
+        const Made *made = nullptr; // declared by a macro call; then the group is empty
+        Reason why = WHY_NOT_FOUND;
+        explicit operator bool() const {
+            return !group.empty() || made;
+        }
+    };
+    enum Want {
+        WANT_TYPE = 1,
+        WANT_VALUE = 2,
+        WANT_FUNCTION = 4,
+        WANT_NAMESPACE = 8,
+        WANT_ANY = 15,
+        WANT_MACRO = 1 << 30 // only as a key of `choices`
+    };
+    struct Usings {
+        std::vector<uint32_t> namespaces;
+        std::vector<std::pair<uint32_t, uint32_t>> names; // name, scope
+    };
+
+    Shared &shared;
+    Body *body = nullptr;
+    int depth = 0;
+
+    // Limits. Templates can multiply without end, so the work for one place is limited, and so is that for each fact:
+    // work on a fact does not count for the place that asks first. What came out after a limit was hit is never stored.
+    // Facts that were found out on the way are, so another try gets further, and what was in the way is found out in
+    // between. So only what is too much work by itself remains, and the answer does not depend on what was asked
+    // before.
+    enum : uint32_t { MOST_WORK = 6000, MOST_TOTAL = 60000, MOST_PENDING = 16 };
+    uint32_t work = 0;   // for the place or the innermost pending fact
+    uint32_t total = 0;  // since the last call from outside
+    uint32_t learnt = 0; // counts what was found out and kept; if a try adds nothing, another one is of no use
+    enum FactKind : uint8_t { FACT_ALIAS, FACT_VALUE, FACT_BASES, FACT_MADE, FACT_PARAMETERS, FACT_SPECIAL };
+    struct Pending { // a fact that is being found out, and what to go on with afterwards
+        FactKind kind;
+        uint32_t symbol, work, lowest;
+        int depth;
+        bool limited;
+    };
+    std::vector<Pending> pending;
+    uint32_t lowest = NONE; // first of the pending facts that the value being found out depends on: a circle
+    bool limited = false;   // a limit was hit on the way to the value being found out
+    void start_place() {
+        work = total = 0;
+        depth = 0;
+        limited = false;
+        lowest = NONE;
+        pending.clear();
+        visited.clear();
+    }
+    struct Blocked {
+        FactKind kind = FACT_ALIAS;
+        uint32_t symbol = NONE;
+    };
+    Blocked blocked; // the first fact that could not be found out because too much was going on already
+    void unblock();
+    bool begin_fact(FactKind kind, uint32_t symbol); // false: it cannot be found out now
+    bool end_fact();                                 // true if the value may be stored
+    void hit_limit() {
+        limited = true;
+    }
+    bool too_much() {
+        if (++work > MOST_WORK || ++total > MOST_TOTAL) {
+            if (work <= MOST_WORK && blocked.symbol == NONE && !pending.empty()) {
+                blocked = {pending.back().kind, pending.back().symbol};
+            }
+            hit_limit();
+            return true;
+        }
+        return false;
+    }
+    std::vector<uint32_t> visited; // classes of the member lookups that are running
+    struct Memory {                // for types
+        std::vector<std::unique_ptr<char[]>> chunks;
+        size_t chunk = 0, used = 0; // the one in use
+        void *take(size_t bytes);
+        void reset() {
+            enum { KEPT = 16 };
+            chunk = used = 0;
+            if (chunks.size() > KEPT) {
+                chunks.resize(KEPT);
+            }
+        }
+    };
+    Memory scratch; // until the next body is loaded
+    uint32_t scratch_round = 0;
+    void reset_scratch() {
+        scratch.reset();
+        unsure_bases.clear();
+        scratch_round++;
+    }
+    Memory permanent;                                             // for the facts that all threads share
+    std::vector<std::unique_ptr<std::vector<Type>>> unsure_bases; // that could not be stored; until the next body
+    mutable uint32_t regions_file = NONE;
+    mutable std::vector<std::pair<uint32_t, uint32_t>> regions; // start, symbol
+    void read_regions(uint32_t file) const;
+    uint32_t enclosing_scope(uint32_t file, uint32_t token) const;
+    struct Closure {
+        uint32_t file = NONE;
+        std::vector<uint32_t> files; // sorted: what the file includes, directly or not
+    };
+    std::vector<Closure> closures;
+    std::vector<uint32_t> seen_stamp;
+    uint32_t seen_now = 0;
+    const std::vector<uint32_t> &includes_of(uint32_t file);
+    const std::vector<uint32_t> &included(uint32_t file);
+    uint32_t usings_file = NONE;
+    Usings usings;
+    struct Cached {
+        uint64_t key = ~0ull;
+        Range group;
+    };
+    std::vector<Cached> cache;
+    struct CachedLookup {
+        uint32_t name = NONE, scope = NONE, file = NONE, want = 0;
+        Found found;
+    };
+    std::vector<CachedLookup> lookups;
+    struct CachedChoice {
+        const uint32_t *first = nullptr;
+        uint32_t file = NONE, want = 0, symbol = NONE;
+        bool ambiguous = false;
+    };
+    std::vector<CachedChoice> choices;
+    enum Sight : uint32_t { NOT_THERE, HIDDEN, VISIBLE };
+    Sight visibility(Range g, uint32_t want, uint32_t file);
+    bool is_generated(
+        uint32_t name) const; // by Unreal's header tool: StaticClass(), StaticStruct(), IFoo::Execute_Bar()
+    Type generated_type(uint32_t name) const;
+    bool is_self_alias(uint32_t symbol) const; // typedef struct X X;
+    uint32_t choose_uncached(Range g, uint32_t want, uint32_t file, bool *ambiguous);
+
+    void *allocate(size_t bytes) {
+        return scratch.take(bytes);
+    }
+    Type lasting(const Type &t, int level = 0); // a copy in permanent memory
+    std::vector<Type> lasting(std::vector<Type> types) {
+        for (Type &t : types) {
+            t = lasting(t);
+        }
+        return types;
+    }
+    const Type *keep(const Type &t);
+    const Env *bind(uint32_t name, const Type &t, const Env *next);
+    View file_view(uint32_t file) const;
+    Range group(uint32_t scope, uint32_t name);
+
+    // syntax
+    uint32_t skip_group(const View &v, uint32_t i) const;                       // index of the closing bracket
+    uint32_t skip_angles(const View &v, uint32_t i, bool header = false) const; // behind '>', 0 = no template arguments
+    uint32_t angles_start(const View &v, uint32_t i) const;                     // the '<' for the '>' at i, 0 = none
+    bool parse_path(const View &v, uint32_t i, bool expression, Path &path) const;
+    uint32_t count_arguments(const View &v, uint32_t open) const;
+
+    // lookup
+    bool wanted(uint32_t symbol, uint32_t want, uint32_t file) const;
+    bool any_wanted(Range g, uint32_t want, uint32_t file) const;
+    uint32_t choose(Range g, uint32_t want, uint32_t file, bool *ambiguous = nullptr);
+    bool find_member(const Type &cls, uint32_t name, uint32_t want, uint32_t file, Found &out, int level = 0);
+    Found lookup(uint32_t name, uint32_t want, const Context &c);
+    Found lookup_uncached(uint32_t name, uint32_t want, const Context &c);
+    Found lookup_anywhere(uint32_t name, uint32_t want, const Context &c, int args);
+    void read_usings(uint32_t file);
+    const Env *env_of(const Type &t, const Env *next, int level = 0);
+    Context context_of(uint32_t symbol, const Type *owner);
+    bool is_template_parameter(uint32_t name, const Context &c, bool *is_type);
+    struct Parameter {
+        uint32_t name, value, end;
+        bool is_type;
+    };
+    std::vector<Parameter> template_parameters(uint32_t symbol) const;
+
+    // types
+    Type parse_type(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next, bool pointers = true);
+    Type type_of_path(const View &v, const Path &p, uint32_t parts, const Context &c);
+    Type type_from(const Found &f, uint32_t name, const Type *args, uint32_t arg_count, const Context &c);
+    const Type *parse_args(const View &v, const Path::Part &part, const Context &c, uint32_t &count);
+    // The class template or its specialization for these arguments.
+    uint32_t specialization(uint32_t cls, const Type *args, uint32_t count);
+    bool is_specialization(uint32_t cls) const;
+    const std::vector<Type> &special_arguments(uint32_t cls, std::vector<Type> &own);
+    int fits_specialization(const Type &wanted, const Type &given);
+    std::string_view number_text(const Type &number);
+    bool converts(const Type &from, const Type &to); // by a constructor
+    bool transform(uint32_t name, const Type *args, uint32_t count, Type &out) const;
+    Type alias_target(uint32_t symbol, const Type *owner, const Type *args, uint32_t arg_count);
+    Type value_type(uint32_t symbol, const Type *owner);
+    // `given`: types of the arguments of the call, to find template arguments with.
+    Type result_type(uint32_t symbol, const Type *owner, const Type *args = nullptr, uint32_t arg_count = 0,
+                     const std::vector<Type> *given = nullptr);
+    void unify(const Type &parameter, const Type &argument, const Env **env);
+    Type pointee(const Type &t);      // of "->"
+    Type dereferenced(const Type &t); // of "*"
+    Type element(const Type &t);      // of "[]"
+    static Type element_of(const Type &container, uint32_t arg);
+    Type range_element(const Type &t); // of "for (x : t)"
+    Type call_operator(const Type &t, const char *op, uint32_t name);
+    std::vector<Type> read_bases_in(uint32_t cls, const Context &c);
+
+    // expressions
+    Type local_type(Local &l);
+    Local *find_local(uint32_t name, uint32_t i);
+    enum { LEVEL_ASSIGN = 2, LEVEL_POSTFIX = 20 };
+    Type expression(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next, int least = 0);
+    Type unary(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next);
+    Type postfix(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next);
+    Type postfix_uncached(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next);
+    Type primary(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next);
+    Type named(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next);
+    Type member_type(const Type &t, const View &v, uint32_t i, const Context &c, uint32_t &next);
+    Type lambda_result(const Type &lambda, const Context &c);
+    Type call_result(const Found &f, const Type *args, uint32_t arg_count, const View &v, uint32_t open,
+                     const Context &c);
+    uint32_t expression_start(const View &v, uint32_t last) const;
+    struct Candidate {
+        uint32_t symbol;
+        Type owner;
+        bool fits;
+        int score;
+    };
+    void add_candidates(const Found &f, int args, uint32_t file, std::vector<Candidate> &out);
+    void add_from_elsewhere(const Found &f, uint32_t name, int args, const std::vector<Type> &types, const Context &c,
+                            std::vector<Candidate> &out);
+    const std::vector<Type> &parameters(uint32_t symbol, const Type &owner, std::vector<Type> &own);
+    bool can_be_same(const Type &a, const Type &b);
+    bool same_value(Type a, Type b); // apart from "const" and "&"
+    int judge(const Candidate &candidate, const std::vector<Type> &types);
+    // How well something fits, in steps of FIT for the type; what is left tells "const X &" from "X &&". MISFIT: it
+    // does not fit at all.
+    enum { FIT = 16, MISFIT = -4 * FIT, HOPELESS = -40 * FIT };
+    int judge(const Type &parameter, const Type &argument);
+    static int judge_type_only(const Type &p, const Type &a);
+    static int judge_reference(const Type &p, const Type &a);
+    int judge_arguments(uint32_t function, const std::vector<Type> &parameters, const Type *args, size_t count);
+    int judge_object(uint32_t method, const Type &object) const;
+    bool same_class(uint32_t a, uint32_t b) const;
+    std::vector<Type> argument_types(const View &v, uint32_t open, const Context &c);
+    // The function that a call means; `open` NONE: named without a call. Owner: the class that declares it.
+    Candidate choose_overload(const Found &f, const View &v, uint32_t open, const Context &c, uint16_t *fitting);
+    bool imports(uint32_t cls, uint32_t name); // "using Base::Name;" in the class
+    uint32_t place_in_body(const View &v, uint32_t i) const {
+        return !body ? uint32_t(NONE) : v.t == body->view.t ? i : v.place;
+    }
+    uint32_t next_argument(const View &v, uint32_t i, uint32_t end) const; // behind the next ','
+
+    // operators
+    static int operator_level(const View &v, uint32_t i, uint32_t &length); // 0 = none with two operands
+    static bool is_object(const Type &t) {                                  // operators of classes may take it
+        return t.kind == T_CLASS && !t.pointers;
+    }
+    Type operated(const View &v, uint32_t sign, const Type &left, const Type &right, const Context &c);
+    Candidate find_operator(uint32_t name, const std::vector<Type> &types, const Context &c);
+    void keys_of(const Type &t, uint32_t file, std::vector<uint32_t> &keys);
+    enum NameIs { IS_VALUE, IS_TYPE, IS_TEMPLATE, IS_UNKNOWN };
+    NameIs name_is(const View &v, uint32_t i);
+    bool ends_type(const View &v, uint32_t i);    // so that "*" and "&" behind it belong to a declaration
+    bool ends_operand(const View &v, uint32_t i); // so that what comes next is no unary operator
+    bool is_bracket(const View &v, uint32_t i);   // the '<' or '>' at i encloses template arguments
+    bool is_bracket_at(const View &v, uint32_t i);
+    uint32_t operand_start(const View &v, uint32_t i, int level); // of the left operand of the operator at i
+    bool initializes(const View &v, uint32_t i) const;            // the '=' at i belongs to a declaration
+    Sign written_sign(Body &b, uint32_t i, Reason &why);
+    Use resolve_sign_once(Body &b, uint32_t i, uint32_t wanted);
+    SourceText source, number_source;
+
+    // constructors
+    uint32_t choose_constructor(const Type &cls, const std::vector<Type> &args, bool braces, const Context &c,
+                                bool &likely);
+    Type named_class(const View &v, uint32_t i, const Context &c, uint32_t &behind);
+    bool declares_object(const View &v, uint32_t &name) const;
+    Use resolve_object_once(Body &b, uint32_t i);
+
+    // macros
+    struct Token {
+        uint16_t token;
+        uint32_t name, origin = NONE;
+    };
+    bool is_annotation(uint32_t name) const;
+    static bool is_caps(std::string_view text) {
+        return std::none_of(text.begin(), text.end(), [](char c) { return c >= 'a' && c <= 'z'; });
+    }
+    static bool is_core(std::string_view path); // other files get its macros even if they do not include it themselves
+    // The name is a macro for this file. `sure`: not only by its capital letters.
+    bool macro_here(uint32_t name, uint32_t file, bool sure = false);
+    int macro_value(uint32_t name, int level, bool rough);
+    bool is_default(uint32_t macro) const;
+    const std::vector<std::pair<uint32_t, uint32_t>> &inactive_ranges(uint32_t file, bool rough = false);
+    bool is_inactive(uint32_t file, uint32_t token, bool rough = false);
+    bool takes_arguments(uint32_t macro) const;
+    bool is_mutable(uint32_t field) const;
+    bool reaches_macro(uint32_t macro, uint32_t file); // an #include leads to it, or it is one of the core
+    uint32_t macro_definition(uint32_t name, uint32_t file, bool *ambiguous = nullptr);
+    size_t expand(const std::vector<Token> &in, size_t i, uint32_t file, std::vector<Token> &out, int level);
+    std::unique_ptr<Expansion> expansion(const View &v, uint32_t i, uint32_t file, uint32_t *behind);
+    std::unique_ptr<Expansion> made_by(uint32_t file, uint32_t open);
+    Type made_type(uint32_t file, uint32_t open, uint32_t name, bool function, const Context &c);
+    Type made_member_type(const Type &owner, const Made &made, uint32_t name);
+    std::vector<Type> made_bases(uint32_t symbol, const Context &c);
+    const Made *made_member(uint32_t cls, uint32_t name);
+    uint32_t find_scope(uint32_t scope, uint32_t file); // the class that "A" in "void A::f()" means
+    uint32_t renamed(uint32_t name, uint32_t file);     // what a macro stands for that names a class
+
+    // the body
+    void copy_tokens(uint32_t file, uint32_t first, uint32_t last, Body &b);
+    static std::vector<uint32_t> match_brackets(const std::vector<uint16_t> &tokens);
+    void find_locals(Body &b);
+    void read_made_parameters(Body &b);
+    bool local_member(const Type &t, uint32_t name, Type &out); // of a class defined in the function
+    void read_declaration(Body &b, uint32_t i, uint32_t scope_end, bool parameter);
+    void read_parameters(Body &b, uint32_t open, uint32_t scope_end);
+    uint32_t statement_end(const View &v, uint32_t i) const;
+
+    Use resolve_in(Body &body, const View &v, uint32_t i);
+    // Tries again as long as a try finds out something new.
+    template <class F> Use resolve_with(Body &b, F once) {
+        body = &b;
+        Use use;
+        uint32_t before = 0;
+        for (int tries = 0; tries < MOST_TRIES && (!tries || learnt != before); tries++) {
+            before = learnt;
+            start_place();
+            use = once();
+            use.limited = !use.decided && limited;
+            if (!use.limited) {
+                break;
+            }
+            unblock();
+        }
+        blocked = Blocked();
+        body = nullptr; // it belongs to the caller
+        return use;
+    }
+    Use resolve_once(Body &b, uint32_t i);
+    bool resolve_destructor(Body &b, const View &v, uint32_t i, Use &use);
+    Use resolve_expanded(Body &body, uint32_t i); // after the expansion of the macro call around i
+    Type type_before(const View &v, uint32_t i, const Context &c, uint32_t *start);
+    void decide(Use &use, Found f, const View &v, uint32_t i, const Context &c);
+
+    // names with a meaning of their own
+    uint32_t n_super, n_this_class, n_static_class, n_static_struct, n_arrow, n_star, n_square, n_call, n_begin,
+        n_assign, n_equal, n_initializer_list;
+    uint32_t n_make, n_make_and_assign;
+};
+
+int common_folders(const char *a, const char *b);
+
+} // namespace refs

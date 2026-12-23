@@ -1,0 +1,76 @@
+/* What the reference search knows by name: about Unreal Engine, its build and the standard library. Only data, so that
+ * another code base needs changes in refs_data.c alone. Lists of names are separated by blanks. */
+#ifndef CBM_REFS_DATA_H
+#define CBM_REFS_DATA_H
+
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- folders: parts of a path; NULL-terminated ---- */
+extern const char *const cbm_refs_open_folders[];     /* what other modules include */
+extern const char *const cbm_refs_aside_folders[];    /* repeats files of the real code */
+extern const char *const cbm_refs_platform_folders[]; /* for a platform other than the one of the conditions below */
+extern const char *const cbm_refs_source_tails[];     /* file names of sources that nobody includes, with the dot */
+extern const char *const cbm_refs_dialect_tails[];    /* of a related language: C and C++ never include them */
+extern const char cbm_refs_core_folder[]; /* start of the path of headers that every file gets, included or not */
+
+/* ---- the preprocessor ---- */
+
+/* What the compiler and the command line of the build define: an editor build for 64-bit Windows with clang. */
+extern const char cbm_refs_defined_1[];
+extern const char cbm_refs_defined_0[];
+extern const char cbm_refs_api_tail[];    /* end of the names of export macros: CORE_API */
+extern const char cbm_refs_text_macros[]; /* turn their argument into a string of wide characters */
+extern const char cbm_refs_same_macros[]; /* start of the names of macros with the value of their argument */
+
+/* Signs of the operators that a class can define; of two that start alike, the longer one first. */
+extern const char cbm_refs_signs[];
+
+/* ---- types ---- */
+
+/* The type a helper template yields: argument `arg`, one pointer more or less. */
+typedef struct {
+    const char *names;
+    int arg, pointers;
+    bool likely; /* it depends */
+} cbm_refs_transform_t;
+extern const cbm_refs_transform_t cbm_refs_transforms[]; /* ends with names == NULL */
+
+extern const char cbm_refs_pointer_classes[]; /* "->" gives their first argument */
+extern const char cbm_refs_array_classes[];   /* elements are of their first argument */
+extern const char cbm_refs_map_classes[];     /* "[]" gives their second argument, a loop pairs of both */
+extern const char cbm_refs_makers[];          /* function templates that make an object of their first argument */
+extern const char cbm_refs_pair_classes[];
+extern const char cbm_refs_pair_first[], cbm_refs_pair_second[]; /* their fields */
+
+/* Base classes of what the macros DECLARE_..._DELEGATE declare. */
+typedef struct {
+    const char *bases;
+    const char *specialized; /* a class whose partial specializations have these bases, too */
+    bool dynamic, several;
+} cbm_refs_delegate_t;
+extern const cbm_refs_delegate_t cbm_refs_delegates[4];
+extern const char cbm_refs_dynamic_words[]; /* parts of the names of the macros */
+extern const char cbm_refs_several_words[];
+
+/* ---- names with a meaning of their own ---- */
+typedef struct {
+    const char *super, *this_class;      /* written by the header tool into every reflected class */
+    const char *static_class, *class_of; /* function, and the class it returns a pointer to */
+    const char *static_struct, *struct_of;
+    const char *generated_start;               /* of other generated functions: Execute_Foo() */
+    const char *make, *make_and_assign, *made; /* SNew(SType) and SAssignNew(Field, SType) give made<SType> */
+} cbm_refs_names_t;
+extern const cbm_refs_names_t cbm_refs_names;
+
+/* The header tool writes the body of a marked function Foo(), and that calls what the programmer writes. */
+extern const char cbm_refs_body_tails[];
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

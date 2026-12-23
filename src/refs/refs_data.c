@@ -1,0 +1,94 @@
+#include "refs/refs_data.h"
+
+#include <stddef.h>
+
+const char *const cbm_refs_open_folders[] = {"/Public/", "/Classes/", "/Internal/", NULL};
+const char *const cbm_refs_aside_folders[] = {"/Programs/", "/Extras/", NULL};
+const char *const cbm_refs_platform_folders[] = {"/Mac/",        "/Linux/",    "/Android/",  "/IOS/",
+                                                 "/Apple/",      "/Unix/",     "/TVOS/",     "/Posix/",
+                                                 "/LinuxArm64/", "/VisionOS/", "/IntelICX/", NULL};
+const char *const cbm_refs_source_tails[] = {".c", ".cpp", ".cc", ".cxx", ".m", ".mm", ".ispc", ".c++", NULL};
+const char *const cbm_refs_dialect_tails[] = {".ispc", ".isph", NULL};
+const char cbm_refs_core_folder[] = "Engine/Source/Runtime/Core/Public/";
+
+const char cbm_refs_defined_1[] =
+    "WITH_EDITOR WITH_EDITORONLY_DATA WITH_ENGINE WITH_COREUOBJECT WITH_UNREAL_DEVELOPER_TOOLS "
+    "WITH_DEV_AUTOMATION_TESTS WITH_AUTOMATION_TESTS WITH_PERF_AUTOMATION_TESTS WITH_SLATE_DEBUGGING "
+    "WITH_APPLICATION_CORE WITH_SERVER_CODE WITH_VERSE_VM_OFF WITH_LOW_LEVEL_TESTS_OFF PLATFORM_WINDOWS "
+    "PLATFORM_DESKTOP PLATFORM_64BITS PLATFORM_MICROSOFT PLATFORM_CPU_X86_FAMILY PLATFORM_LITTLE_ENDIAN "
+    "UE_BUILD_DEVELOPMENT UE_EDITOR DO_CHECK DO_ENSURE DO_GUARD_SLOW STATS ENABLE_DRAW_DEBUG UE_ENABLE_DEBUG_DRAWING "
+    "CPP _WIN32 _WIN64 WIN32 _MSC_VER _M_X64 _M_AMD64 __clang__ __cplusplus";
+const char cbm_refs_defined_0[] =
+    "UE_BUILD_SHIPPING UE_BUILD_TEST UE_BUILD_DEBUG UE_BUILD_MINIMAL UE_GAME UE_SERVER IS_PROGRAM IS_MONOLITHIC "
+    "PLATFORM_MAC PLATFORM_IOS PLATFORM_LINUX PLATFORM_ANDROID PLATFORM_APPLE PLATFORM_UNIX PLATFORM_TVOS "
+    "PLATFORM_VISIONOS PLATFORM_CPU_ARM_FAMILY USE_UTF8_TCHARS UE_USE_COMPACT_SET_AS_DEFAULT "
+    "COMPILE_WITHOUT_UNREAL_SUPPORT "
+    "WITH_VERSE_VM NO_CVARS NO_LOGGING __UNREAL__ HLSL __HLSL_VERSION __INTELLISENSE__ __APPLE__ __linux__ "
+    "__ANDROID__ __GNUC__ __MINGW32__ __EMSCRIPTEN__ __cplusplus_cli __ORBIS__ __CYGWIN__ __INTEL_LLVM_COMPILER "
+    "__arm__ __aarch64__ _M_ARM _M_ARM64 _M_ARM64EC _M_IX86 __i386__ __ppc64__ __LP64__ _MANAGED _M_CEE";
+const char cbm_refs_api_tail[] = "_API";
+const char cbm_refs_text_macros[] = "TEXT TEXTVIEW";
+const char cbm_refs_same_macros[] = "ensure LIKELY UNLIKELY";
+
+const char cbm_refs_signs[] = "<=> <<= >> << == != <= >= += -= *= /= %= &= |= ^= ++ -- && || -> [] () "
+                              "+ - * / % & | ^ ~ ! < > =";
+
+const cbm_refs_transform_t cbm_refs_transforms[] = {
+    {"TRemoveReference TRemoveConst TRemoveVolatile TRemoveCV TRemoveCV_T TDecay TDecay_T TIdentity TIdentity_T "
+     "TAddConst TCallTraits TCopyQualifiersAndRefsFromTo TTypeCompatibleBytes TRemoveObjectPointer TUnwrapType "
+     "TNonNullable TIsTriviallyRelocatable_T "
+     "remove_reference remove_reference_t remove_cv remove_cv_t remove_cvref remove_cvref_t remove_const "
+     "remove_const_t decay decay_t add_const add_const_t add_lvalue_reference add_lvalue_reference_t "
+     "add_rvalue_reference_t type_identity type_identity_t underlying_type_t",
+     0, 0, false},
+    {"TRemovePointer remove_pointer remove_pointer_t", 0, -1, false},
+    {"TAddPointer add_pointer_t", 0, 1, false},
+    {"TCopyQualifiersFromTo TCopyQualifiersFromTo_T TEnableIf TChooseClass TLosesQualifiersFromTo enable_if "
+     "enable_if_t",
+     1, 0, false},
+    {"TConditional conditional conditional_t", 1, 0, true},
+    {NULL, 0, 0, false},
+};
+
+const char cbm_refs_pointer_classes[] =
+    "TSharedPtr TSharedRef TUniquePtr TObjectPtr TWeakObjectPtr TStrongObjectPtr TRefCountPtr TNonNullPtr "
+    "TWeakInterfacePtr TScriptInterface TPimplPtr TLazyObjectPtr TSoftObjectPtr TOptional TValueOrError "
+    "TNonNullSubclassOf TRDGBufferAccess TComPtr ComPtr TAutoPtr TPropertyValueIterator TActorIterator "
+    "TObjectIterator TFieldIterator unique_ptr shared_ptr optional";
+const char cbm_refs_array_classes[] =
+    "TArray TArrayView TConstArrayView TSet TStaticArray TSparseArray TChunkedArray TIndirectArray "
+    "TInlineComponentArray TArrayView64 TConstArrayView64 TArray64 TRingBuffer TDeque TBitArrayRange TSortedSet "
+    "TRDGArray TSparseSet TMultiMapValues TStridedView TConstStridedView TResourceArray TPagedArray TInlineArray "
+    "TFixedArray TNonNullArray TStaticSpan TCompactSet vector initializer_list span array list deque set";
+const char cbm_refs_map_classes[] =
+    "TMap TMultiMap TSortedMap TCompactMap TSparseMap TRobinHoodHashMap TStaticMap map unordered_map";
+const char cbm_refs_makers[] = "MakeShared MakeUnique NewObject CreateDefaultSubobject CreateOptionalDefaultSubobject "
+                               "CreateEditorOnlyDefaultSubobject "
+                               "SpawnActor SpawnActorDeferred CreateWidget make_shared make_unique";
+const char cbm_refs_pair_classes[] = "TPair TTuple";
+const char cbm_refs_pair_first[] = "Key";
+const char cbm_refs_pair_second[] = "Value";
+
+const cbm_refs_delegate_t cbm_refs_delegates[4] = {
+    {"TDelegate TDelegateRegistration TDelegateBase", "TDelegate", false, false},
+    {"TMulticastDelegate TMulticastDelegateBase", "TMulticastDelegate", false, true},
+    {"TDynamicDelegate TScriptDelegate", "TDynamicDelegate", true, false},
+    {"TDynamicMulticastDelegate TMulticastScriptDelegate", "TDynamicMulticastDelegate", true, true},
+};
+const char cbm_refs_dynamic_words[] = "DYNAMIC";
+const char cbm_refs_several_words[] = "MULTICAST EVENT";
+
+const cbm_refs_names_t cbm_refs_names = {
+    .super = "Super",
+    .this_class = "ThisClass",
+    .static_class = "StaticClass",
+    .class_of = "UClass",
+    .static_struct = "StaticStruct",
+    .struct_of = "UScriptStruct",
+    .generated_start = "Execute_",
+    .make = "SNew",
+    .make_and_assign = "SAssignNew",
+    .made = "TSharedRef",
+};
+
+const char cbm_refs_body_tails[] = "_Implementation _Validate";

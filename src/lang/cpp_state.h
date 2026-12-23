@@ -64,6 +64,7 @@ typedef struct {
     uint32_t count;
     uint32_t angles; /* depth of template arguments being skipped */
     uint32_t angles_pos;
+    uint32_t template_pos; /* '<' of the first "template <" in front, 0 = none */
     uint16_t flags; /* CBM_SYMF_* collected from annotations */
     bool template_header;
     bool has_group;
@@ -179,6 +180,7 @@ static inline void new_declaration(scanner_t *s) {
     st->count = 0;
     st->angles = 0;
     st->flags = 0;
+    st->template_pos = 0;
     st->template_header = st->has_group = st->has_equals = st->in_operator = false;
     st->is_typedef = st->after_macro = st->quiet = false;
 }
@@ -273,6 +275,7 @@ static int32_t add_symbol(scanner_t *s, cbm_sym_kind_t kind, slice_t name, slice
     sym->name = name.text;
     sym->name_len = name.len;
     sym->name_offset = name.pos;
+    sym->decl_offset = sym->end_offset = name.pos;
     sym->qualifier = qualifier.len ? qualifier.text : NULL;
     sym->qualifier_len = qualifier.len;
     sym->parent = scope_symbol(s);
@@ -291,6 +294,12 @@ static int32_t add_symbol(scanner_t *s, cbm_sym_kind_t kind, slice_t name, slice
 static void set_end_line(scanner_t *s, int32_t index, uint32_t line) {
     if (index >= 0 && s->sink->items[index].end_line < line) {
         s->sink->items[index].end_line = line;
+    }
+}
+
+static void set_end_offset(scanner_t *s, int32_t index, uint32_t end) {
+    if (index >= 0 && s->sink->items[index].end_offset < end) {
+        s->sink->items[index].end_offset = end;
     }
 }
 

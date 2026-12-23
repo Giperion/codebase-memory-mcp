@@ -2,113 +2,121 @@
  * them. */
 #include "names/name_internal.h"
 
-enum { UNKNOWN = 0xFFFFFFFFu, PENDING = 0xFFFFFFFEu, MAX_PARENT_JUMPS = 64 };
+#include "lang/name_hash.h"
 
-static uint64_t mix(uint64_t a, uint64_t b) {
-    unsigned __int128 product = (unsigned __int128)a * b;
-    return (uint64_t)product ^ (uint64_t)(product >> 64);
+#include <xmmintrin.h>
+
+enum { UNKNOWN = 0xFFFFFFFFu, PENDING = 0xFFFFFFFEu, MAX_PARENT_JUMPS = 64, PREFETCH = 8 };
+
+/* Room for `count` more elements at the end of a pile; NULL when out of memory. */
+static void *add_to(ni_shard_t *s, ni_pile_id_t pile, uint64_t count, size_t size) {
+    void *place = ni_pile_add(&s->piles[pile], count * size);
+    s->failed |= !place;
+    return place;
 }
 
-static uint64_t hash_text(const char *text, size_t len) {
-    uint64_t hash = len * 0x9E3779B97F4A7C15ull;
-    uint64_t part;
-    for (; len > 8; text += 8, len -= 8) {
-        memcpy(&part, text, 8);
-        hash = mix(hash ^ part, 0xA0761D6478BD642Full);
+static const char *add_text(ni_shard_t *s, const char *text, size_t len) {
+    char *copy = add_to(s, NI_PILE_TEXT, len + 1, 1);
+    if (copy) {
+        memcpy(copy, text, len);
+        copy[len] = '\0';
     }
-    part = 0;
-    memcpy(&part, text, len);
-    return mix(hash ^ part ^ 0xE7037ED1A0B428DBull, 0x8EBC6AF09C88C6E3ull);
+    return copy;
 }
 
-/* Makes room for one more element. */
-static bool reserve(ni_shard_t *s, void **items, uint32_t *cap, uint32_t needed, size_t size) {
-    if (needed <= *cap) {
-        return true;
-    }
-    uint64_t wanted = *cap < 1024 ? 1024 : (uint64_t)*cap * 2;
-    wanted = wanted < needed ? needed : wanted;
-    void *grown = wanted < UINT32_MAX ? realloc(*items, wanted * size) : NULL;
-    if (!grown) {
-        s->failed = true;
-        return false;
-    }
-    *items = grown;
-    *cap = (uint32_t)wanted;
-    return true;
+static void *new_table(uint64_t bytes) {
+    return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
-static uint64_t scope_hash(const ni_new_scope_t *scope) {
-    return mix((uint64_t)scope->parent << 32 | scope->name, 0x9E3779B97F4A7C15ull);
+static void free_table(void *table) {
+    if (table) {
+        VirtualFree(table, 0, MEM_RELEASE);
+    }
 }
 
 /* Doubles a hash table when it is half full. */
-static bool grow_slots(ni_shard_t *s, uint32_t **slots, uint32_t *slot_count, uint32_t used, bool of_names) {
+static bool grow_slots(ni_shard_t *s, ni_slot_t **slots, uint32_t *slot_count, uint32_t used) {
     if (used < *slot_count / 2) {
         return true;
     }
     uint32_t count = *slot_count ? *slot_count * 2 : 4096;
-    uint32_t *grown = count ? calloc(count, sizeof(*grown)) : NULL;
+    ni_slot_t *grown = count ? new_table(count * sizeof(*grown)) : NULL;
     if (!grown) {
         s->failed = true;
         return false;
     }
-    for (uint32_t i = 0; i < used; i++) {
-        uint64_t hash = of_names ? s->names[i].hash : scope_hash(&s->scopes[i]);
-        uint32_t slot = (uint32_t)hash & (count - 1);
-        while (grown[slot]) {
-            slot = (slot + 1) & (count - 1);
+    for (uint32_t i = 0; i < *slot_count; i++) {
+        if ((*slots)[i].number) {
+            uint32_t slot = (uint32_t)(*slots)[i].hash & (count - 1);
+            while (grown[slot].number) {
+                slot = (slot + 1) & (count - 1);
+            }
+            grown[slot] = (*slots)[i];
         }
-        grown[slot] = i + 1;
     }
-    free(*slots);
+    free_table(*slots);
     *slots = grown;
     *slot_count = count;
     return true;
 }
 
+/* The slot with the hash, or the empty one where it belongs. Equal hashes count as equal keys: among a few million of
+ * them that is wrong once in many million indexes. */
+static ni_slot_t *find_slot(ni_slot_t *slots, uint32_t slot_count, uint64_t hash) {
+    uint32_t slot = (uint32_t)hash & (slot_count - 1);
+    while (slots[slot].number && slots[slot].hash != hash) {
+        slot = (slot + 1) & (slot_count - 1);
+    }
+    return &slots[slot];
+}
+
+/* `symbol`: see ni_new_name_t. */
+static uint32_t intern_hashed(ni_shard_t *s, const char *text, size_t len, uint64_t hash, bool symbol) {
+    if (!grow_slots(s, &s->name_slots, &s->name_slot_count, s->name_count)) {
+        return UNKNOWN;
+    }
+    ni_slot_t *slot = find_slot(s->name_slots, s->name_slot_count, hash);
+    if (slot->number) {
+        if (symbol) {
+            s->names[slot->number - 1].symbol = true;
+        }
+        return slot->number - 1;
+    }
+    const char *copy = add_text(s, text, len);
+    ni_new_name_t *name = add_to(s, NI_PILE_NAMES, 1, sizeof(*name));
+    if (!copy || !name) {
+        return UNKNOWN;
+    }
+    *name = (ni_new_name_t){hash, copy, (uint32_t)len, symbol};
+    *slot = (ni_slot_t){hash, ++s->name_count};
+    return s->name_count - 1;
+}
+
+/* Of a symbol or a scope. */
 static uint32_t intern_name(ni_shard_t *s, const char *text, size_t len) {
     len = len < NI_MAX_NAME ? len : NI_MAX_NAME;
-    if (!grow_slots(s, &s->name_slots, &s->name_slot_count, s->name_count, true) ||
-        !reserve(s, (void **)&s->names, &s->name_cap, s->name_count + 1, sizeof(*s->names))) {
-        return UNKNOWN;
-    }
-    uint64_t hash = hash_text(text, len);
-    uint32_t slot = (uint32_t)hash & (s->name_slot_count - 1);
-    for (; s->name_slots[slot]; slot = (slot + 1) & (s->name_slot_count - 1)) {
-        const ni_new_name_t *name = &s->names[s->name_slots[slot] - 1];
-        if (name->hash == hash && name->len == len && memcmp(name->text, text, len) == 0) {
-            return s->name_slots[slot] - 1;
-        }
-    }
-    const char *copy = cbm_arena_strndup(&s->text, text, len);
-    if (!copy) {
-        s->failed = true;
-        return UNKNOWN;
-    }
-    s->names[s->name_count] = (ni_new_name_t){hash, copy, (uint32_t)len};
-    s->name_slots[slot] = ++s->name_count;
-    return s->name_count - 1;
+    return intern_hashed(s, text, len, cbm_name_hash(text, len, false), true);
 }
 
 static uint32_t intern_scope(ni_shard_t *s, uint32_t parent, uint32_t name) {
     uint32_t depth = s->scopes[parent].depth + 1;
     if (name == UNKNOWN || depth > NI_MAX_DEPTH ||
-        !grow_slots(s, &s->scope_slots, &s->scope_slot_count, s->scope_count, false) ||
-        !reserve(s, (void **)&s->scopes, &s->scope_cap, s->scope_count + 1, sizeof(*s->scopes))) {
+        !grow_slots(s, &s->scope_slots, &s->scope_slot_count, s->scope_count)) {
         return parent;
     }
-    ni_new_scope_t scope = {parent, name, depth};
-    uint32_t slot = (uint32_t)scope_hash(&scope) & (s->scope_slot_count - 1);
-    for (; s->scope_slots[slot]; slot = (slot + 1) & (s->scope_slot_count - 1)) {
-        const ni_new_scope_t *known = &s->scopes[s->scope_slots[slot] - 1];
-        if (known->parent == parent && known->name == name) {
-            return s->scope_slots[slot] - 1;
+    /* Multiplied by an odd number: no two scopes have the same. */
+    uint64_t hash = (((uint64_t)parent << 32 | name) + 1) * 0x9E3779B97F4A7C15ull;
+    hash ^= hash >> 32;
+    ni_slot_t *slot = find_slot(s->scope_slots, s->scope_slot_count, hash);
+    if (!slot->number) {
+        ni_new_scope_t *scope = add_to(s, NI_PILE_SCOPES, 1, sizeof(*scope));
+        if (!scope) {
+            return parent;
         }
+        *scope = (ni_new_scope_t){parent, name, depth};
+        *slot = (ni_slot_t){hash, ++s->scope_count};
     }
-    s->scopes[s->scope_count] = scope;
-    s->scope_slots[slot] = ++s->scope_count;
-    return s->scope_count - 1;
+    return slot->number - 1;
 }
 
 /* ---- scopes written in the source: "A::B<int, C::D>" ---- */
@@ -167,12 +175,22 @@ static size_t namespace_path(const cbm_symbol_t *symbol, const char *separator) 
     return from;
 }
 
+/* A symbol has two scopes. The groups show every parent, as in "EColor::Red". The declarations have the one where a
+ * program finds the name: only types and namespaces have members, and those of a plain enum are visible around it. */
 typedef struct {
     ni_shard_t *shard;
     const cbm_symbol_t *symbols;
     uint32_t count;
     const char *separator;
+    const cbm_token_sink_t *tokens; /* or NULL */
+    bool lookup;                    /* the second one */
+    uint32_t *own, *inner;          /* results */
 } scoping_t;
+
+static bool has_members(uint8_t kind) {
+    return kind == CBM_SYM_NAMESPACE || (kind >= CBM_SYM_CLASS && kind <= CBM_SYM_ENUM) || kind == CBM_SYM_DELEGATE ||
+           kind == CBM_SYM_TEST;
+}
 
 static uint32_t inner_scope(const scoping_t *c, uint32_t i, int jumps);
 
@@ -180,34 +198,59 @@ static uint32_t inner_scope(const scoping_t *c, uint32_t i, int jumps);
 static uint32_t own_scope(const scoping_t *c, uint32_t i, int jumps) {
     ni_shard_t *s = c->shard;
     const cbm_symbol_t *symbol = &c->symbols[i];
-    if (s->own_scope[i] == PENDING || jumps > MAX_PARENT_JUMPS) {
+    if (c->own[i] == PENDING || jumps > MAX_PARENT_JUMPS) {
         return 0; /* the parents form a circle */
     }
-    if (s->own_scope[i] == UNKNOWN) {
-        s->own_scope[i] = PENDING;
-        bool has_parent = symbol->parent >= 0 && (uint32_t)symbol->parent < c->count;
-        uint32_t scope = has_parent ? inner_scope(c, (uint32_t)symbol->parent, jumps + 1) : 0;
+    if (c->own[i] == UNKNOWN) {
+        c->own[i] = PENDING;
+        uint32_t parent = symbol->parent >= 0 ? (uint32_t)symbol->parent : UNKNOWN;
+        bool open = c->lookup && c->tokens && parent < c->count && (c->tokens->places[parent].marks & CBM_PLACE_OPEN);
+        uint32_t scope = parent >= c->count ? 0
+                         : open             ? own_scope(c, parent, jumps + 1)
+                                            : inner_scope(c, parent, jumps + 1);
         if (symbol->qualifier) {
             scope = push_scopes(s, scope, symbol->qualifier, symbol->qualifier_len, c->separator);
         }
-        s->own_scope[i] = push_scopes(s, scope, symbol->name, namespace_path(symbol, c->separator), c->separator);
+        c->own[i] = push_scopes(s, scope, symbol->name, namespace_path(symbol, c->separator), c->separator);
     }
-    return s->own_scope[i];
+    return c->own[i];
 }
 
 /* The scope a symbol opens for its children. */
 static uint32_t inner_scope(const scoping_t *c, uint32_t i, int jumps) {
-    ni_shard_t *s = c->shard;
-    if (s->inner_scope[i] == UNKNOWN) {
+    if (c->inner[i] == UNKNOWN) {
         const cbm_symbol_t *symbol = &c->symbols[i];
         uint32_t scope = own_scope(c, i, jumps);
         size_t skip = namespace_path(symbol, c->separator);
-        s->inner_scope[i] = symbol->name ? push_scope(s, scope, symbol->name + skip, symbol->name_len - skip) : scope;
+        bool opens = symbol->name && (!c->lookup || has_members(symbol->kind));
+        c->inner[i] = opens ? push_scope(c->shard, scope, symbol->name + skip, symbol->name_len - skip) : scope;
     }
-    return s->inner_scope[i];
+    return c->inner[i];
 }
 
 /* ---- public ---- */
+
+static bool init_shard(ni_shard_t *s) {
+    for (int i = 0; i < NI_PILE_COUNT; i++) {
+        if (!ni_pile_init(&s->piles[i])) {
+            return false;
+        }
+    }
+    s->names = (void *)s->piles[NI_PILE_NAMES].data;
+    s->scopes = (void *)s->piles[NI_PILE_SCOPES].data;
+    s->files = (void *)s->piles[NI_PILE_FILES].data;
+    s->symbols = (void *)s->piles[NI_PILE_SYMBOLS].data;
+    s->tokens = (void *)s->piles[NI_PILE_TOKENS].data;
+    s->lines = (void *)s->piles[NI_PILE_LINES].data;
+    s->local_names = (void *)s->piles[NI_PILE_LOCAL_NAMES].data;
+    s->links = (void *)s->piles[NI_PILE_LINKS].data;
+    if (!add_to(s, NI_PILE_SCOPES, 1, sizeof(*s->scopes))) {
+        return false;
+    }
+    s->scopes[0] = (ni_new_scope_t){0, UNKNOWN, 0};
+    s->scope_count = 1;
+    return true;
+}
 
 cbm_name_builder_t *cbm_name_builder_new(int shards, const char *root) {
     cbm_name_builder_t *b = calloc(1, sizeof(*b));
@@ -219,22 +262,33 @@ cbm_name_builder_t *cbm_name_builder_new(int shards, const char *root) {
     b->root = _strdup(root ? root : "");
     b->shards = calloc((size_t)shards, sizeof(*b->shards));
     InitializeSRWLock(&b->lang_lock);
-    for (int i = 0; b->shards && i < shards; i++) {
-        ni_shard_t *s = &b->shards[i];
-        cbm_arena_init_lazy(&s->text, 256 * 1024);
-        s->scopes = calloc(1024, sizeof(*s->scopes));
-        s->scope_cap = 1024;
-        s->failed = !s->scopes || !reserve(s, (void **)&s->files, &s->file_cap, 1, sizeof(*s->files));
-        if (!s->failed) {
-            s->scopes[0] = (ni_new_scope_t){0, UNKNOWN, 0};
-            s->scope_count = 1;
-        }
+    bool done = b->root && b->shards;
+    for (int i = 0; done && i < shards; i++) {
+        done = init_shard(&b->shards[i]);
     }
-    if (!b->shards || !b->root) {
+    if (!done) {
         cbm_name_builder_free(b);
         return NULL;
     }
     return b;
+}
+
+void ni_shard_free_tables(ni_shard_t *s) {
+    free_table(s->name_slots);
+    free_table(s->scope_slots);
+    s->name_slots = s->scope_slots = NULL;
+    uint32_t **const arrays[] = {&s->own_scope, &s->inner_scope, &s->own_place, &s->inner_place, &s->stored};
+    for (int i = 0; i < 5; i++) {
+        free(*arrays[i]);
+        *arrays[i] = NULL;
+    }
+    s->failed = true; /* it cannot take more files */
+}
+
+void ni_shard_free_piles(ni_shard_t *s, ni_pile_id_t first, ni_pile_id_t last) {
+    for (int i = (int)first; i <= (int)last; i++) {
+        ni_pile_free(&s->piles[i]);
+    }
 }
 
 void cbm_name_builder_free(cbm_name_builder_t *b) {
@@ -242,16 +296,8 @@ void cbm_name_builder_free(cbm_name_builder_t *b) {
         return;
     }
     for (int i = 0; b->shards && i < b->shard_count; i++) {
-        ni_shard_t *s = &b->shards[i];
-        cbm_arena_destroy(&s->text);
-        free(s->names);
-        free(s->scopes);
-        free(s->symbols);
-        free(s->files);
-        free(s->name_slots);
-        free(s->scope_slots);
-        free(s->own_scope);
-        free(s->inner_scope);
+        ni_shard_free_tables(&b->shards[i]);
+        ni_shard_free_piles(&b->shards[i], 0, NI_PILE_COUNT - 1);
     }
     free(b->shards);
     free(b->root);
@@ -275,55 +321,147 @@ static int32_t intern_lang(cbm_name_builder_t *b, const char *name, const char *
     return found;
 }
 
-static ni_shard_t *begin_file(cbm_name_builder_t *b, int shard, const char *path, uint32_t symbols) {
+static ni_shard_t *begin_file(cbm_name_builder_t *b, int shard, const char *path) {
     if (!b || shard < 0 || shard >= b->shard_count || !path) {
         return NULL;
     }
-    ni_shard_t *s = &b->shards[shard];
-    if (s->failed || symbols > UINT32_MAX - s->symbol_count ||
-        !reserve(s, (void **)&s->symbols, &s->symbol_cap, s->symbol_count + symbols, sizeof(*s->symbols)) ||
-        !reserve(s, (void **)&s->files, &s->file_cap, s->file_count + 1, sizeof(*s->files))) {
-        return NULL;
-    }
-    return s;
+    return b->shards[shard].failed ? NULL : &b->shards[shard];
 }
 
 static bool end_file(ni_shard_t *s, ni_new_file_t file, const char *path) {
-    file.path = cbm_arena_strdup(&s->text, path);
-    s->failed |= !file.path;
+    file.path = add_text(s, path, strlen(path));
+    ni_new_file_t *entry = add_to(s, NI_PILE_FILES, 1, sizeof(*entry));
     if (s->failed) {
         return false;
     }
-    s->files[s->file_count++] = file;
-    s->symbol_count += file.count;
+    *entry = file;
+    s->file_count++;
     return true;
 }
 
-bool cbm_name_builder_add(cbm_name_builder_t *b, int shard, const cbm_listed_file_t *file,
-                          const cbm_lang_module_t *lang, const cbm_symbol_t *symbols, uint32_t count) {
-    ni_shard_t *s = file && lang ? begin_file(b, shard, file->path, count) : NULL;
-    int32_t lang_id = s ? intern_lang(b, lang->name, lang->scope_separator) : NI_NONE;
-    if (lang_id < 0 || !reserve(s, (void **)&s->own_scope, &s->own_cap, count, sizeof(*s->own_scope)) ||
-        !reserve(s, (void **)&s->inner_scope, &s->inner_cap, count, sizeof(*s->inner_scope))) {
-        return false;
+static bool reserve_per_symbol(ni_shard_t *s, uint32_t count) {
+    uint32_t **const arrays[] = {&s->own_scope, &s->inner_scope, &s->own_place, &s->inner_place, &s->stored};
+    if (count <= s->per_symbol_cap) {
+        return true;
     }
-    memset(s->own_scope, 0xFF, count * sizeof(*s->own_scope));
-    memset(s->inner_scope, 0xFF, count * sizeof(*s->inner_scope));
-    scoping_t scoping = {s, symbols, count, b->langs[lang_id].separator};
+    uint32_t cap = count < 1024 ? 1024 : count + count / 2;
+    for (int i = 0; i < 5; i++) {
+        free(*arrays[i]);
+        *arrays[i] = malloc(cap * sizeof(uint32_t));
+        s->failed |= !*arrays[i];
+    }
+    s->per_symbol_cap = s->failed ? 0 : cap;
+    return !s->failed;
+}
+
+/* The parent among the stored symbols, counted from the first one of the file. Always before its members, so that the
+ * way up ends. */
+static uint32_t stored_parent(const ni_shard_t *s, const cbm_symbol_t *symbols, uint32_t count, uint32_t i) {
+    int32_t parent = symbols[i].parent;
+    for (int jumps = 0; parent >= 0 && (uint32_t)parent < count && jumps < MAX_PARENT_JUMPS; jumps++) {
+        if (s->stored[parent] != UNKNOWN) {
+            return s->stored[parent] < s->stored[i] ? s->stored[parent] : NI_NO_ID;
+        }
+        parent = symbols[parent].parent;
+    }
+    return NI_NO_ID;
+}
+
+/* Returns how many have a name, or UNKNOWN when out of memory. */
+static uint32_t add_symbols(ni_shard_t *s, const cbm_symbol_t *symbols, uint32_t count, const char *separator,
+                            const cbm_token_sink_t *tokens) {
+    if (!reserve_per_symbol(s, count)) {
+        return UNKNOWN;
+    }
     uint32_t stored = 0;
+    for (uint32_t i = 0; i < count; i++) { /* unnamed: nothing to find, its children keep its scope */
+        bool named = symbols[i].name && symbols[i].name_len > namespace_path(&symbols[i], separator);
+        s->stored[i] = named ? stored++ : UNKNOWN;
+        s->own_scope[i] = s->inner_scope[i] = s->own_place[i] = s->inner_place[i] = UNKNOWN;
+    }
+    ni_decl_t *out = add_to(s, NI_PILE_SYMBOLS, stored, sizeof(*out));
+    if (!out || stored > UINT32_MAX - s->symbol_count) {
+        s->failed = true;
+        return UNKNOWN;
+    }
+    const scoping_t shown = {s, symbols, count, separator, tokens, false, s->own_scope, s->inner_scope};
+    const scoping_t found = {s, symbols, count, separator, tokens, true, s->own_place, s->inner_place};
     for (uint32_t i = 0; i < count; i++) {
         const cbm_symbol_t *in = &symbols[i];
-        size_t skip = namespace_path(in, scoping.separator);
-        if (!in->name || in->name_len <= skip) {
-            continue; /* unnamed: nothing to find, its children keep its scope */
+        if (s->stored[i] == UNKNOWN) {
+            continue;
         }
-        s->symbols[s->symbol_count + stored++] =
-            (ni_new_symbol_t){.name = intern_name(s, in->name + skip, in->name_len - skip),
-                              .scope = own_scope(&scoping, i, 0),
-                              .line = in->line,
-                              .end_line = in->end_line,
-                              .flags = in->flags,
-                              .kind = in->kind};
+        size_t skip = namespace_path(in, separator);
+        cbm_token_place_t none = {NI_NO_ID, NI_NO_ID, NI_NO_ID, NI_NO_ID, 0};
+        const cbm_token_place_t *place = tokens ? &tokens->places[i] : &none;
+        *out++ = (ni_decl_t){.name = intern_name(s, in->name + skip, in->name_len - skip),
+                             .parent = stored_parent(s, symbols, count, i),
+                             .shown = own_scope(&shown, i, 0),
+                             .scope = own_scope(&found, i, 0),
+                             .inner = inner_scope(&found, i, 0),
+                             .line = in->line,
+                             .end_line = in->end_line,
+                             .name_token = place->name,
+                             .decl_token = place->decl,
+                             .body_token = place->body,
+                             .end_token = place->end,
+                             .flags = in->flags,
+                             .kind = in->kind,
+                             .marks = place->marks};
+    }
+    return stored;
+}
+
+/* Copies `count` elements to a pile and returns where they start there. */
+static uint64_t copy_to(ni_shard_t *s, ni_pile_id_t pile, const void *from, uint32_t count, size_t size) {
+    uint64_t start = s->piles[pile].used / size;
+    void *to = add_to(s, pile, count, size);
+    if (to && count) {
+        memcpy(to, from, count * size);
+    }
+    return start;
+}
+
+static void add_tokens(ni_shard_t *s, const cbm_token_sink_t *tokens, ni_new_file_t *file) {
+    file->marks = NI_FILE_TOKENS | (tokens->truncated ? NI_FILE_TRUNCATED : 0);
+    file->token_count = tokens->count;
+    file->line_count = tokens->line_count;
+    file->name_count = tokens->name_count;
+    file->link_count = tokens->link_count;
+    file->tokens = copy_to(s, NI_PILE_TOKENS, tokens->tokens, tokens->count, sizeof(*tokens->tokens));
+    file->lines = copy_to(s, NI_PILE_LINES, tokens->lines, tokens->line_count, sizeof(*tokens->lines));
+    file->names = s->piles[NI_PILE_LOCAL_NAMES].used / sizeof(uint32_t);
+    file->links = s->piles[NI_PILE_LINKS].used / sizeof(uint32_t);
+    uint32_t *names = add_to(s, NI_PILE_LOCAL_NAMES, tokens->name_count, sizeof(uint32_t));
+    uint32_t *links = add_to(s, NI_PILE_LINKS, tokens->link_count, sizeof(uint32_t));
+    if (!names || !links) {
+        return;
+    }
+    for (uint32_t i = 0; i < tokens->name_count; i++) {
+        const cbm_token_name_t *name = &tokens->names[i];
+        if (i + PREFETCH < tokens->name_count && s->name_slots) {
+            _mm_prefetch((const char *)&s->name_slots[name[PREFETCH].hash & (s->name_slot_count - 1)], _MM_HINT_T0);
+        }
+        bool cut = name->len > NI_MAX_NAME;
+        names[i] = cut ? intern_hashed(s, name->text, NI_MAX_NAME, cbm_name_hash(name->text, NI_MAX_NAME, true), false)
+                       : intern_hashed(s, name->text, name->len, name->hash, false);
+    }
+    for (uint32_t i = 0; i < tokens->link_count; i++) {
+        links[i] = names[tokens->links[i]];
+    }
+}
+
+bool cbm_name_builder_add(cbm_name_builder_t *b, int shard, const cbm_listed_file_t *file,
+                          const cbm_lang_module_t *lang, const cbm_symbol_t *symbols, uint32_t count,
+                          const cbm_token_sink_t *tokens) {
+    ni_shard_t *s = file && lang ? begin_file(b, shard, file->path) : NULL;
+    int32_t lang_id = s ? intern_lang(b, lang->name, lang->scope_separator) : NI_NONE;
+    if (lang_id < 0 || (tokens && tokens->place_count != count)) {
+        return false;
+    }
+    uint32_t stored = add_symbols(s, symbols, count, b->langs[lang_id].separator, tokens);
+    if (stored == UNKNOWN) {
+        return false;
     }
     ni_new_file_t entry = {.size = file->size,
                            .mtime = file->mtime,
@@ -332,6 +470,10 @@ bool cbm_name_builder_add(cbm_name_builder_t *b, int shard, const cbm_listed_fil
                            .lang = (uint32_t)lang_id,
                            .first = s->symbol_count,
                            .count = stored};
+    if (tokens) {
+        add_tokens(s, tokens, &entry);
+    }
+    s->symbol_count += stored;
     return end_file(s, entry, file->path);
 }
 
@@ -342,27 +484,7 @@ static bool same_marks(uint32_t a, uint32_t b) {
     return ((a ^ b) & ~(uint32_t)CBM_FILEF_PROJECT) == 0;
 }
 
-/* UNKNOWN if the old index is damaged. */
-static uint32_t copy_name(ni_shard_t *s, const cbm_name_index_t *old, uint32_t name) {
-    uint32_t len = 0;
-    const char *text = name < old->head->names ? ni_name(old, name, &len) : NULL;
-    return text ? intern_name(s, text, len) : UNKNOWN;
-}
-
-static uint32_t copy_scope(ni_shard_t *s, const cbm_name_index_t *old, uint32_t scope) {
-    uint32_t chain[NI_MAX_DEPTH];
-    uint32_t depth = 0;
-    while (scope && scope < old->head->scopes && depth < NI_MAX_DEPTH) {
-        chain[depth++] = scope;
-        scope = old->scopes[scope].parent;
-    }
-    uint32_t copy = 0;
-    while (depth) {
-        copy = intern_scope(s, copy, copy_name(s, old, old->scopes[chain[--depth]].name));
-    }
-    return copy;
-}
-
+/* Only a note: name_write.c takes the data directly from the old index. */
 bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_index_t *old,
                             const cbm_listed_file_t *listed) {
     int32_t index = old && listed && listed->path ? ni_find_file(old, listed->path) : NI_NONE;
@@ -370,47 +492,36 @@ bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_ind
         return false;
     }
     const ni_file_t *file = &old->files[index];
-    uint32_t symbols = old->head->symbols;
-    if (file->first > symbols || file->count > symbols - file->first || file->lang >= old->head->langs) {
+    if (file->first > old->head->symbols || file->count > old->head->symbols - file->first ||
+        file->lang >= old->head->langs) {
         return false;
     }
-    ni_shard_t *s = begin_file(b, shard, listed->path, file->count);
+    ni_shard_t *s = begin_file(b, shard, listed->path);
     const ni_lang_t *lang = &old->langs[file->lang];
     int32_t lang_id = s ? intern_lang(b, lang->name, lang->separator) : NI_NONE;
-    if (lang_id < 0) {
+    const void *known = lang_id < 0 ? NULL : InterlockedCompareExchangePointer((void *volatile *)&b->old, (void *)old, NULL);
+    if (lang_id < 0 || (known && known != old)) {
         return false;
-    }
-    uint32_t old_scope = 0;
-    uint32_t scope = 0;
-    for (uint32_t i = 0; i < file->count; i++) {
-        uint32_t from = old->file_syms[file->first + i];
-        if (from >= symbols) {
-            return false; /* damaged: let the caller scan the file */
-        }
-        if (old->sym_scope[from] != old_scope) {
-            old_scope = old->sym_scope[from];
-            scope = copy_scope(s, old, old_scope);
-        }
-        uint32_t meta = old->sym_meta[from];
-        uint32_t name = copy_name(s, old, ni_name_of_symbol(old, from));
-        if (name == UNKNOWN) {
-            return false;
-        }
-        s->symbols[s->symbol_count + i] = (ni_new_symbol_t){.name = name,
-                                                            .scope = scope,
-                                                            .line = old->sym_line[from],
-                                                            .end_line = old->sym_end[from],
-                                                            .flags = (uint16_t)meta,
-                                                            .kind = (uint8_t)ni_meta_kind(meta)};
     }
     ni_new_file_t entry = {.size = file->size,
                            .mtime = file->mtime,
                            .changed = file->changed,
+                           .tokens = file->tokens,
+                           .lines = file->lines,
+                           .names = file->names,
+                           .links = file->links,
                            .flags = listed->flags,
                            .lang = (uint32_t)lang_id,
-                           .first = s->symbol_count,
-                           .count = file->count};
-    s->taken_over += same_marks(file->flags, listed->flags) && strcmp(ni_file_path(old, index), listed->path) == 0;
+                           .first = file->first,
+                           .count = file->count,
+                           .token_count = file->token_count,
+                           .line_count = file->line_count,
+                           .name_count = file->name_count,
+                           .link_count = file->link_count,
+                           .marks = file->marks,
+                           .taken_over = true,
+                           .old_file = (uint32_t)index};
+    s->same += same_marks(file->flags, listed->flags) && strcmp(ni_file_path(old, index), listed->path) == 0;
     return end_file(s, entry, listed->path);
 }
 
@@ -422,11 +533,11 @@ bool cbm_name_builder_set_project(cbm_name_builder_t *b, const char *folder) {
 
 bool cbm_name_builder_is_same(const cbm_name_builder_t *b, const cbm_name_index_t *old) {
     uint64_t files = 0;
-    uint64_t taken_over = 0;
+    uint64_t same = 0;
     for (int i = 0; i < b->shard_count; i++) {
         files += b->shards[i].file_count;
-        taken_over += b->shards[i].taken_over;
+        same += b->shards[i].same;
     }
-    return old && taken_over == files && files == old->head->files && strcmp(b->root, old->root) == 0 &&
+    return old && same == files && files == old->head->files && strcmp(b->root, old->root) == 0 &&
            strcmp(b->project ? b->project : "", old->project) == 0;
 }

@@ -7,4 +7,6 @@
 #include <string.h>
 
 #define CPP_SCAN cpp_scan_sse2
+#define CPP_TOKENIZE cpp_tokenize_sse2
 #include "lang/cpp_core.h"
+#include "lang/cpp_tokenize.h"

@@ -136,6 +136,29 @@ const char *cbm_sym_sink_text(cbm_sym_sink_t *sink, const char *text, size_t len
     return copy;
 }
 
+/* ---- tokens ---- */
+
+void cbm_token_sink_init(cbm_token_sink_t *sink) {
+    memset(sink, 0, sizeof *sink);
+}
+
+void cbm_token_sink_reset(cbm_token_sink_t *sink) {
+    sink->count = sink->line_count = sink->name_count = 0;
+    sink->place_count = sink->link_count = 0;
+    sink->truncated = sink->failed = false;
+}
+
+void cbm_token_sink_free(cbm_token_sink_t *sink) {
+    free(sink->tokens);
+    free(sink->positions);
+    free(sink->lines);
+    free(sink->names);
+    free(sink->places);
+    free(sink->links);
+    free(sink->scratch);
+    cbm_token_sink_init(sink);
+}
+
 /* ---- printing ---- */
 
 typedef struct {

@@ -34,7 +34,10 @@ enum {
 #define SLEN(s) (sizeof(s) - 1)
 #include "mcp/mcp.h"
 #include "mcp/mcp_internal.h"
+#include "mcp/mcp_code.h"
 #include "mcp/mcp_names.h"
+#include "mcp/mcp_update.h"
+#include "mcp/folder_watch.h"
 #include "store/graph_mem.h"
 #include "store/store.h"
 #include <sqlite3.h>
@@ -420,18 +423,17 @@ typedef struct {
 
 static const tool_def_t TOOLS[] = {
     {"index_repository",
-     "Index a repository, or update its existing index. Reports coverage gaps. Waits for the "
-     "whole index by default; a large repo can exceed a client's per-call deadline. Names come "
-     "first (seconds, then find_symbol works), the call graph after them. async:true "
-     "starts (or joins) the index in this server and returns at once; poll with status:true (same "
-     "repo_path) until state is succeeded, failed or cancelled. async needs an MCP session: the "
-     "job ends with the server.",
+     "Index a repository: needed once, later changes of C and C++ files are picked up by the next "
+     "question. Returns when C and C++ are ready (seconds); the graph of C# and Rust follows in "
+     "the background: poll with status:true (same repo_path) until state is succeeded, failed or "
+     "cancelled. async:true returns at once. Jobs end with the server.",
      "{\"type\":\"object\",\"properties\":{\"repo_path\":{\"type\":\"string\",\"description\":"
      "\"Repository path\"},"
      "\"mode\":{\"type\":\"string\","
      "\"enum\":[\"full\",\"moderate\",\"fast\",\"symbols\"],"
-     "\"default\":\"full\",\"description\":\"full: all files and #define macros; "
-     "moderate, fast: a graph of filtered files, no macros; symbols: names only, no graph.\"},"
+     "\"default\":\"full\",\"description\":\"C and C++ are always indexed completely. full: also a "
+     "graph of all C# and Rust files; moderate, fast: a graph without tests, samples, docs and the "
+     "like; symbols: no graph.\"},"
      "\"uproject\":{\"type\":\"string\",\"description\":\"Unreal Engine: path of the .uproject "
      "whose "
      "plugins are indexed, auto (the only game project below repo_path) or none (all plugins). "
@@ -439,25 +441,22 @@ static const tool_def_t TOOLS[] = {
      "\"third_party\":{\"type\":\"string\",\"enum\":[\"used\",\"all\",\"none\"],\"description\":"
      "\"Third-party code: used (by the project), all or none. Remembered.\"},"
      "\"rescan\":{\"type\":\"boolean\",\"default\":false,\"description\":"
-     "\"Scan the names of all files again, not only of those with a new size or time.\"},"
+     "\"Scan all C and C++ files again, not only those with a new size or time.\"},"
      "\"name\":{\"type\":\"string\",\"description\":"
-     "\"Name override; Non-ASCII bytes are encoded; unsafe characters normalized.\"},"
+     "\"Name of the project, else made from the path. Non-ASCII bytes are encoded.\"},"
      "\"index_worktree\":{\"type\":\"boolean\",\"default\":false,\"description\":"
-     "\"Index repo_path even when it is a linked git worktree and the "
-     "ignore_worktrees config key is enabled. No effect otherwise.\"},"
+     "\"Index a linked git worktree although the config key ignore_worktrees is on.\"},"
      "\"async\":{\"type\":\"boolean\",\"default\":false,\"description\":"
-     "\"Start the index in the background and return immediately. Not with status. Refused for a "
-     "one-shot cli call.\"},"
+     "\"Do all in the background. Not with status, not in a one-shot cli call.\"},"
      "\"status\":{\"type\":\"boolean\",\"default\":false,\"description\":"
-     "\"Report the running or last index job (running/succeeded/failed/cancelled) "
-     "instead of indexing. Pass the same repo_path (and name, if any) as the index call.\"}"
+     "\"Report the running or last job instead of indexing.\"}"
      "},\"required\":[\"repo_path\"]}"},
 
     {"find_symbol",
      "Find a class, function, field, enum or macro in milliseconds from any part of its name, best "
      "match first, as path:line. Use it first for every 'where is X' and for half-remembered "
      "names, "
-     "instead of grep or search_graph. C and C++.",
+     "instead of grep or search_graph. C and C++. Who uses it: find_references.",
      "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":"
      "\"Fragment (TaskGr), abbreviation (gtwrld = GetWorld), scoped (UWorld::Tick; UWorld:: lists "
      "its "
@@ -475,15 +474,43 @@ static const tool_def_t TOOLS[] = {
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
      "\"required\":[\"name\"]}"},
 
+    {"find_references",
+     "Who calls or uses a C or C++ function, field, type, macro or enum member, what a function "
+     "calls, what overrides it: every place as file and line, by function. Resolved from the code, "
+     "not by text: use it instead of grep for usages. Tells exact places from calls through a base "
+     "class and unresolved ones, and gives the total and what cannot be seen.",
+     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":"
+     "\"UWorld::Tick, a bare name, ::Name (file level), or file:line of the declaration "
+     "(World.cpp:8177).\"},"
+     "\"relation\":{\"type\":\"string\",\"enum\":[\"uses\",\"writes\",\"callers\",\"callees\","
+     "\"overrides\",\"overridden\"],\"default\":\"uses\",\"description\":\"uses: all places; "
+     "writes: only those that assign a field or variable; callers: calls only; callees: what it calls; overrides: functions of derived classes, that "
+     "is, "
+     "what may run behind a virtual call; overridden: those of base classes.\"},"
+     "\"depth\":{\"type\":\"integer\",\"default\":1,\"minimum\":1,\"maximum\":3,"
+     "\"description\":\"Levels of callers or callees.\"},"
+     "\"kind\":{\"type\":\"string\",\"description\":\"If several symbols have the name: function, "
+     "class, field, macro, enum_member ...\"},"
+     "\"path\":{\"type\":\"string\",\"description\":\"Only places below this folder.\"},"
+     "\"code\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Add the line of code.\"},"
+     "\"unresolved\":{\"type\":\"boolean\",\"default\":false,\"description\":\"List the "
+     "unresolved places instead.\"},"
+     "\"limit\":{\"type\":\"integer\",\"default\":100,\"minimum\":1,\"maximum\":1000},"
+     "\"offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
+     "\"project\":{\"type\":\"string\",\"description\":\"May be omitted in the project's folder or "
+     "when there is only one.\"},"
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
+     "\"required\":[\"name\"]}"},
+
     {"search_graph",
-     "Graph queries: symbols by label, degree, relationship or name/qn regex. To find a name use "
-     "find_symbol. Rows keep "
-     "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
-     "The qn is what trace_path and get_code_snippet take; known name: name_pattern ^Name$.",
+     "Lists of symbols by label, file glob or regular expression of the name; C and C++, C# and "
+     "Rust. To find a name use find_symbol. The qn is what get_code_snippet and find_references "
+     "take. Relationship, degree and in/out counts (CALLS/USAGE/CALL_REFERENCE/INHERITS/"
+     "IMPLEMENTS): C# and Rust only.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
-     "\"query\":{\"type\":\"string\",\"description\":\"Slow BM25 full-text over whole words, no "
-     "fragments: not for names (find_symbol). Without label, Variable, "
-     "File, Folder, Project are excluded.\"},"
+     "\"query\":{\"type\":\"string\",\"description\":\"Words. C# and Rust: BM25 "
+     "full-text over whole words; without label, Variable, File, Folder, Project are "
+     "excluded.\"},"
      "\"label\":{\"type\":\"string\"},"
      "\"name_pattern\":{\"type\":\"string\",\"description\":\"Symbol name regex; any label. "
      "Anchor and escape literals: ^Name$.\"},"
@@ -504,42 +531,33 @@ static const tool_def_t TOOLS[] = {
      "\"required\":[\"project\"]}"},
 
     {"trace_path",
-     "Trace callers/callees or data flow. Defaults exclude tests and "
-     "resolver evidence. Rows keep qn/hop with explicit totals, relations, and continuations.",
+     "C# and Rust: callers, callees and data flow in the graph. C and C++: find_references (which "
+     "also answers if such a function is given here).",
      "{\"type\":\"object\",\"properties\":{\"function_name\":{\"type\":\"string\"},\"project\":{"
      "\"type\":\"string\"},\"direction\":{\"type\":\"string\",\"enum\":[\"inbound\",\"outbound\","
      "\"both\"],\"default\":\"both\"},\"depth\":{\"type\":\"integer\",\"default\":3,"
      "\"minimum\":1,\"maximum\":15},"
-     "\"limit\":{\"type\":\"integer\",\"default\":100,\"minimum\":1,\"maximum\":5000,"
-     "\"description\":\"Rows/page; gte flags the 5000-node engine ceiling.\"},"
+     "\"limit\":{\"type\":\"integer\",\"default\":100,\"minimum\":1,\"maximum\":5000},"
      "\"max_output_tokens\":{\"type\":\"integer\",\"default\":3200,\"minimum\":128,"
-     "\"maximum\":1000000,\"description\":\"Sizing hint; hard ceiling is 4 UTF-8 bytes/token. "
-     "Evidence/args yield before nearest graph rows.\"},"
-     "\"cursor\":{\"type\":\"string\",\"description\":\"Pass next/next_cursor with traversal "
-     "args unchanged; budget may increase.\"},"
-     "\"mode\":{"
-     "\"type\":\"string\",\"enum\":[\"calls\",\"data_flow\"],"
-     "\"default\":\"calls\",\"description\":\"calls; argument-aware data_flow.\"},"
+     "\"maximum\":1000000},"
+     "\"cursor\":{\"type\":\"string\",\"description\":\"next_cursor of the last page; other "
+     "arguments unchanged.\"},"
+     "\"mode\":{\"type\":\"string\",\"enum\":[\"calls\",\"data_flow\"],\"default\":\"calls\"},"
      "\"include_overrides\":{\"type\":\"boolean\",\"default\":false,"
-     "\"description\":\"For outbound calls, list OVERRIDE implementations separately as possible "
-     "callees. Declared CALLS edges remain unchanged.\"},"
-     "\"parameter_name\":{\"type\":\"string\",\"description\":\"data_flow parameter filter.\"},"
-     "\"edge_types\":{\"type\":\"array\",\"items\":{"
-     "\"type\":\"string\"}},\"risk_labels\":{\"type\":\"boolean\",\"default\":false,"
-     "\"description\":\"Add hop-risk labels.\"},\"include_tests\":{\"type\":\"boolean\","
-     "\"default\":false},"
-     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\","
-     "\"description\":\"tree chooses smaller complete direct/grouped output; json uses stable "
-     "grouped tables.\"},"
-     "\"include_evidence\":{\"type\":\"boolean\",\"default\":false,"
-     "\"description\":\"Add resolver class and confidence.\"}},"
+     "\"description\":\"Also overriding methods as possible callees.\"},"
+     "\"parameter_name\":{\"type\":\"string\",\"description\":\"For data_flow.\"},"
+     "\"edge_types\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
+     "\"risk_labels\":{\"type\":\"boolean\",\"default\":false},"
+     "\"include_tests\":{\"type\":\"boolean\",\"default\":false},"
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"},"
+     "\"include_evidence\":{\"type\":\"boolean\",\"default\":false}},"
      "\"required\":[\"function_name\",\"project\"]}"},
 
     {"get_code_snippet",
-     "Read a search_graph symbol. auto bounds source and outlines large containers; full "
+     "Read the code of a symbol. auto bounds source and outlines large containers; full "
      "restores up to 500 lines. Source/outline pages continue; coverage_note marks gaps.",
      "{\"type\":\"object\",\"properties\":{\"qualified_name\":{\"type\":\"string\",\"description\":"
-     "\"search_graph qn, or short name.\"},\"project\":{"
+     "\"UWorld::Tick, file:line, a short name, or a search_graph qn.\"},\"project\":{"
      "\"type\":\"string\"},\"include_neighbors\":{"
      "\"type\":\"boolean\",\"default\":false},"
      "\"source_mode\":{\"type\":\"string\",\"enum\":[\"auto\",\"full\",\"outline\"],"
@@ -558,8 +576,7 @@ static const tool_def_t TOOLS[] = {
 
     {"get_file_outline",
      "Declaration outline of one exact repository-relative file: optional exact label filter, "
-     "source order, exact total/offset/limit paging; file/folder/container nodes excluded. A file "
-     "missing in the graph is answered from the name index.",
+     "source order, exact total/offset/limit paging; file/folder/container nodes excluded.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
      "\"file_path\":{\"type\":\"string\",\"description\":\"Exact repository-relative "
      "file path\"},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},"
@@ -570,11 +587,12 @@ static const tool_def_t TOOLS[] = {
      "\"default\":\"tree\"}},\"additionalProperties\":false,"
      "\"required\":[\"project\",\"file_path\"]}"},
 
-    {"list_projects", "List projects with stable paging. Identity is lean; stats adds graph sizes.",
+    {"list_projects", "List projects with stable paging. Identity is lean; stats adds sizes.",
      "{\"type\":\"object\",\"properties\":{"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"},"
      "\"detail\":{\"type\":\"string\",\"enum\":[\"identity\",\"stats\"],"
-     "\"default\":\"identity\",\"description\":\"stats adds node/edge/database-size counts.\"},"
+     "\"default\":\"identity\",\"description\":\"stats adds nodes and edges of the graph of C# and "
+     "Rust, symbols of C and C++, and the size.\"},"
      "\"include_details\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Alias for detail=stats: include branch, node/edge counts and database "
      "size. Slower.\"},"
@@ -587,8 +605,8 @@ static const tool_def_t TOOLS[] = {
      "\"project\"]}"},
 
     {"index_status",
-     "Project readiness, counts, root, watch state and coverage gaps; names is the state of the "
-     "name index (find_symbol), the rest that of the graph. diagnostics adds coverage "
+     "Project readiness, counts, root, watch state and coverage gaps; names and update are the "
+     "state of C and C++, the rest that of the graph of C# and Rust. diagnostics adds coverage "
      "rows; verbose adds Git paths. Best-effort only; verify cited paths with "
      "check_index_coverage.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
@@ -641,17 +659,18 @@ typedef struct {
  * Only handlers that write user-visible state -- index_repository,
  * delete_project -- may clear readOnlyHint.
  *
- * load_upfront marks the structural discovery path (find_symbol, search_graph ->
- * trace_path -> get_code_snippet). Claude Code defers every MCP tool behind
+ * load_upfront marks the structural discovery path (find_symbol ->
+ * find_references -> get_code_snippet). Claude Code defers every MCP tool behind
  * ToolSearch by default, so an agent deciding how to answer sees Grep and Read
  * but not the graph; `_meta["anthropic/alwaysLoad"]` asks it to load these
- * four schemas upfront (about 6K characters) while the rest stay deferred.
+ * three schemas upfront (about 6K characters) while the rest stay deferred.
  * Clients that do not know the key ignore it, as MCP reserves `_meta`. */
 static const tool_annotation_def_t TOOL_ANNOTATIONS[] = {
     {"index_repository", false, false, true, false, false},
     {"find_symbol", true, false, true, false, true},
-    {"search_graph", true, false, true, false, true},
-    {"trace_path", true, false, true, false, true},
+    {"find_references", true, false, true, false, true},
+    {"search_graph", true, false, true, false, false},
+    {"trace_path", true, false, true, false, false},
     {"get_code_snippet", true, false, true, false, true},
     {"get_file_outline", true, false, true, false, false},
     {"list_projects", true, false, true, false, false},
@@ -897,19 +916,18 @@ static const int SUPPORTED_VERSION_COUNT =
  * questions the graph answers; facts, not commands. Claude Code cuts them at
  * 4,096 characters. */
 static const char MCP_SERVER_INSTRUCTIONS[] =
-    "codebase-memory-mcp is a code knowledge graph of the indexed repository (C, C++, C#, Rust): "
-    "functions, classes, methods, fields, macros, calls, imports and inheritance. It answers "
-    "structural code questions: where a symbol is defined, who calls a function, what a function "
-    "calls, call chains and data flow. find_symbol finds any C/C++ symbol from a fragment of its "
-    "name "
-    "in milliseconds: use it first; search_graph filters the graph by label, degree or pattern; "
-    "trace_path "
-    "follows callers, callees and data flow; get_code_snippet returns a symbol's exact source; "
-    "get_file_outline lists the declarations of one file. Grep and file reads fit literal "
-    "text, config values, comments and non-code files better. With auto_watch enabled, the "
-    "session root and successful explicit index_repository targets refresh automatically while "
-    "this server runs. check_index_coverage tells whether "
-    "a cited file was fully indexed. "
+    "codebase-memory-mcp is a code index of the repository (C, C++, C#, Rust): functions, classes, "
+    "methods, fields, macros, who calls and uses them, overrides, inheritance. It answers "
+    "structural code questions: where a symbol is defined, who calls a function, where a field, "
+    "type or macro is used, what runs behind a virtual call, what a function calls, call chains. "
+    "find_symbol finds any C/C++ symbol from a fragment of its name in milliseconds: use it first; "
+    "find_references lists the callers, uses, callees and overrides of a C/C++ symbol with file "
+    "and "
+    "line and says what it cannot know; get_code_snippet returns a symbol's exact source; "
+    "get_file_outline lists the declarations of one file; search_graph lists symbols by pattern; "
+    "trace_path follows calls and data flow in C# and Rust. Answers about C and C++ are as new as "
+    "the files on disk. Grep and file reads fit literal text, config values, comments and non-code "
+    "files better. check_index_coverage tells whether a cited file was fully indexed. "
     "Results are paginated.";
 
 char *cbm_mcp_initialize_response(const char *params_json) {
@@ -1252,6 +1270,7 @@ typedef struct {
     char *project;
     char *root_path;
     char *args_json;
+    bool automatic; /* nobody asked for it: makes room for a job that somebody wants */
     char started_at[CBM_SZ_32];
     char finished_at[CBM_SZ_32];
     char error[CBM_SZ_512];
@@ -1281,7 +1300,9 @@ struct cbm_mcp_server {
     cbm_thread_t autoindex_tid;
     bool autoindex_active; /* true if auto-index thread was started */
     index_job_t index_job;
-    cbm_name_cache_t *names;       /* the name index that was asked last */
+    cbm_name_cache_t *names; /* the index of C and C++ that was asked last */
+    cbm_index_updates_t
+        *updates; /* keeps it as new as the files; NULL: config auto_update is off */
     atomic_int shutdown_requested; /* stops the auto-index worker in server_free */
 
     /* Request-scoped cancellation. The flag is shared by every cancellable
@@ -1312,6 +1333,7 @@ cbm_mcp_server_t *cbm_mcp_server_new(const char *store_path) {
     srv->owns_store = true;
     srv->background_tasks = true;
     srv->names = cbm_name_cache_new();
+    srv->updates = cbm_index_worker_active() ? NULL : cbm_index_updates_new();
 
     return srv;
 }
@@ -1337,6 +1359,10 @@ void cbm_mcp_server_set_watcher(cbm_mcp_server_t *srv, struct cbm_watcher *w) {
 void cbm_mcp_server_set_config(cbm_mcp_server_t *srv, struct cbm_config *cfg) {
     if (srv) {
         srv->config = cfg;
+        if (cfg && !cbm_config_get_bool(cfg, CBM_CONFIG_AUTO_UPDATE, true)) {
+            cbm_index_updates_free(srv->updates);
+            srv->updates = NULL;
+        }
     }
 }
 
@@ -1361,6 +1387,7 @@ void cbm_mcp_server_free(cbm_mcp_server_t *srv) {
         return;
     }
     atomic_store_explicit(&srv->shutdown_requested, 1, memory_order_release);
+    cbm_index_updates_free(srv->updates);
     index_job_release(&srv->index_job);
     if (srv->autoindex_active) {
         cbm_thread_join(&srv->autoindex_tid);
@@ -1489,15 +1516,20 @@ static bool is_project_entry(const char *file) {
 #define PROJECT_BUSY_REASON "already_indexing"
 
 static char *project_busy_result(const char *project);
+static bool has_code_index(const char *project);
+static void refresh_graph_later(cbm_mcp_server_t *srv, const char *project);
+static bool index_job_is_running(const cbm_mcp_server_t *srv);
+static void index_job_release(index_job_t *job);
+static void locks_release(HANDLE write_lock, HANDLE names_lock); /* each may be NULL */
 
 /* Only one process at a time replaces or deletes a project's database. The lock
  * is a named mutex, so Windows releases it when its holder dies. The name hashes
- * the cache directory and the project (both case-insensitive, like the files
- * they name). NULL when another holder is active. Release on the same thread. */
-static void project_write_lock_name(const char *project, char name[CBM_SZ_64]) {
+ * the cache directory, the project (both case-insensitive, like the files
+ * they name) and `part`. NULL when another holder is active. Release on the same thread. */
+static void project_write_lock_name(const char *project, const char *part, char name[CBM_SZ_64]) {
     char dir[CBM_SZ_1K];
     char key[CBM_SZ_2K];
-    snprintf(key, sizeof(key), "%s|%s", cache_dir(dir, sizeof(dir)), project);
+    snprintf(key, sizeof(key), "%s|%s%s", cache_dir(dir, sizeof(dir)), project, part);
     uint64_t hash = 1469598103934665603ULL; /* FNV-1a */
     for (const char *p = key; *p; p++) {
         unsigned char ch = *p == '\\' ? '/' : (unsigned char)tolower((unsigned char)*p);
@@ -1510,7 +1542,7 @@ static void project_write_lock_name(const char *project, char name[CBM_SZ_64]) {
  * it; it is not taken here, or a writer that starts at this moment would be turned away. */
 static bool project_is_locked(const char *project) {
     char name[CBM_SZ_64];
-    project_write_lock_name(project, name);
+    project_write_lock_name(project, "", name);
     HANDLE mutex = OpenMutexA(SYNCHRONIZE, FALSE, name);
     if (mutex) {
         CloseHandle(mutex);
@@ -1518,14 +1550,14 @@ static bool project_is_locked(const char *project) {
     return mutex != NULL;
 }
 
-static HANDLE project_write_lock_acquire(const char *project) {
+static HANDLE project_lock_acquire(const char *project, const char *part, DWORD wait_ms) {
     char name[CBM_SZ_64];
-    project_write_lock_name(project, name);
+    project_write_lock_name(project, part, name);
     HANDLE mutex = CreateMutexA(NULL, FALSE, name);
     if (!mutex) {
         return NULL;
     }
-    DWORD status = WaitForSingleObject(mutex, 0);
+    DWORD status = WaitForSingleObject(mutex, wait_ms);
     if (status != WAIT_OBJECT_0 && status != WAIT_ABANDONED) {
         CloseHandle(mutex);
         return NULL;
@@ -1533,19 +1565,41 @@ static HANDLE project_write_lock_acquire(const char *project) {
     return mutex;
 }
 
+static HANDLE project_write_lock_acquire(const char *project) {
+    return project_lock_acquire(project, "", 0);
+}
+
+/* The index of C and C++ has a lock of its own, so that it can be brought up to date while the
+ * graph is built. It is held for seconds, so waiting for it is better than giving up. Who needs
+ * both locks takes this one last. */
+static HANDLE names_lock_acquire(const char *project) {
+    enum { WAIT_MS = 60000 };
+    return project_lock_acquire(project, "|names", WAIT_MS);
+}
+
 static void project_write_lock_release(HANDLE mutex) {
     (void)ReleaseMutex(mutex);
     CloseHandle(mutex);
 }
 
+/* The locks that the watcher holds while it deletes a project; it works on one at a time. */
+static HANDLE g_watcher_names_lock;
+
 bool cbm_mcp_watcher_lock_project(void *slot, const char *project) {
     HANDLE mutex = project_write_lock_acquire(project);
+    g_watcher_names_lock = mutex ? project_lock_acquire(project, "|names", 0) : NULL;
+    if (mutex && !g_watcher_names_lock) {
+        project_write_lock_release(mutex);
+        mutex = NULL;
+    }
     *(void **)slot = mutex;
     return mutex != NULL;
 }
 
 void cbm_mcp_watcher_unlock_project(void *slot, const char *project) {
     (void)project;
+    project_write_lock_release(g_watcher_names_lock);
+    g_watcher_names_lock = NULL;
     project_write_lock_release(*(void **)slot);
     *(void **)slot = NULL;
 }
@@ -1841,9 +1895,10 @@ static char *build_no_store_error_checked(cbm_mcp_server_t *srv, const char *pro
     const char *pending = project_pending_index_state(srv, project);
     if (!pending && project && cbm_name_project_exists(project)) {
         return heap_strdup(
-            "{\"error\":\"this project has no call graph, only the name index\","
-            "\"hint\":\"find_symbol, get_file_outline and index_status work. For the "
-            "graph run index_repository with mode full, moderate or fast.\"}");
+            "{\"error\":\"this project has no graph of C# and Rust, only the index of C and C++\","
+            "\"hint\":\"find_symbol, find_references, search_graph, get_code_snippet and "
+            "get_file_outline answer for C and C++. For the graph run index_repository with mode "
+            "full, moderate or fast.\"}");
     }
     if (pending) {
         char buf[CBM_SZ_1K];
@@ -1953,7 +2008,8 @@ typedef struct {
     char *branch;
     int nodes;
     int edges;
-    int64_t size_bytes;
+    int64_t size_bytes; /* of the graph and the index of C and C++ */
+    int64_t symbols;    /* of C and C++ */
     bool populated;
 } mcp_project_record_t;
 
@@ -2072,6 +2128,18 @@ static bool populate_project_record(const char *dir_path, bool include_stats,
         record->populated = true;
         return true;
     }
+    char names_path[CBM_SZ_4K];
+    if (include_stats && cbm_name_project_exists(record->name) &&
+        cbm_name_project_index_path(record->name, names_path, sizeof(names_path))) {
+        cbm_name_project_t names;
+        bool only =
+            !cbm_is_project_index_db(record->db_file); /* then size_bytes is its description */
+        record->size_bytes = cbm_file_size(names_path) + (only ? 0 : record->size_bytes);
+        if (cbm_name_project_load(record->name, &names)) {
+            record->symbols = names.symbols;
+            cbm_name_project_free(&names);
+        }
+    }
     if (include_stats && cbm_is_project_index_db(record->db_file)) {
         char full_path[CBM_SZ_2K];
         snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, record->db_file);
@@ -2114,6 +2182,7 @@ static void add_project_record_json(yyjson_mut_doc *doc, yyjson_mut_val *arr,
         yyjson_mut_obj_add_int(doc, p, "nodes", record->nodes);
         yyjson_mut_obj_add_int(doc, p, "edges", record->edges);
         yyjson_mut_obj_add_int(doc, p, "size_bytes", record->size_bytes);
+        yyjson_mut_obj_add_int(doc, p, "c_cpp_symbols", record->symbols);
     }
     yyjson_mut_arr_add_val(arr, p);
 }
@@ -2283,18 +2352,19 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
         cbm_sb_init(&sb);
         const char *metadata_cols[] = {"name", "root_path"};
         const char *identity_cols[] = {"name", "root_path", "branch"};
-        const char *stats_cols[] = {"name", "root_path", "branch", "nodes", "edges", "size_bytes"};
+        const char *stats_cols[] = {"name",  "root_path",  "branch",       "nodes",
+                                    "edges", "size_bytes", "c_cpp_symbols"};
         const char *const *cols = metadata_only   ? metadata_cols
                                   : include_stats ? stats_cols
                                                   : identity_cols;
-        int column_count = metadata_only ? 2 : include_stats ? 6 : 3;
+        int column_count = metadata_only ? 2 : include_stats ? 7 : 3;
         int page_count = end - start;
         size_t cell_count = (size_t)page_count * (size_t)column_count;
         const char **cells = cell_count > 0 && cell_count <= SIZE_MAX / sizeof(*cells)
                                  ? malloc(cell_count * sizeof(*cells))
                                  : NULL;
         char (*numbers)[32] = include_stats && page_count > 0
-                                  ? malloc((size_t)page_count * 3U * sizeof(*numbers))
+                                  ? malloc((size_t)page_count * 4U * sizeof(*numbers))
                                   : NULL;
         if (cells && (!include_stats || numbers)) {
             for (int row = 0; row < page_count; row++) {
@@ -2306,7 +2376,7 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
                     cells[base + 2U] = record->branch ? record->branch : "";
                 }
                 if (include_stats) {
-                    size_t number_base = (size_t)row * 3U;
+                    size_t number_base = (size_t)row * 4U;
                     snprintf(numbers[number_base], sizeof(numbers[number_base]), "%d",
                              record->nodes);
                     snprintf(numbers[number_base + 1U], sizeof(numbers[number_base + 1U]), "%d",
@@ -2316,10 +2386,13 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
                     cells[base + 3U] = numbers[number_base];
                     cells[base + 4U] = numbers[number_base + 1U];
                     cells[base + 5U] = numbers[number_base + 2U];
+                    snprintf(numbers[number_base + 3U], sizeof(numbers[number_base + 3U]), "%lld",
+                             (long long)record->symbols);
+                    cells[base + 6U] = numbers[number_base + 3U];
                 }
             }
-            const bool string_cols[] = {true, true, true, false, false, false};
-            const bool prefix_cols[] = {false, true, false, false, false, false};
+            const bool string_cols[] = {true, true, true, false, false, false, false};
+            const bool prefix_cols[] = {false, true, false, false, false, false, false};
             cbm_tree_table_rows_profiled(&sb, "projects", page_count, cols, column_count, cells,
                                          string_cols, prefix_cols);
         } else {
@@ -2335,6 +2408,7 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
                     cbm_tree_cell_int(&sb, records[i].nodes, false);
                     cbm_tree_cell_int(&sb, records[i].edges, false);
                     cbm_tree_cell_int(&sb, (long long)records[i].size_bytes, false);
+                    cbm_tree_cell_int(&sb, (long long)records[i].symbols, false);
                 }
                 cbm_tree_row_end(&sb);
             }
@@ -3602,7 +3676,7 @@ static char *sg_budget_floor(bool json_format, int total, int offset, size_t max
     return json;
 }
 
-static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
+static char *search_stored_graph(cbm_mcp_server_t *srv, const char *args) {
     char *project = get_project_arg(args);
     cbm_store_t *store = resolve_store(srv, project);
     REQUIRE_STORE(store, project);
@@ -3787,6 +3861,9 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     free(payload);
     return result;
 }
+
+static cbm_code_request_t code_request(cbm_mcp_server_t *srv, const char *project,
+                                       const char *args);
 
 enum { STORE_GENERATION_CAP = 96 };
 
@@ -4444,8 +4521,15 @@ static const char *coverage_recommended_action(const char *status, const char *f
 
 static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args) {
     char *project = get_project_arg(args);
+    bool has_code = has_code_index(project);
+    cbm_code_request_t code = {0};
+    if (has_code) {
+        code = code_request(srv, project, args);
+    }
     cbm_store_t *store = resolve_store(srv, project);
-    REQUIRE_STORE(store, project);
+    if (!has_code) {
+        REQUIRE_STORE(store, project);
+    }
 
     yyjson_doc *adoc = yyjson_read(args, strlen(args), 0);
     yyjson_val *aroot = adoc ? yyjson_doc_get_root(adoc) : NULL;
@@ -4478,9 +4562,9 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
     bool diagnostics_full = diagnostics && strcmp(diagnostics, "full") == 0;
 
     cbm_project_t proj = {0};
-    bool have_project = cbm_store_get_project(store, project, &proj) == CBM_STORE_OK;
+    bool have_project = store && cbm_store_get_project(store, project, &proj) == CBM_STORE_OK;
     cbm_coverage_meta_t meta = {0};
-    bool have_meta = cbm_store_coverage_meta_get(store, project, &meta) == CBM_STORE_OK;
+    bool have_meta = store && cbm_store_coverage_meta_get(store, project, &meta) == CBM_STORE_OK;
     bool generation_matches = have_project && have_meta && proj.indexed_at && meta.generation &&
                               strcmp(proj.indexed_at, meta.generation) == 0;
     const char *recording_status =
@@ -4491,9 +4575,19 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_strcpy(doc, root, "project", project);
     yyjson_mut_obj_add_str(doc, root, "signal", "best_effort");
-    yyjson_mut_obj_add_strcpy(doc, root, "indexed_at",
-                              have_project && proj.indexed_at ? proj.indexed_at : "");
+    if (store) {
+        yyjson_mut_obj_add_strcpy(doc, root, "indexed_at",
+                                  have_project && proj.indexed_at ? proj.indexed_at : "");
+    }
 
+    if (has_code) {
+        (void)cbm_names_describe_project(project, doc, root);
+        if (code.notice) {
+            yyjson_mut_obj_add_strcpy(doc, root, "outdated", code.notice);
+        }
+    }
+
+    /* about the graph */
     yyjson_mut_val *meta_obj = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_strcpy(doc, meta_obj, "generation",
                               have_meta && meta.generation ? meta.generation : "");
@@ -4513,8 +4607,10 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
     yyjson_mut_obj_add_int(doc, meta_obj, "coverage_version",
                            have_meta ? meta.coverage_version : 0);
     yyjson_mut_obj_add_bool(doc, meta_obj, "generation_matches", generation_matches);
-    mcp_add_store_generation(doc, meta_obj, store);
-    yyjson_mut_obj_add_val(doc, root, "metadata", meta_obj);
+    if (store) {
+        mcp_add_store_generation(doc, meta_obj, store);
+        yyjson_mut_obj_add_val(doc, root, "metadata", meta_obj);
+    }
 
     yyjson_mut_val *path_results = yyjson_mut_arr(doc);
     int path_returned = 0;
@@ -4544,6 +4640,18 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
                 continue;
             }
             yyjson_mut_obj_add_strcpy(doc, item, "path", rel);
+            if (has_code && cbm_code_coverage(&code, rel, false, doc, item)) {
+                yyjson_mut_arr_add_val(path_results, item);
+                path_returned++;
+                continue;
+            }
+            if (!store) {
+                yyjson_mut_obj_add_str(doc, item, "status", "not_indexed");
+                yyjson_mut_obj_add_str(doc, item, "reason", "no graph of C# and Rust was built");
+                yyjson_mut_arr_add_val(path_results, item);
+                path_returned++;
+                continue;
+            }
             cbm_coverage_row_t *rows = NULL;
             int row_count = 0;
             int cov_rc = cbm_store_coverage_get_path(store, project, rel, &rows, &row_count);
@@ -4617,6 +4725,13 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
                 continue;
             }
             yyjson_mut_obj_add_strcpy(doc, item, "scope", scope[0] ? scope : ".");
+            if (has_code) {
+                (void)cbm_code_coverage(&code, scope, true, doc, item);
+            }
+            if (!store) {
+                yyjson_mut_arr_add_val(scope_results, item);
+                continue;
+            }
             cbm_coverage_row_t *rows = NULL;
             int row_count = 0;
             int cov_rc = cbm_store_coverage_get_scope(store, project, scope, &rows, &row_count);
@@ -4893,11 +5008,21 @@ static void add_index_freshness_json(yyjson_mut_doc *doc, yyjson_mut_val *root, 
     cbm_git_context_free(&ctx);
 }
 
-static char *names_only_status(const char *args, const char *project) {
+/* "graph" of index_status: is it there, is it being built? */
+static const char *graph_state(cbm_mcp_server_t *srv, const char *project, bool built) {
+    bool running = project_is_locked(project) || project_pending_index_state(srv, project);
+    return running && built ? "ready, being updated"
+           : running        ? "being built"
+           : built          ? "ready"
+                            : "none";
+}
+
+static char *names_only_status(cbm_mcp_server_t *srv, const char *args, const char *project) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
-    bool building = project_is_locked(project);
+    const char *graph = graph_state(srv, project, false);
+    bool building = strcmp(graph, "none") != 0;
     cbm_name_project_t names;
     yyjson_mut_obj_add_strcpy(doc, root, "project", project);
     yyjson_mut_obj_add_str(doc, root, "status", "names_only");
@@ -4905,12 +5030,15 @@ static char *names_only_status(const char *args, const char *project) {
         yyjson_mut_obj_add_strcpy(doc, root, "root_path", names.root);
         cbm_name_project_free(&names);
     }
-    yyjson_mut_obj_add_str(doc, root, "graph", building ? "being built" : "none");
+    yyjson_mut_obj_add_str(doc, root, "graph", graph);
     (void)cbm_names_describe_project(project, doc, root);
-    yyjson_mut_obj_add_str(doc, root, "hint",
-                           building ? "find_symbol works already; the graph follows."
-                                    : "find_symbol works. For the call graph run index_repository "
-                                      "with mode full, moderate or fast.");
+    cbm_index_updates_describe(srv->updates, project, doc, root);
+    add_watch_status_json(srv, doc, root, project);
+    yyjson_mut_obj_add_str(
+        doc, root, "hint",
+        building ? "All tools answer for C and C++ already; the graph of C# and Rust follows."
+                 : "All tools answer for C and C++. For the graph of C# and Rust run "
+                   "index_repository with mode full, moderate or fast.");
     char *json = yy_doc_to_str(doc);
     yyjson_mut_doc_free(doc);
     char *result = mcp_result_from_json(args, json);
@@ -4923,7 +5051,7 @@ static char *handle_index_status(cbm_mcp_server_t *srv, const char *args) {
     cbm_store_t *store = resolve_store(srv, project);
     if (!store && project && !srv->readonly_resolve_hit_corrupt &&
         cbm_name_project_exists(project)) {
-        char *result = names_only_status(args, project);
+        char *result = names_only_status(srv, args, project);
         free(project);
         return result;
     }
@@ -5008,6 +5136,8 @@ static char *handle_index_status(cbm_mcp_server_t *srv, const char *args) {
         if (project_is_locked(project)) {
             yyjson_mut_obj_add_bool(doc, root, "indexing", true);
         }
+        yyjson_mut_obj_add_str(doc, root, "graph", graph_state(srv, project, true));
+        cbm_index_updates_describe(srv->updates, project, doc, root);
         add_watch_status_json(srv, doc, root, project);
     } else {
         yyjson_mut_obj_add_str(doc, root, "status", "no_project");
@@ -5028,9 +5158,15 @@ static char *handle_delete_project(cbm_mcp_server_t *srv, const char *args) {
     if (!name) {
         return cbm_mcp_text_result("project is required", true);
     }
+    if (srv->index_job.project && strcmp(srv->index_job.project, name) == 0) {
+        index_job_release(&srv->index_job); /* do not finish what is to be deleted */
+    }
+    cbm_index_update_forget(srv->updates, name);
     HANDLE write_lock = project_write_lock_acquire(name);
-    if (!write_lock) {
+    HANDLE names_lock = write_lock ? names_lock_acquire(name) : NULL;
+    if (!names_lock) {
         char *busy = project_busy_result(name);
+        locks_release(write_lock, NULL);
         free(name);
         return busy;
     }
@@ -5090,7 +5226,7 @@ static char *handle_delete_project(cbm_mcp_server_t *srv, const char *args) {
     }
 
     cbm_mem_collect(); /* return freed pages to OS after closing database */
-    project_write_lock_release(write_lock);
+    locks_release(write_lock, names_lock);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
@@ -7201,7 +7337,7 @@ static void trace_recursion_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
     }
 }
 
-static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
+static char *trace_stored_graph(cbm_mcp_server_t *srv, const char *args) {
     char *func_name = cbm_mcp_get_string_arg(args, "function_name");
     char *project = get_project_arg(args);
     cbm_store_t *store = resolve_store(srv, project);
@@ -8479,6 +8615,36 @@ static bool mcp_result_is_error(const char *result) {
     return !result || strstr(result, "\"isError\":true") != NULL;
 }
 
+bool cbm_mcp_result_is_error(const char *result) {
+    return mcp_result_is_error(result);
+}
+
+char *cbm_mcp_result_text(const char *result) {
+    yyjson_doc *doc = result ? yyjson_read(result, strlen(result), 0) : NULL;
+    yyjson_val *content = yyjson_obj_get(yyjson_doc_get_root(doc), "content");
+    const char *text = yyjson_get_str(yyjson_obj_get(yyjson_arr_get_first(content), "text"));
+    char *copy = heap_strdup(text ? text : "");
+    yyjson_doc_free(doc);
+    return copy;
+}
+
+char *cbm_mcp_utf8_lossy(const char *text) {
+    return sanitize_utf8_lossy(text);
+}
+
+/* The old graph of C and C++ is switched off: src/refs answers for them. CBM_OLD_C_GRAPH=1 brings
+ * it back with everything that used to read it, for comparison and for the tests of that code. */
+static bool old_c_graph(void) {
+    char value[8] = "";
+    return cbm_safe_getenv("CBM_OLD_C_GRAPH", value, sizeof(value), NULL) &&
+           strcmp(value, "1") == 0;
+}
+
+/* Do the tools read C and C++ of this project from the index of names and references? */
+static bool has_code_index(const char *project) {
+    return project && !old_c_graph() && cbm_name_project_exists(project);
+}
+
 /* The answer when another operation holds the project's write lock. */
 static char *project_busy_result(const char *project) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -8679,6 +8845,61 @@ int cbm_mcp_watcher_index(const char *project_name, const char *root_path, void 
     return rc;
 }
 
+/* Index one stage only: "names" or "graph". */
+#define INDEX_STAGE_ARG "_cbm_stage"
+
+static char *index_args_with_stage(const char *args, const char *stage) {
+    yyjson_doc *source = yyjson_read(args, strlen(args), 0);
+    yyjson_mut_doc *copy = source ? yyjson_doc_mut_copy(source, NULL) : NULL;
+    yyjson_doc_free(source);
+    yyjson_mut_val *root = copy ? yyjson_mut_doc_get_root(copy) : NULL;
+    char *text = NULL;
+    if (root && yyjson_mut_obj_add_str(copy, root, INDEX_STAGE_ARG, stage)) {
+        text = yyjson_mut_write(copy, 0, NULL);
+    }
+    yyjson_mut_doc_free(copy);
+    return text;
+}
+
+static char *index_names_inline(const char *args, const char *project, const char *root,
+                                const char *mode, const atomic_int *cancel_requested) {
+    HANDLE lock = names_lock_acquire(project);
+    if (!lock) {
+        return project_busy_result(project);
+    }
+    cbm_names_run_t names;
+    cbm_names_run(&names, args, project, root, mode, cancel_requested);
+    const char *problem = names.refusal ? names.refusal : names.report.error;
+    char *result = cbm_mcp_text_result(names.published ? "{}"
+                                       : problem       ? problem
+                                                       : "cancelled",
+                                       !names.published);
+    cbm_names_run_free(&names);
+    project_write_lock_release(lock);
+    return result;
+}
+
+char *cbm_mcp_run_names_stage(const char *project, const atomic_int *cancel_requested) {
+    cbm_name_project_t known;
+    if (!cbm_name_project_load(project, &known)) {
+        return cbm_mcp_text_result("the project has no index", true);
+    }
+    char *args = index_background_args(known.root, project, known.mode);
+    char *stage_args = args ? index_args_with_stage(args, "names") : NULL;
+    char *result = NULL;
+    if (!stage_args) {
+        result = cbm_mcp_text_result("out of memory", true);
+    } else if (cbm_index_supervisor_should_wrap()) {
+        result = index_run_worker(stage_args, NULL, NULL, cancel_requested);
+    } else {
+        result = index_names_inline(stage_args, project, known.root, known.mode, cancel_requested);
+    }
+    free(stage_args);
+    free(args);
+    cbm_name_project_free(&known);
+    return result;
+}
+
 /* Preserve every index option while replacing all caller-supplied repo_path
  * keys with the one canonical path that was actually authorized. A non-empty
  * project_name likewise replaces any caller "name" (#2134), so the worker
@@ -8775,6 +8996,52 @@ static const char *index_job_state_name(int state) {
     }
 }
 
+/* Runs the arguments in the background, in place of the last job. */
+static bool index_job_launch(cbm_mcp_server_t *srv, const char *project, const char *root_path,
+                             const char *args_json) {
+    index_job_t *job = &srv->index_job;
+    index_job_release(job);
+    job->project = heap_strdup(project);
+    job->root_path = heap_strdup(root_path);
+    job->args_json = heap_strdup(args_json);
+    job->watcher = srv->watcher;
+    index_job_utc_now(job->started_at);
+    atomic_store_explicit(&job->state, INDEX_JOB_RUNNING, memory_order_release);
+    if (!job->project || !job->root_path || !job->args_json ||
+        cbm_thread_create(&job->thread, 0, index_job_thread, job) != 0) {
+        index_job_release(job);
+        return false;
+    }
+    job->joinable = true;
+    return true;
+}
+
+static bool index_job_is_running(const cbm_mcp_server_t *srv) {
+    return atomic_load_explicit(&srv->index_job.state, memory_order_acquire) == INDEX_JOB_RUNNING;
+}
+
+/* A question about C# or Rust: if their files changed, the graph is brought up to date behind it.
+ * The answer still comes from the graph as it is. */
+static void refresh_graph_later(cbm_mcp_server_t *srv, const char *project) {
+    char db_path[CBM_SZ_1K];
+    project_db_path(project, db_path, sizeof(db_path));
+    cbm_name_project_t known;
+    if (!srv->background_tasks || !cbm_index_supervisor_should_wrap() ||
+        index_job_is_running(srv) || !cbm_file_exists(db_path) ||
+        !cbm_index_graph_changed(srv->updates, project) ||
+        !cbm_name_project_load(project, &known)) {
+        return;
+    }
+    char *args = index_background_args(known.root, project, known.mode);
+    char *stage_args = args ? index_args_with_stage(args, "graph") : NULL;
+    if (stage_args) {
+        srv->index_job.automatic = index_job_launch(srv, project, known.root, stage_args);
+    }
+    free(stage_args);
+    free(args);
+    cbm_name_project_free(&known);
+}
+
 /* index_repository(async: true): start, or join, the project's background job
  * and return at once. The job ends with the server. */
 static char *index_job_start(cbm_mcp_server_t *srv, const char *project, const char *root_path,
@@ -8782,25 +9049,18 @@ static char *index_job_start(cbm_mcp_server_t *srv, const char *project, const c
     index_job_t *job = &srv->index_job;
     bool running = atomic_load_explicit(&job->state, memory_order_acquire) == INDEX_JOB_RUNNING;
     bool joined = running && strcmp(job->project, project) == 0;
-    if (running && !joined) {
+    if (running && !joined && !job->automatic) {
         return cbm_mcp_text_result("another project is being indexed in the background by this "
                                    "server; retry async later, or call without async",
                                    true);
     }
     if (!joined) {
-        index_job_release(job);
-        job->project = heap_strdup(project);
-        job->root_path = heap_strdup(root_path);
-        job->args_json = heap_strdup(args_json);
-        job->watcher = srv->watcher;
-        index_job_utc_now(job->started_at);
-        atomic_store_explicit(&job->state, INDEX_JOB_RUNNING, memory_order_release);
-        if (!job->project || !job->root_path || !job->args_json ||
-            cbm_thread_create(&job->thread, 0, index_job_thread, job) != 0) {
-            index_job_release(job);
-            return cbm_mcp_text_result("the background index could not be started", true);
-        }
-        job->joinable = true;
+        /* The job reads everything; until then a question brings C and C++ up to date itself. */
+        cbm_index_update_before(srv->updates, project, root_path);
+        cbm_index_update_after(srv->updates, project, CBM_CHANGED_SYMBOLS);
+    }
+    if (!joined && !index_job_launch(srv, project, root_path, args_json)) {
+        return cbm_mcp_text_result("the background index could not be started", true);
     }
     cbm_log_info("index.async", "project", project, "joined", joined ? "true" : "false");
 
@@ -9182,6 +9442,15 @@ static bool project_has_committed_index(const char *project) {
     return db_path[0] && project_db_is_servable(project, db_path);
 }
 
+static void locks_release(HANDLE write_lock, HANDLE names_lock) {
+    if (names_lock) {
+        project_write_lock_release(names_lock);
+    }
+    if (write_lock) {
+        project_write_lock_release(write_lock);
+    }
+}
+
 /* The three heap strings handle_index_repository owns from
  * cbm_mcp_get_string_arg / resolved_repo_path_from_project_arg. One release
  * point keeps the dozen early-return paths in step; free(NULL) is a no-op, so
@@ -9280,20 +9549,28 @@ static bool target_is_directory(const char *repo_path) {
     return cbm_path_info_utf8(repo_path, &target) == CBM_PATH_INFO_OK && target.is_directory;
 }
 
-/* The answer when the graph stage does not run: mode "symbols", or nothing could be listed. */
+/* The answer without a graph stage. `graph_follows`: the caller starts it now, else mode is
+ * "symbols" or nothing could be listed. */
 static char *names_only_response(const cbm_names_run_t *names, const char *project,
-                                 const char *repo_path) {
+                                 const char *repo_path, bool graph_follows) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_strcpy(doc, root, "project", project);
     yyjson_mut_obj_add_str(doc, root, "status", names->published ? "indexed" : "error");
-    yyjson_mut_obj_add_str(doc, root, "mode", "symbols");
+    yyjson_mut_obj_add_str(doc, root, "mode", graph_follows ? names->project.mode : "symbols");
     cbm_names_run_describe(names, doc, root);
-    if (names->published) {
-        yyjson_mut_obj_add_str(doc, root, "hint",
-                               "find_symbol is ready. The call graph was not built or updated: "
-                               "index_repository with mode full, moderate or fast does that.");
+    if (names->published && graph_follows) {
+        yyjson_mut_obj_add_str(doc, root, "graph", "building in the background");
+        yyjson_mut_obj_add_str(
+            doc, root, "hint",
+            "C and C++ are ready: find_symbol, find_references. The graph of C# and "
+            "Rust follows; status: true or index_status tell when it is done.");
+    } else if (names->published) {
+        yyjson_mut_obj_add_str(
+            doc, root, "hint",
+            "C and C++ are ready: find_symbol, find_references. The graph of C# and "
+            "Rust was not built or updated: mode full, moderate or fast does that.");
     } else {
         const char *reason = target_is_directory(repo_path) ? "names_failed" : "target_unavailable";
         const char *hint = names->refusal ? names->refusal : names->report.error;
@@ -9304,6 +9581,35 @@ static char *names_only_response(const cbm_names_run_t *names, const char *proje
     yyjson_mut_doc_free(doc);
     char *result = cbm_mcp_text_result(json ? json : "out of memory", !names->published);
     free(json);
+    return result;
+}
+
+/* index_repository in worker processes: C and C++ first. In a session the graph then goes on in the
+ * background and the call returns; a one-shot process waits for both. */
+static char *index_in_workers(cbm_mcp_server_t *srv, const char *project, const char *repo_path,
+                              const char *args, bool with_graph) {
+    bool other_job = index_job_is_running(srv) && !srv->index_job.automatic &&
+                     strcmp(srv->index_job.project, project) != 0;
+    bool apart = with_graph && srv->background_tasks && !other_job && !old_c_graph();
+    char *names_args = apart ? index_args_with_stage(args, "names") : NULL;
+    char *graph_args = apart ? index_args_with_stage(args, "graph") : NULL;
+    apart = names_args && graph_args;
+    cbm_index_update_before(srv->updates, project, repo_path);
+    invalidate_cached_store(srv);
+    char *result = index_run_worker(apart ? names_args : args, srv->index_log_callback,
+                                    srv->index_log_context, &srv->pipeline_cancel_requested);
+    bool done = !mcp_result_is_error(result);
+    cbm_index_update_after(srv->updates, project, done ? 0 : CBM_CHANGED_ALL);
+    if (done && apart && !index_job_launch(srv, project, repo_path, graph_args)) {
+        free(result);
+        result = index_run_worker(graph_args, srv->index_log_callback, srv->index_log_context,
+                                  &srv->pipeline_cancel_requested);
+    }
+    if (srv->watcher && !mcp_result_is_error(result)) {
+        (void)cbm_watcher_watch(srv->watcher, project, repo_path);
+    }
+    free(names_args);
+    free(graph_args);
     return result;
 }
 
@@ -9420,12 +9726,8 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
         } else if (async_mode) {
             result = index_job_start(srv, project, repo_path, worker_args);
         } else {
-            invalidate_cached_store(srv);
-            result = index_run_worker(worker_args, srv->index_log_callback, srv->index_log_context,
-                                      &srv->pipeline_cancel_requested);
-            if (srv->watcher && !mcp_result_is_error(result)) {
-                (void)cbm_watcher_watch(srv->watcher, project, repo_path);
-            }
+            result = index_in_workers(srv, project, repo_path, worker_args,
+                                      !mode_str || strcmp(mode_str, "symbols") != 0);
         }
         free(worker_args);
         free(project);
@@ -9433,9 +9735,16 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
         return result;
     }
 
-    HANDLE write_lock = project_write_lock_acquire(project);
-    if (!write_lock) {
+    char *stage = cbm_mcp_get_string_arg(args, INDEX_STAGE_ARG);
+    bool names_stage = stage && strcmp(stage, "names") == 0;
+    bool graph_stage = stage && strcmp(stage, "graph") == 0;
+    bool symbols_only = names_stage || (mode_str && strcmp(mode_str, "symbols") == 0);
+    free(stage);
+    HANDLE write_lock = symbols_only ? NULL : project_write_lock_acquire(project);
+    HANDLE names_lock = !symbols_only && !write_lock ? NULL : names_lock_acquire(project);
+    if (!names_lock) {
         char *result = project_busy_result(project);
+        locks_release(write_lock, names_lock);
         free(project);
         index_args_free(repo_path, mode_str, name_override);
         return result;
@@ -9445,7 +9754,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     if (repo_path[0]) {
         char *collision_error = NULL;
         if (!index_target_project_check_collision(project, repo_path, &collision_error)) {
-            project_write_lock_release(write_lock);
+            locks_release(write_lock, names_lock);
             free(project);
             index_args_free(repo_path, mode_str, name_override);
             char *result = cbm_mcp_text_result(
@@ -9462,18 +9771,21 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     } else if (mode_str && strcmp(mode_str, "moderate") == 0) {
         mode = CBM_MODE_MODERATE;
     }
-    bool symbols_only = mode_str && strcmp(mode_str, "symbols") == 0;
 
-    /* The names come first and are published at once: find_symbol works while the graph is built.
-     */
+    /* C and C++ come first and are published at once: their tools work while the graph is built. */
     cbm_names_run_t names;
-    cbm_names_run(&names, args, project, repo_path, mode_str, &srv->pipeline_cancel_requested);
+    if (!graph_stage || !cbm_names_run_load(&names, args, project)) {
+        cbm_names_run(&names, args, project, repo_path, mode_str, &srv->pipeline_cancel_requested);
+    }
+    locks_release(NULL, names_lock);
+    names_lock = NULL;
     cbm_mem_collect();
     free(mode_str);
     if (symbols_only || names.refusal || names.report.cancelled) {
-        char *result = names_only_response(&names, project, repo_path);
+        char *result = names_only_response(
+            &names, project, repo_path, names_stage && strcmp(names.project.mode, "symbols") != 0);
         cbm_names_run_free(&names);
-        project_write_lock_release(write_lock);
+        locks_release(write_lock, NULL);
         free(project);
         free(name_override);
         free(repo_path);
@@ -9502,6 +9814,9 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     cbm_pipeline_set_background(p, background &&
                                        project_has_committed_index(cbm_pipeline_project_name(p)));
     cbm_pipeline_set_selection(p, &names.selection);
+    if (!old_c_graph()) {
+        cbm_pipeline_leave_out_c_family(p);
+    }
     char *project_name = heap_strdup(cbm_pipeline_project_name(p));
 
     /* Close cached store — pipeline will delete + recreate the .db file */
@@ -9533,7 +9848,9 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     yyjson_mut_doc_set_root(doc, root);
 
     yyjson_mut_obj_add_str(doc, root, "project", project_name);
-    cbm_names_run_describe(&names, doc, root);
+    if (!graph_stage) {
+        cbm_names_run_describe(&names, doc, root);
+    }
 
     if (rc == 0) {
         /* Write the per-run logfile ONLY when there were skips (no logfile on a
@@ -10642,8 +10959,10 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
         }
     }
 
-    cbm_store_t *store = resolve_store(srv, project);
     bool has_names = cbm_name_project_exists(project);
+    const char *notice =
+        has_names ? cbm_index_update(srv->updates, project, &srv->pipeline_cancel_requested) : NULL;
+    cbm_store_t *store = resolve_store(srv, project);
     if (!store && !has_names) {
         char *error = build_project_list_error(srv, "project not found or not indexed");
         char *result = cbm_mcp_text_result(error, true);
@@ -10693,8 +11012,8 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
         cbm_sb_t sb;
         cbm_sb_init(&sb);
         cbm_tree_scalar_str(&sb, "file_path", normalized_path);
-        if (from_names) {
-            cbm_tree_scalar_str(&sb, "source", "name index");
+        if (from_names && notice) {
+            cbm_tree_scalar_str(&sb, "outdated", notice);
         }
         static const char *const columns[] = {"name", "label", "lines", "qn"};
         cbm_tree_table_header(&sb, "results", row_count, columns, 4);
@@ -10725,8 +11044,8 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
         yyjson_mut_val *object = yyjson_mut_obj(doc);
         yyjson_mut_doc_set_root(doc, object);
         yyjson_mut_obj_add_str(doc, object, "file_path", normalized_path);
-        if (from_names) {
-            yyjson_mut_obj_add_str(doc, object, "source", "name index");
+        if (from_names && notice) {
+            yyjson_mut_obj_add_strcpy(doc, object, "outdated", notice);
         }
         yyjson_mut_val *columns = yyjson_mut_arr(doc);
         static const char *const column_names[] = {"name", "label", "lines", "qn"};
@@ -10804,7 +11123,7 @@ static char *snippet_from_tier(cbm_mcp_server_t *srv, cbm_node_t *nodes, int cou
     return result;
 }
 
-static char *handle_get_code_snippet(cbm_mcp_server_t *srv, const char *args) {
+static char *snippet_of_stored_graph(cbm_mcp_server_t *srv, const char *args) {
     char *qn = cbm_mcp_get_string_arg(args, "qualified_name");
     char *project = get_project_arg(args);
     bool include_neighbors = cbm_mcp_get_bool_arg(args, "include_neighbors");
@@ -10909,10 +11228,27 @@ static char *handle_get_code_snippet(cbm_mcp_server_t *srv, const char *args) {
         true);
 }
 
-/* ── find_symbol ──────────────────────────────────────────────── */
+/* ── C and C++: answers from the index of names and references ─── */
 
-static char *handle_find_symbol(cbm_mcp_server_t *srv, const char *args) {
-    args = args ? args : "{}";
+/* What the handlers of mcp_code.h need. Brings the index up to date first. */
+static cbm_code_request_t code_request(cbm_mcp_server_t *srv, const char *project,
+                                       const char *args) {
+    return (cbm_code_request_t){
+        .cache = srv->names,
+        .project = project,
+        .args = args,
+        .notice = cbm_index_update(srv->updates, project, &srv->pipeline_cancel_requested),
+        .cancelled = &srv->pipeline_cancel_requested};
+}
+
+static bool has_stored_graph(const char *project) {
+    char db_path[CBM_SZ_1K];
+    project_db_path(project, db_path, sizeof(db_path));
+    return db_path[0] && cbm_file_exists(db_path);
+}
+
+/* The argument, or the project of the current folder. NULL: *error_result is the answer. */
+static char *project_or_default(cbm_mcp_server_t *srv, const char *args, char **error_result) {
     char *project = get_project_arg(args);
     if (!project) {
         project = cbm_names_default_project(srv->session_root);
@@ -10921,20 +11257,242 @@ static char *handle_find_symbol(cbm_mcp_server_t *srv, const char *args) {
         char *error = build_project_list_error(
             srv,
             "project is needed: none or several are indexed and the current folder is in none");
-        char *result = cbm_mcp_text_result(error, true);
+        *error_result = cbm_mcp_text_result(error, true);
         free(error);
+    }
+    return project;
+}
+
+/* The result of a handler of mcp_code.h; frees both. */
+static char *code_result(char *text, char *error) {
+    char *result = text ? cbm_mcp_text_result(text, false)
+                        : cbm_mcp_text_result(error ? error : "out of memory", true);
+    free(text);
+    free(error);
+    return result;
+}
+
+static char *handle_find_symbol(cbm_mcp_server_t *srv, const char *args) {
+    args = args ? args : "{}";
+    char *result = NULL;
+    char *project = project_or_default(srv, args, &result);
+    if (!project) {
         return result;
     }
     char *error = NULL;
-    char *json = cbm_names_find(srv->names, project, args, &error);
+    cbm_code_request_t request = code_request(srv, project, args);
+    char *json = cbm_names_find(srv->names, project, args, request.notice, &error);
     if (!json && !project_is_known(project)) {
         free(error);
         error = build_no_store_error_checked(srv, project);
     }
-    char *result = json ? mcp_result_from_json(args, json)
-                        : cbm_mcp_text_result(error ? error : "out of memory", true);
+    result = json ? mcp_result_from_json(args, json)
+                  : cbm_mcp_text_result(error ? error : "out of memory", true);
     free(json);
     free(error);
+    free(project);
+    return result;
+}
+
+/* The same question to the graph of C# and Rust: callers and callees only. */
+static char *trace_reference(cbm_mcp_server_t *srv, const char *project, const char *args) {
+    char *relation = cbm_mcp_get_string_arg(args, "relation");
+    char *name = cbm_mcp_get_string_arg(args, "name");
+    char *format = cbm_mcp_get_string_arg(args, "format");
+    bool down = relation && (strcmp(relation, "callees") == 0 || strcmp(relation, "calls") == 0);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "function_name", name ? name : "");
+    yyjson_mut_obj_add_str(doc, root, "project", project);
+    yyjson_mut_obj_add_str(doc, root, "direction", down ? "outbound" : "inbound");
+    yyjson_mut_obj_add_int(doc, root, "depth", cbm_mcp_get_int_arg(args, "depth", 1));
+    yyjson_mut_obj_add_str(doc, root, "format", format ? format : "tree");
+    char *trace_args = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    char *result = trace_args ? trace_stored_graph(srv, trace_args) : NULL;
+    free(trace_args);
+    free(format);
+    free(name);
+    free(relation);
+    return result;
+}
+
+static char *handle_find_references(cbm_mcp_server_t *srv, const char *args) {
+    args = args ? args : "{}";
+    char *result = NULL;
+    char *project = project_or_default(srv, args, &result);
+    if (!project) {
+        return result;
+    }
+    bool unknown = !cbm_name_project_exists(project);
+    char *error = NULL;
+    char *text = NULL;
+    if (unknown) {
+        char *problem = build_no_store_error_checked(srv, project);
+        error = project_is_known(project)
+                    ? heap_strdup("the project has no index of C and C++: run index_repository")
+                    : heap_strdup(problem);
+        free(problem);
+    } else {
+        cbm_code_request_t request = code_request(srv, project, args);
+        text = cbm_code_references(&request, &unknown, &error);
+        cbm_name_cache_trim(srv->names);
+    }
+    if (!text && unknown && has_stored_graph(project)) {
+        refresh_graph_later(srv, project);
+        result = trace_reference(srv, project, args);
+        if (mcp_result_is_error(result)) {
+            free(result);
+            result = NULL;
+        }
+    }
+    if (result) {
+        free(error);
+    } else {
+        result = code_result(text, error);
+    }
+    free(project);
+    return result;
+}
+
+static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
+    char *project = get_project_arg(args);
+    if (!has_code_index(project)) {
+        free(project);
+        return trace_stored_graph(srv, args);
+    }
+    char *name = cbm_mcp_get_string_arg(args, "function_name");
+    bool cpp_name = name && (strstr(name, "::") || cbm_symbol_is_place(name));
+    char *result = NULL;
+    if (!cpp_name && has_stored_graph(project)) {
+        refresh_graph_later(srv, project);
+        result = trace_stored_graph(srv, args);
+    }
+    if (!result || mcp_result_is_error(result)) {
+        bool unknown = false;
+        char *error = NULL;
+        cbm_code_request_t request = code_request(srv, project, args);
+        char *text = cbm_code_trace(&request, &unknown, &error);
+        cbm_name_cache_trim(srv->names);
+        if (text || !result) {
+            free(result);
+            result = code_result(text, error);
+        } else {
+            free(error); /* the graph has said it, too */
+        }
+    }
+    free(name);
+    free(project);
+    return result;
+}
+
+static char *handle_get_code_snippet(cbm_mcp_server_t *srv, const char *args) {
+    char *project = get_project_arg(args);
+    char *name = cbm_mcp_get_string_arg(args, "qualified_name");
+    char *result = NULL;
+    if (name && has_code_index(project)) {
+        /* "a.b.Name" is a name of the graph */
+        bool stored_name = strchr(name, '.') && !strstr(name, "::") && !cbm_symbol_is_place(name);
+        bool stored = has_stored_graph(project);
+        if (stored && stored_name) {
+            result = snippet_of_stored_graph(srv, args);
+        }
+        if (!result || mcp_result_is_error(result)) {
+            bool unknown = false;
+            char *error = NULL;
+            cbm_code_request_t request = code_request(srv, project, args);
+            char *text = cbm_code_snippet(&request, &unknown, &error);
+            if (text) {
+                free(result);
+                result = code_result(text, NULL);
+            } else if (!result && stored && unknown) {
+                result = snippet_of_stored_graph(srv, args);
+            } else if (!result) {
+                result = cbm_mcp_text_result(
+                    unknown ? "symbol not found. find_symbol(name=...) finds it from a part of its "
+                              "name; pass scope::name or file:line."
+                            : error,
+                    true);
+            }
+            free(error);
+        }
+    }
+    free(name);
+    free(project);
+    return result ? result : snippet_of_stored_graph(srv, args);
+}
+
+/* Both parts of a search in one answer. `graph` may be NULL; `state` is that of the graph, unless
+ * it is simply ready. Frees `code` and `graph`. */
+static char *join_searches(const char *args, char *code, uint64_t code_total, char *graph,
+                           const char *state) {
+    cbm_sb_t text;
+    cbm_sb_init(&text);
+    if (mcp_wants_json(args)) {
+        /* {"c_cpp": ..., then the answer of the graph as it always was} */
+        bool merges = graph && graph[0] == '{' && graph[1] != '}';
+        cbm_sb_append(&text, "{\"c_cpp\":");
+        cbm_sb_append(&text, code);
+        if (state) {
+            cbm_sb_append(&text, ",\"csharp_rust\":\"");
+            cbm_sb_append(&text, state);
+            cbm_sb_append(&text, "\"");
+        }
+        cbm_sb_append(&text, merges ? "," : "}");
+        cbm_sb_append(&text, merges ? graph + 1 : "");
+    } else {
+        char *tree = cbm_json_to_tree(code);
+        bool graph_empty = !graph || (code_total && strstr(graph, "total: 0\n"));
+        cbm_sb_append(&text, "[C and C++]\n");
+        cbm_sb_append(&text, tree);
+        cbm_sb_append(&text, "[C# and Rust]\n");
+        if (state) {
+            cbm_sb_append(&text, "graph: ");
+            cbm_sb_append(&text, state);
+            cbm_sb_append(&text, "\n");
+        }
+        cbm_sb_append(&text, !graph ? "" : graph_empty ? "total: 0\n" : graph);
+        free(tree);
+    }
+    char *whole = cbm_sb_finish(&text);
+    char *result = cbm_mcp_text_result(whole ? whole : "out of memory", !whole);
+    free(whole);
+    free(code);
+    free(graph);
+    return result;
+}
+
+static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
+    char *project = get_project_arg(args);
+    if (!has_code_index(project)) {
+        free(project);
+        return search_stored_graph(srv, args);
+    }
+    uint64_t total = 0;
+    char *error = NULL;
+    cbm_code_request_t request = code_request(srv, project, args);
+    char *code = cbm_code_search(&request, &total, &error);
+    char *result = NULL;
+    if (!code) {
+        result = code_result(NULL, error);
+    } else if (!has_stored_graph(project)) {
+        bool building = strcmp(graph_state(srv, project, false), "none") != 0;
+        result = join_searches(args, code, total, NULL,
+                               building ? "being built, not searched" : "not built, not searched");
+    } else {
+        refresh_graph_later(srv, project);
+        char *graph = search_stored_graph(srv, args);
+        if (mcp_result_is_error(graph)) {
+            free(code);
+            result = graph;
+        } else {
+            bool updating = strcmp(graph_state(srv, project, true), "ready") != 0;
+            result = join_searches(args, code, total, cbm_mcp_result_text(graph),
+                                   updating ? "being updated, files changed since" : NULL);
+            free(graph);
+        }
+    }
     free(project);
     return result;
 }
@@ -10951,6 +11509,9 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
     }
     if (strcmp(tool_name, "find_symbol") == 0) {
         return handle_find_symbol(srv, args_json);
+    }
+    if (strcmp(tool_name, "find_references") == 0) {
+        return handle_find_references(srv, args_json);
     }
     if (strcmp(tool_name, "search_graph") == 0) {
         return handle_search_graph(srv, args_json);
@@ -11136,6 +11697,9 @@ static void *autoindex_thread(void *arg) {
         return NULL;
     }
     cbm_pipeline_set_background(p, project_has_committed_index(cbm_pipeline_project_name(p)));
+    if (!old_c_graph()) {
+        cbm_pipeline_leave_out_c_family(p);
+    }
 
     /* Block until any concurrent pipeline finishes */
     cbm_pipeline_lock();
@@ -11256,6 +11820,15 @@ static void maybe_auto_index(cbm_mcp_server_t *srv) {
     }
 }
 
+/* Checks the index of the session's project now, so that the first question need not wait. */
+static void warm_up(cbm_mcp_server_t *srv) {
+    char *project = srv->session_root[0] ? cbm_names_default_project(srv->session_root) : NULL;
+    if (project && cbm_index_supervisor_should_wrap()) {
+        cbm_index_update_begin(srv->updates, project);
+    }
+    free(project);
+}
+
 /* ── Server request handler ───────────────────────────────────── */
 
 static long long mcp_elapsed_us(struct timespec start, struct timespec end) {
@@ -11336,6 +11909,7 @@ char *cbm_mcp_server_handle(cbm_mcp_server_t *srv, const char *line) {
         detect_session(srv);
         if (srv->background_tasks) {
             maybe_auto_index(srv);
+            warm_up(srv);
         }
     } else if (strcmp(req.method, "ping") == 0) {
         result_json = heap_strdup("{}");

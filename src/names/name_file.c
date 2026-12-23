@@ -3,6 +3,7 @@
 
 #include <stdatomic.h>
 
+#include "lang/name_hash.h"
 #include "names/name_match.h"
 #include "names/pool.h"
 
@@ -24,15 +25,15 @@ int ni_compare_folded(const char *a, size_t a_len, const char *b, size_t b_len) 
 
 /* ---- opening ---- */
 
-/* The checked part is one block: header, then root, languages and lengths. */
+/* The checked part is one block: header, then root, languages and both tables of lengths. */
 uint64_t ni_checksum(const ni_header_t *head, const char *base) {
     ni_header_t copy = *head;
-    copy.checksum = 0;
+    copy.checksum = copy.settled = 0;
     uint64_t hash = 0xCBF29CE484222325ull;
     for (size_t i = 0; i < sizeof(copy); i++) {
         hash = (hash ^ ((const uint8_t *)&copy)[i]) * 0x100000001B3ull;
     }
-    uint64_t end = head->span[NI_LENGTHS].offset + head->span[NI_LENGTHS].size;
+    uint64_t end = head->span[NI_LAST_CHECKED].offset + head->span[NI_LAST_CHECKED].size;
     for (uint64_t i = sizeof(copy); i < end; i++) {
         hash = (hash ^ (uint8_t)base[i]) * 0x100000001B3ull;
     }
@@ -49,11 +50,6 @@ typedef struct {
     _Atomic uint64_t sum;
 } body_t;
 
-static uint64_t mix(uint64_t a, uint64_t b) {
-    unsigned __int128 product = (unsigned __int128)a * b;
-    return (uint64_t)product ^ (uint64_t)(product >> 64);
-}
-
 static void check_block(int index, void *context) {
     body_t *body = context;
     uint64_t from = (uint64_t)index * CHECK_BLOCK;
@@ -69,14 +65,14 @@ static void check_block(int index, void *context) {
         for (int i = 0; i < 4; i++) {
             uint64_t word;
             memcpy(&word, data + 8 * i, 8);
-            lanes[i] = mix(lanes[i] ^ word, 0xA0761D6478BD642Full);
+            lanes[i] = cbm_hash_mix(lanes[i] ^ word, 0xA0761D6478BD642Full);
         }
     }
-    atomic_fetch_add(&body->sum, mix(lanes[0] ^ lanes[1], 0x8EBC6AF09C88C6E3ull ^ lanes[2] ^ lanes[3]));
+    atomic_fetch_add(&body->sum, cbm_hash_mix(lanes[0] ^ lanes[1], 0x8EBC6AF09C88C6E3ull ^ lanes[2] ^ lanes[3]));
 }
 
 uint64_t ni_body_checksum(const ni_header_t *head, const char *base) {
-    uint64_t from = head->span[NI_LENGTHS].offset + head->span[NI_LENGTHS].size;
+    uint64_t from = head->span[NI_LAST_CHECKED].offset + head->span[NI_LAST_CHECKED].size;
     body_t body = {base + from, head->file_size - from, 0};
     cbm_pool_for((int)((body.size + CHECK_BLOCK - 1) / CHECK_BLOCK), 0, check_block, &body);
     return body.sum;
@@ -93,8 +89,10 @@ static bool sizes_fit(const ni_header_t *head) {
         [NI_ROOT] = head->span[NI_ROOT].size,
         [NI_LANGS] = head->langs * sizeof(ni_lang_t),
         [NI_LENGTHS] = (head->lengths + 1ull) * sizeof(ni_length_t),
+        [NI_WORD_LENGTHS] = (head->word_lengths + 1ull) * sizeof(ni_length_t),
         [NI_LETTERS] = 8 * names,
         [NI_TEXT] = head->span[NI_TEXT].size,
+        [NI_WORD_TEXT] = head->span[NI_WORD_TEXT].size,
         [NI_GROUPS] = 4 * (names + 1),
         [NI_VISIBLE] = 4 * names,
         [NI_KINDS] = 4 * names,
@@ -106,8 +104,15 @@ static bool sizes_fit(const ni_header_t *head) {
         [NI_SYM_META] = symbols,
         [NI_SYM_ORDER] = symbols / 2,
         [NI_FILES] = head->files * sizeof(ni_file_t),
-        [NI_FILE_SYMS] = symbols,
         [NI_PATHS] = head->span[NI_PATHS].size,
+        [NI_DECLS] = head->symbols * sizeof(ni_decl_t),
+        [NI_BY_SCOPE] = symbols,
+        [NI_NAME_FILES] = 4 * (names + head->words + 1),
+        [NI_POSTINGS] = head->span[NI_POSTINGS].size / 4 * 4,
+        [NI_TOKENS] = head->span[NI_TOKENS].size / 2 * 2,
+        [NI_LINES] = head->span[NI_LINES].size,
+        [NI_LOCAL_NAMES] = head->span[NI_POSTINGS].size,
+        [NI_LINKS] = head->span[NI_LINKS].size / sizeof(ni_link_t) * sizeof(ni_link_t),
     };
     uint64_t end = sizeof(*head);
     for (int i = 0; i < NI_SECTION_COUNT; i++) {
@@ -121,17 +126,17 @@ static bool sizes_fit(const ni_header_t *head) {
     return head->file_size - end >= CBM_NM_READABLE;
 }
 
-static bool lengths_fit(const ni_header_t *head, const ni_length_t *l) {
+static bool lengths_fit(const ni_length_t *l, uint32_t count, uint32_t names, uint64_t text) {
     if (l[0].first != 0 || l[0].text != 0) {
         return false;
     }
-    for (uint32_t i = 0; i < head->lengths; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         if (l[i].len == 0 || l[i].len > NI_MAX_NAME || l[i + 1].first <= l[i].first ||
             l[i + 1].text != l[i].text + (uint64_t)(l[i + 1].first - l[i].first) * l[i].len) {
             return false;
         }
     }
-    return l[head->lengths].first == head->names && l[head->lengths].text == head->span[NI_TEXT].size;
+    return l[count].first == names && l[count].text == text;
 }
 
 static bool texts_end(const ni_header_t *head, const char *base) {
@@ -155,17 +160,54 @@ static bool is_sound(const char *base, uint64_t size) {
     return size >= sizeof(*head) && head->magic == NI_MAGIC && head->version == NI_VERSION &&
            head->sections == NI_SECTION_COUNT && head->file_size == size && head->scopes > 0 && sizes_fit(head) &&
            ni_checksum(head, base) == head->checksum && texts_end(head, base) &&
-           lengths_fit(head, (const ni_length_t *)(base + head->span[NI_LENGTHS].offset));
+           lengths_fit((const ni_length_t *)(base + head->span[NI_LENGTHS].offset), head->lengths, head->names,
+                       head->span[NI_TEXT].size) &&
+           lengths_fit((const ni_length_t *)(base + head->span[NI_WORD_LENGTHS].offset), head->word_lengths, head->words,
+                       head->span[NI_WORD_TEXT].size) &&
+           head->words < UINT32_MAX - head->names;
 }
 
-enum { OPEN_TRIES = 10, OPEN_WAIT_MS = 10 };
+uint64_t ni_system_start(void) {
+    enum { UNIT = 10000000 }; /* seconds */
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return (((uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime) - GetTickCount64() * 10000) / UNIT;
+}
+
+/* After a power failure a file may have holes full of zeros. That is only possible if it was written before this start of
+ * the system, and not known to be on the disk. */
+static bool is_whole(const cbm_name_index_t *ix) {
+    enum { CLOCK_CHANGES = 120 };
+    uint64_t written = ix->head->settled, now = ni_system_start();
+    return written == NI_SETTLED || (written > now ? written - now : now - written) < CLOCK_CHANGES ||
+           cbm_name_index_verify(ix);
+}
+
+enum { OPEN_TRIES = 10, OPEN_WAIT_MS = 10, SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
+
+/* Has a writer moved the file aside just now? See move_aside_and_rename(). */
+static bool is_moved_aside(const wchar_t *path) {
+    WIN32_FIND_DATAW entry;
+    size_t size = wcslen(path) + 8;
+    wchar_t *name = malloc(size * sizeof(*name));
+    HANDLE find = INVALID_HANDLE_VALUE;
+    if (name) {
+        _snwprintf_s(name, size, _TRUNCATE, L"%s.old-*", path);
+        find = FindFirstFileW(name, &entry);
+    }
+    if (find != INVALID_HANDLE_VALUE) {
+        FindClose(find);
+    }
+    free(name);
+    return find != INVALID_HANDLE_VALUE;
+}
 
 static HANDLE open_shared(const wchar_t *path) {
     HANDLE file = INVALID_HANDLE_VALUE;
     for (int i = 0; i < OPEN_TRIES; i++) {
-        file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) {
+        file = CreateFileW(path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD error = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        if (error != ERROR_SHARING_VIOLATION && !(error == ERROR_FILE_NOT_FOUND && is_moved_aside(path))) {
             break; /* only a virus scanner or a backup keeps it for itself, and not for long */
         }
         Sleep(OPEN_WAIT_MS);
@@ -235,8 +277,10 @@ cbm_name_index_t *cbm_name_index_open(const char *path) {
     ix->project = ix->root + strlen(ix->root) + 1;
     ix->langs = SECTION(ix, base, NI_LANGS);
     ix->lengths = SECTION(ix, base, NI_LENGTHS);
+    ix->word_lengths = SECTION(ix, base, NI_WORD_LENGTHS);
     ix->letters = SECTION(ix, base, NI_LETTERS);
     ix->text = SECTION(ix, base, NI_TEXT);
+    ix->word_text = SECTION(ix, base, NI_WORD_TEXT);
     ix->groups = SECTION(ix, base, NI_GROUPS);
     ix->visible = SECTION(ix, base, NI_VISIBLE);
     ix->kinds = SECTION(ix, base, NI_KINDS);
@@ -248,9 +292,20 @@ cbm_name_index_t *cbm_name_index_open(const char *path) {
     ix->sym_meta = SECTION(ix, base, NI_SYM_META);
     ix->sym_order = SECTION(ix, base, NI_SYM_ORDER);
     ix->files = SECTION(ix, base, NI_FILES);
-    ix->file_syms = SECTION(ix, base, NI_FILE_SYMS);
     ix->paths = SECTION(ix, base, NI_PATHS);
     ix->path_bytes = ix->head->span[NI_PATHS].size;
+    ix->decls = SECTION(ix, base, NI_DECLS);
+    ix->by_scope = SECTION(ix, base, NI_BY_SCOPE);
+    ix->name_files = SECTION(ix, base, NI_NAME_FILES);
+    ix->postings = SECTION(ix, base, NI_POSTINGS);
+    ix->tokens = SECTION(ix, base, NI_TOKENS);
+    ix->lines = SECTION(ix, base, NI_LINES);
+    ix->local_names = SECTION(ix, base, NI_LOCAL_NAMES);
+    ix->links = SECTION(ix, base, NI_LINKS);
+    if (!is_whole(ix)) {
+        cbm_name_index_close(ix);
+        return NULL;
+    }
     return ix;
 }
 
@@ -267,6 +322,40 @@ size_t cbm_name_index_symbol_count(const cbm_name_index_t *ix) {
 
 size_t cbm_name_index_file_count(const cbm_name_index_t *ix) {
     return ix ? ix->head->files : 0;
+}
+
+/* ---- names ---- */
+
+static uint32_t find_text(const ni_length_t *lengths, uint32_t count, const char *all, const char *text, size_t len) {
+    uint32_t low = 0, high = count;
+    while (low < high) {
+        uint32_t mid = low + (high - low) / 2;
+        *(lengths[mid].len < len ? &low : &high) = lengths[mid].len < len ? mid + 1 : mid;
+    }
+    if (low == count || lengths[low].len != len) {
+        return NI_NO_ID;
+    }
+    const ni_length_t *l = &lengths[low];
+    const char *names = all + l->text;
+    low = 0;
+    for (high = l[1].first - l->first; low < high;) {
+        uint32_t mid = low + (high - low) / 2;
+        int order = ni_compare_folded(names + (uint64_t)mid * len, len, text, len);
+        if (!order) {
+            return l->first + mid;
+        }
+        *(order < 0 ? &low : &high) = order < 0 ? mid + 1 : mid;
+    }
+    return NI_NO_ID;
+}
+
+uint32_t ni_find_name(const cbm_name_index_t *ix, const char *text, size_t len) {
+    uint32_t name = find_text(ix->lengths, ix->head->lengths, ix->text, text, len);
+    if (name == NI_NO_ID) {
+        name = find_text(ix->word_lengths, ix->head->word_lengths, ix->word_text, text, len);
+        name += name == NI_NO_ID ? 0 : ix->head->names;
+    }
+    return name;
 }
 
 /* ---- files ---- */
@@ -346,6 +435,9 @@ static wchar_t *sibling_name(const wchar_t *path, const wchar_t *kind, unsigned 
 }
 
 static bool move_aside_and_rename(const wchar_t *temporary, const wchar_t *path) {
+    if (MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING)) { /* nobody has it mapped: no moment without it */
+        return true;
+    }
     wchar_t *aside = sibling_name(path, L"old", 0);
     bool moved = aside && MoveFileExW(path, aside, 0);
     bool done = MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING);
@@ -392,14 +484,15 @@ static wchar_t *full_path(const char *path) {
     return full;
 }
 
-/* Shared for reading: it gets its final name while it is still open here, and a reader may come at once. */
+/* Shared for reading: it gets its final name while it is still open here, and a reader may come at once. Not for
+ * deletion: another writer clears away what looks forgotten. */
 static HANDLE create_temporary(const wchar_t *target, wchar_t **name) {
     HANDLE file = INVALID_HANDLE_VALUE;
     for (unsigned i = 0; i < 16 && file == INVALID_HANDLE_VALUE; i++) {
         free(*name);
         *name = sibling_name(target, L"tmp", i);
-        file = *name ? CreateFileW(*name, GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL, CREATE_NEW,
-                                   FILE_ATTRIBUTE_NORMAL, NULL)
+        file = *name ? CreateFileW(*name, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL,
+                                   CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL)
                      : INVALID_HANDLE_VALUE;
         if (file == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_EXISTS) {
             break;
@@ -408,37 +501,166 @@ static HANDLE create_temporary(const wchar_t *target, wchar_t **name) {
     return file;
 }
 
-bool ni_publish(const char *path, const void *data, uint64_t size) {
-    wchar_t *target = full_path(path);
-    wchar_t *temporary = NULL;
-    HANDLE file = INVALID_HANDLE_VALUE;
-    bool written = false;
+static bool create_output(ni_output_t *out, const char *path) {
+    *out = (ni_output_t){.file = INVALID_HANDLE_VALUE, .target = full_path(path)};
+    if (out->target) {
+        delete_leftovers(out->target);
+        out->file = create_temporary(out->target, &out->temporary);
+    }
+    return out->file != INVALID_HANDLE_VALUE;
+}
+
+/* Gives the open file its final name. */
+static bool rename_output(ni_output_t *out) {
     bool renamed = false;
-    if (target) {
-        delete_leftovers(target);
-        file = create_temporary(target, &temporary);
-    }
-    if (file != INVALID_HANDLE_VALUE) {
-        /* On disk before it gets the name: after a power failure the old or the new index is there, never a hole. */
-        written = write_all(file, data, size) && FlushFileBuffers(file);
-        for (int i = 0; written && !renamed && i < RENAME_TRIES; i++) {
-            Sleep(i ? RENAME_WAIT_MS : 0);
-            renamed = rename_open_file(file, target);
-            if (!renamed && GetLastError() != ERROR_ACCESS_DENIED && GetLastError() != ERROR_SHARING_VIOLATION) {
-                break;
-            }
+    for (int i = 0; !renamed && i < RENAME_TRIES; i++) {
+        Sleep(i ? RENAME_WAIT_MS : 0);
+        renamed = rename_open_file(out->file, out->target);
+        if (!renamed && GetLastError() != ERROR_ACCESS_DENIED && GetLastError() != ERROR_SHARING_VIOLATION) {
+            break;
         }
-        CloseHandle(file);
     }
-    if (written && !renamed) {
-        renamed = move_aside_and_rename(temporary, target);
+    if (!renamed) {
+        CloseHandle(out->file);
+        out->file = INVALID_HANDLE_VALUE;
+        renamed = move_aside_and_rename(out->temporary, out->target);
     }
-    if (temporary && !renamed) {
-        DeleteFileW(temporary);
+    if (renamed) {
+        free(out->temporary);
+        out->temporary = NULL; /* nothing to delete */
     }
-    free(temporary);
-    free(target);
     return renamed;
+}
+
+/* ---- settling ---- */
+
+static volatile LONG unsettled; /* files that are being written to the disk, and old ones that are being closed */
+
+typedef struct {
+    char *view;
+    uint64_t size;
+    HANDLE file;
+    HANDLE replaced; /* the old version: it is deleted when the last handle is closed, and that takes a while */
+} settling_t;
+
+void cbm_name_index_settle(void) {
+    while (InterlockedCompareExchange(&unsettled, 0, 0)) {
+        Sleep(1);
+    }
+}
+
+static BOOL CALLBACK settle_at_exit(PINIT_ONCE once, PVOID param, PVOID *context) {
+    return atexit(cbm_name_index_settle) == 0;
+}
+
+/* Runs run(context) in the background. */
+static void run_later(void (*run)(void *context), void *context) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, settle_at_exit, NULL, NULL);
+    InterlockedIncrement(&unsettled);
+    if (!cbm_pool_start(run, context)) {
+        run(context);
+    }
+}
+
+static void settle(void *context) {
+    enum { STEP = 16 * 1024 * 1024 }; /* nobody can open the file while a step is written */
+    settling_t *s = context;
+    const uint64_t settled = NI_SETTLED;
+    OVERLAPPED at = {.Offset = offsetof(ni_header_t, settled)};
+    DWORD done;
+    bool flushed = true;
+    for (uint64_t from = 0; from < s->size && flushed; from += STEP) {
+        flushed = FlushViewOfFile(s->view + from, s->size - from < STEP ? s->size - from : STEP);
+    }
+    flushed = UnmapViewOfFile(s->view) && flushed;
+    if (s->file != INVALID_HANDLE_VALUE) {
+        if (flushed && FlushFileBuffers(s->file)) {
+            WriteFile(s->file, &settled, sizeof(settled), &done, &at);
+        }
+        CloseHandle(s->file);
+    }
+    if (s->replaced != INVALID_HANDLE_VALUE) {
+        CloseHandle(s->replaced);
+    }
+    free(s);
+    InterlockedDecrement(&unsettled);
+}
+
+static void close_index(void *index) {
+    cbm_name_index_close(index);
+    InterlockedDecrement(&unsettled);
+}
+
+void ni_close_later(cbm_name_index_t *ix) {
+    if (ix) {
+        run_later(close_index, ix);
+    }
+}
+
+/* ---- writing ---- */
+
+bool ni_output_open(ni_output_t *out, const char *path, uint64_t size) {
+    HANDLE mapping = create_output(out, path)
+                         ? CreateFileMappingW(out->file, NULL, PAGE_READWRITE, (DWORD)(size >> 32), (DWORD)size, NULL)
+                         : NULL;
+    if (mapping) {
+        out->base = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0);
+        CloseHandle(mapping);
+    }
+    out->size = size;
+    return out->base != NULL;
+}
+
+bool ni_output_publish(ni_output_t *out) {
+    settling_t *s = malloc(sizeof(*s));
+    if (!s || !out->base) {
+        free(s);
+        return false;
+    }
+    *s = (settling_t){out->base, out->size, INVALID_HANDLE_VALUE,
+                      CreateFileW(out->target, FILE_READ_ATTRIBUTES, SHARE_ALL, NULL, OPEN_EXISTING, 0, NULL)};
+    bool renamed = rename_output(out);
+    if (out->file != INVALID_HANDLE_VALUE) {
+        CloseHandle(out->file);
+        out->file = INVALID_HANDLE_VALUE;
+    }
+    if (renamed) {
+        /* Opened again without the right to delete: programs that do not share that could not read the file. */
+        s->file = CreateFileW(out->target, GENERIC_WRITE, SHARE_ALL, NULL, OPEN_EXISTING, 0, NULL);
+        out->base = NULL;
+        run_later(settle, s);
+    } else {
+        if (s->replaced != INVALID_HANDLE_VALUE) {
+            CloseHandle(s->replaced);
+        }
+        free(s);
+    }
+    return renamed;
+}
+
+void ni_output_drop(ni_output_t *out) {
+    if (out->base) {
+        UnmapViewOfFile(out->base);
+    }
+    if (out->file && out->file != INVALID_HANDLE_VALUE) {
+        CloseHandle(out->file);
+    }
+    if (out->temporary) {
+        DeleteFileW(out->temporary);
+    }
+    free(out->temporary);
+    free(out->target);
+    *out = (ni_output_t){.file = INVALID_HANDLE_VALUE};
+}
+
+bool ni_publish(const char *path, const void *data, uint64_t size) {
+    ni_output_t out;
+    /* On disk before it gets the name: after a power failure the old or the new file is there, never a hole. */
+    bool done = create_output(&out, path) && write_all(out.file, data, size) && FlushFileBuffers(out.file) &&
+                rename_output(&out);
+    ni_output_drop(&out);
+    return done;
 }
 
 bool cbm_name_index_delete(const char *path) {

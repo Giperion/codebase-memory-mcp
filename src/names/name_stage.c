@@ -2,9 +2,10 @@
 
 #include "foundation/compat_fs.h"
 #include "foundation/log.h"
+#include "foundation/mem.h"
 #include "foundation/platform.h"
 #include "foundation/win_utf8.h"
-#include "names/name_index.h"
+#include "names/name_internal.h"
 #include "names/name_source.h"
 #include "names/pool.h"
 
@@ -27,6 +28,7 @@ typedef struct {
     size_t path_cap;
     cbm_source_t source;
     cbm_sym_sink_t sink;
+    cbm_token_sink_t tokens;
 } scan_t;
 
 /* The files to scan. The listing adds them folder by folder, and the rest at its end. */
@@ -44,6 +46,9 @@ typedef struct {
     cbm_file_list_t list;
     queue_t queue;
     cbm_name_index_t *old;
+    HANDLE old_checked; /* set when the check of its contents is done; NULL if there is none */
+    bool old_damaged;
+    bool replaced; /* there is a new index */
     cbm_name_builder_t *builder;
     wchar_t *root; /* extended form, with a slash at the end */
     HANDLE volume; /* the open root folder */
@@ -154,7 +159,7 @@ static bool scan_file(stage_t *s, int shard, scan_t *scan, const cbm_listed_file
     const cbm_lang_module_t *lang = cbm_source_lang(file->path, &scan->source);
     static const cbm_lang_module_t unknown = {.name = "", .scope_separator = "::"};
     if (!lang) {
-        cbm_name_builder_add(s->builder, shard, file, &unknown, NULL, 0); /* so that it counts as seen */
+        cbm_name_builder_add(s->builder, shard, file, &unknown, NULL, 0, NULL); /* so that it counts as seen */
         return true;
     }
     if (!set_path(scan, file->path)) {
@@ -165,14 +170,15 @@ static bool scan_file(stage_t *s, int shard, scan_t *scan, const cbm_listed_file
     scan->file = *file;
     atomic_store(&scan->started_ms, cbm_now_ms());
     atomic_store(&scan->state, scanning);
-    bool sound = cbm_source_scan(lang, scan->path, &scan->source, &scan->sink);
+    bool sound = cbm_source_scan_tokens(lang, scan->path, &scan->source, &scan->sink, &scan->tokens);
     if (!atomic_compare_exchange_strong(&scan->state, &scanning, scanning - SCANNING + IDLE)) {
         return false;
     }
     if (!sound) {
         keep_old(s, shard, file, "crashed the scanner");
-    } else if (scan->sink.failed ||
-               !cbm_name_builder_add(s->builder, shard, file, lang, scan->sink.items, scan->sink.count)) {
+    } else if (scan->sink.failed || scan->tokens.failed ||
+               !cbm_name_builder_add(s->builder, shard, file, lang, scan->sink.items, scan->sink.count,
+                                     lang->tokenize ? &scan->tokens : NULL)) {
         atomic_store(&s->stop, true);
     }
     return true;
@@ -222,6 +228,7 @@ static void free_scan(scan_t *scan) {
     }
     cbm_source_free(&scan->source);
     cbm_sym_sink_free(&scan->sink);
+    cbm_token_sink_free(&scan->tokens);
     free(scan->path);
     free(scan);
 }
@@ -407,16 +414,30 @@ static int elapsed(uint64_t *since) {
 
 enum { SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
 
-static bool prepare(stage_t *s, int workers) {
+/* The check takes as long as the listing, and beside it costs nothing. What is taken from the old index until then only
+ * decides which files are not scanned. */
+static void check_old(void *context) {
+    stage_t *s = context;
+    s->old_damaged = !cbm_name_index_verify(s->old);
+    SetEvent(s->old_checked);
+}
+
+static bool is_old_damaged(stage_t *s) {
+    if (s->old_checked) {
+        WaitForSingleObject(s->old_checked, INFINITE);
+    }
+    return s->old_damaged;
+}
+
+static bool prepare(stage_t *s, int workers, bool reuse) {
     const cbm_name_stage_opts_t *opts = s->opts;
     InitializeSRWLock(&s->lock);
     InitializeSRWLock(&s->queue.lock);
     InitializeConditionVariable(&s->queue.filled);
-    s->old = opts->reuse ? cbm_name_index_open(opts->index_path) : NULL;
-    if (s->old && !cbm_name_index_verify(s->old)) {
-        cbm_log_warn("names.old_index_damaged", "path", opts->index_path, "action", "scan everything");
-        cbm_name_index_close(s->old);
-        s->old = NULL;
+    s->old = reuse ? cbm_name_index_open(opts->index_path) : NULL;
+    s->old_checked = s->old ? CreateEventW(NULL, TRUE, FALSE, NULL) : NULL;
+    if (s->old_checked && !cbm_pool_start(check_old, s)) {
+        check_old(s);
     }
     s->root = extended_root(opts->root);
     s->volume = s->root ? CreateFileW(s->root, FILE_LIST_DIRECTORY, SHARE_ALL, NULL, OPEN_EXISTING,
@@ -424,15 +445,15 @@ static bool prepare(stage_t *s, int workers) {
                         : INVALID_HANDLE_VALUE;
     s->builder = cbm_name_builder_new(workers, opts->root);
     s->done = CreateEventW(NULL, TRUE, FALSE, NULL);
-    return s->root && s->builder && s->done;
+    return s->root && s->builder && s->done && (!s->old || s->old_checked);
 }
 
-static const char *run(stage_t *s) {
+static const char *run(stage_t *s, bool reuse) {
     const cbm_name_stage_opts_t *opts = s->opts;
     cbm_name_report_t *r = s->report;
     uint64_t clock = cbm_now_ms();
     int workers = worker_count(s);
-    if (!prepare(s, workers)) {
+    if (!prepare(s, workers, reuse)) {
         return "out of memory";
     }
     int started = start_workers(s, workers);
@@ -456,6 +477,9 @@ static const char *run(stage_t *s) {
         r->cancelled = true;
         return "cancelled";
     }
+    if (is_old_damaged(s)) {
+        return "the old index is damaged";
+    }
     if (atomic_load(&s->stop) || !cbm_name_builder_set_project(s->builder, s->list.project_dir)) {
         return "out of memory";
     }
@@ -465,6 +489,7 @@ static const char *run(stage_t *s) {
     if (!cbm_name_builder_finish(s->builder, opts->index_path)) {
         return "the index file could not be written";
     }
+    s->replaced = true;
     r->write_ms = elapsed(&clock);
     return NULL;
 }
@@ -486,28 +511,41 @@ static int compare_failures(const void *left, const void *right) {
     return strcmp(((const cbm_name_failure_t *)left)->path, ((const cbm_name_failure_t *)right)->path);
 }
 
-bool cbm_name_stage_run(const cbm_name_stage_opts_t *opts, cbm_name_report_t *report) {
-    *report = (cbm_name_report_t){0};
+/* `*damaged`: the old index cannot be used, and nothing has been done. */
+static const char *run_once(const cbm_name_stage_opts_t *opts, cbm_name_report_t *report, bool reuse, bool *damaged) {
     stage_t *s = calloc(1, sizeof(*s));
     if (!s) {
-        report->error = "out of memory";
-        return false;
+        return "out of memory";
     }
     s->opts = opts;
     s->report = report;
-    report->error = run(s);
+    const char *error = run(s, reuse);
+    *damaged = is_old_damaged(s);
     cbm_name_builder_free(s->builder);
-    cbm_name_index_close(s->old);
+    (s->replaced ? ni_close_later : cbm_name_index_close)(s->old);
     cbm_file_list_free(&s->list);
     free(s->queue.files);
     free(s->root);
-    if (s->done) {
-        CloseHandle(s->done);
-    }
-    if (s->volume != INVALID_HANDLE_VALUE) {
-        CloseHandle(s->volume);
+    HANDLE const handles[] = {s->done, s->old_checked, s->volume};
+    for (int i = 0; i < 3; i++) {
+        if (handles[i] && handles[i] != INVALID_HANDLE_VALUE) {
+            CloseHandle(handles[i]);
+        }
     }
     free(s);
+    cbm_mem_collect(); /* gigabytes, and the next run may be far */
+    return error;
+}
+
+bool cbm_name_stage_run(const cbm_name_stage_opts_t *opts, cbm_name_report_t *report) {
+    *report = (cbm_name_report_t){0};
+    bool damaged = false;
+    report->error = run_once(opts, report, opts->reuse, &damaged);
+    if (damaged) {
+        cbm_log_warn("names.old_index_damaged", "path", opts->index_path, "action", "scan everything");
+        cbm_name_report_free(report);
+        report->error = run_once(opts, report, false, &damaged);
+    }
     if (report->failure_count) {
         qsort(report->failures, report->failure_count, sizeof(*report->failures), compare_failures);
     }

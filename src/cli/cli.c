@@ -317,6 +317,8 @@ typedef struct {
 static const config_key_def_t CONFIG_KEYS[] = {
     {CBM_CONFIG_AUTO_INDEX, "false", "Enable auto-indexing on MCP session start"},
     {CBM_CONFIG_AUTO_INDEX_LIMIT, "50000", "Max files for auto-indexing new projects"},
+    {CBM_CONFIG_AUTO_UPDATE, "true",
+     "Bring the index of C and C++ up to date before a question is answered"},
     {CBM_CONFIG_AUTO_WATCH, "false",
      "Watch session projects in a background thread and re-index on git changes"},
     {CBM_CONFIG_WATCH_NON_GIT, "false",

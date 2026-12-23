@@ -529,28 +529,76 @@ int cbm_pkgmap_scan_repo(const char *repo_path, cbm_pkg_entries_t *entries, char
     return parsed;
 }
 
-/* Whether the run indexes a Rust file. The answer is the whole discovery's
- * (ctx->indexed_files), so a pass handed only the changed files builds the same
- * map as a full build. */
-static void pkgmap_note_rust_file(const char *key, void *value, void *userdata) {
-    (void)value;
-    bool *found = userdata;
-    *found = *found || (key && ends_with(key, ".rs"));
+typedef struct {
+    const char *repo_path;
+    cbm_pkg_entries_t *entries;
+    CBMHashTable *seen; /* folders above Rust files; keys are owned */
+    int parsed;
+} pkgmap_search_t;
+
+static void pkgmap_look_in(pkgmap_search_t *search, const char *rel_dir) {
+    char rel_path[PKGMAP_PATH_BUF];
+    char abs_path[PKGMAP_PATH_BUF];
+    int rel_len =
+        snprintf(rel_path, sizeof(rel_path), "%s%sCargo.toml", rel_dir, rel_dir[0] ? "/" : "");
+    int abs_len = snprintf(abs_path, sizeof(abs_path), "%s/%s", search->repo_path, rel_path);
+    if (rel_len >= PKGMAP_PATH_BUF || abs_len >= PKGMAP_PATH_BUF || !cbm_file_exists(abs_path)) {
+        return;
+    }
+    int source_len = 0;
+    char *source = pkgmap_read_file(abs_path, &source_len);
+    if (source &&
+        cbm_pkgmap_try_parse("Cargo.toml", rel_path, source, source_len, search->entries)) {
+        search->parsed++;
+    }
+    cbm_free(CBM_MEM_CLASS_EXTRACT, source);
 }
 
-/* The package map of the run's repository. Only Rust names packages through a
- * manifest, so a repository without a Rust file is not walked for one. */
-CBMHashTable *cbm_pkgmap_build_from_repo(const cbm_pipeline_ctx_t *ctx) {
-    if (ctx->indexed_files) {
-        bool has_rust = false;
-        cbm_ht_foreach(ctx->indexed_files, pkgmap_note_rust_file, &has_rust);
-        if (!has_rust) {
-            return NULL;
-        }
+/* The manifests of a Rust file stand in the folders above it. */
+static void pkgmap_look_above(const char *key, void *value, void *userdata) {
+    (void)value;
+    pkgmap_search_t *search = userdata;
+    char dir[PKGMAP_PATH_BUF];
+    if (!key || !ends_with(key, ".rs") || strlen(key) >= sizeof(dir)) {
+        return;
     }
+    snprintf(dir, sizeof(dir), "%s", key);
+    for (char *slash = NULL; dir[0];) {
+        slash = strrchr(dir, '/');
+        *(slash ? slash : dir) = '\0';
+        if (cbm_ht_has(search->seen, dir)) {
+            break; /* and so are those above */
+        }
+        cbm_ht_set(search->seen, strdup(dir), search);
+        pkgmap_look_in(search, dir);
+    }
+}
+
+static void pkgmap_free_key(const char *key, void *value, void *userdata) {
+    (void)value;
+    (void)userdata;
+    free((void *)key);
+}
+
+/* The package map of the run's repository. Only Rust names packages through a manifest. The Rust
+ * files are those of the whole discovery (ctx->indexed_files), so a pass handed only the changed
+ * files builds the same map as a full build. Looking above them instead of walking the repository
+ * saves 12 of 29 seconds in Unreal Engine. */
+CBMHashTable *cbm_pkgmap_build_from_repo(const cbm_pipeline_ctx_t *ctx) {
     cbm_pkg_entries_t entries;
     cbm_pkg_entries_init(&entries);
-    (void)cbm_pkgmap_scan_repo(ctx->repo_path, &entries, ctx->excluded_dirs, ctx->excluded_count);
+    if (ctx->indexed_files) {
+        pkgmap_search_t search = {.repo_path = ctx->repo_path,
+                                  .entries = &entries,
+                                  .seen = cbm_ht_create(PKGMAP_HT_INIT)};
+        cbm_ht_foreach(ctx->indexed_files, pkgmap_look_above, &search);
+        cbm_ht_foreach(search.seen, pkgmap_free_key, NULL);
+        cbm_ht_free(search.seen);
+        cbm_log_info("pkgmap.manifests", "count", pkgmap_itoa(search.parsed));
+    } else {
+        (void)cbm_pkgmap_scan_repo(ctx->repo_path, &entries, ctx->excluded_dirs,
+                                   ctx->excluded_count);
+    }
     CBMHashTable *map = cbm_pkgmap_build(&entries, SKIP_ONE, ctx->project_name);
     cbm_pkg_entries_free(&entries);
     return map;

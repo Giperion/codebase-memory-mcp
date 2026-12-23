@@ -1,5 +1,6 @@
 /* What the C/C++ scanner knows by name: keywords, and macros that declare something. */
 #include "lang/cpp_internal.h"
+#include "lang/cpp_tokens.h"
 
 #include <string.h>
 #include <windows.h>
@@ -568,6 +569,57 @@ const cpp_macro_t *cpp_macro_find(const char *text, uint32_t len, int *rows) {
     return NULL;
 }
 
+/* ---- keywords as tokens ---- */
+
+typedef struct {
+    const char *text;
+    uint16_t token;
+    bool cpp_only;
+} token_word_t;
+
+static const token_word_t token_words[] = {
+    {"void", K_VOID, false}, {"bool", K_BOOL, false}, {"char", K_CHAR, false}, {"short", K_SHORT, false},
+    {"int", K_INT, false}, {"long", K_LONG, false}, {"float", K_FLOAT, false}, {"double", K_DOUBLE, false},
+    {"signed", K_SIGNED, false}, {"unsigned", K_UNSIGNED, false}, {"wchar_t", K_WCHAR, false},
+    {"__int64", K_LONG, false}, {"char8_t", K_CHAR8, true}, {"char16_t", K_CHAR16, true},
+    {"char32_t", K_CHAR32, true}, {"auto", K_AUTO, false}, {"decltype", K_DECLTYPE, true}, {"const", K_CONST, false},
+    {"volatile", K_VOLATILE, false}, {"mutable", K_MUTABLE, true}, {"static", K_STATIC, false},
+    {"extern", K_EXTERN, false}, {"inline", K_INLINE, false}, {"constexpr", K_CONSTEXPR, true},
+    {"constinit", K_CONSTINIT, true}, {"consteval", K_CONSTEVAL, true}, {"thread_local", K_THREAD_LOCAL, true},
+    {"register", K_REGISTER, false}, {"virtual", K_VIRTUAL, true}, {"explicit", K_EXPLICIT, true},
+    {"friend", K_FRIEND, true}, {"typedef", K_TYPEDEF, false}, {"using", K_USING, true},
+    {"namespace", K_NAMESPACE, true}, {"template", K_TEMPLATE, true}, {"typename", K_TYPENAME, true},
+    {"class", K_CLASS, true}, {"struct", K_STRUCT, false}, {"union", K_UNION, false}, {"enum", K_ENUM, false},
+    {"operator", K_OPERATOR, true}, {"public", K_PUBLIC, true}, {"private", K_PRIVATE, true},
+    {"protected", K_PROTECTED, true}, {"override", K_OVERRIDE, true}, {"final", K_FINAL, true},
+    {"requires", K_REQUIRES, true}, {"concept", K_CONCEPT, true}, {"this", K_THIS, true},
+    {"nullptr", K_NULLPTR, true}, {"true", K_TRUE, true}, {"false", K_FALSE, true}, {"new", K_NEW, true},
+    {"delete", K_DELETE, true}, {"return", K_RETURN, false}, {"if", K_IF, false}, {"else", K_ELSE, false},
+    {"for", K_FOR, false}, {"while", K_WHILE, false}, {"do", K_DO, false}, {"switch", K_SWITCH, false},
+    {"case", K_CASE, false}, {"default", K_DEFAULT, false}, {"break", K_BREAK, false},
+    {"continue", K_CONTINUE, false}, {"goto", K_GOTO, false}, {"try", K_TRY, true}, {"catch", K_CATCH, true},
+    {"throw", K_THROW, true}, {"sizeof", K_SIZEOF, false}, {"alignof", K_ALIGNOF, true}, {"alignas", K_ALIGNAS, true},
+    {"noexcept", K_NOEXCEPT, true}, {"static_assert", K_STATIC_ASSERT, true}, {"dynamic_cast", K_DYNAMIC_CAST, true},
+    {"static_cast", K_STATIC_CAST, true}, {"reinterpret_cast", K_REINTERPRET_CAST, true},
+    {"const_cast", K_CONST_CAST, true}, {"typeid", K_TYPEID, true}, {"co_await", K_CO_AWAIT, true},
+    {"co_return", K_CO_RETURN, true}, {"co_yield", K_CO_YIELD, true}, {"__forceinline", K_FORCEINLINE, false},
+    {"FORCEINLINE", K_FORCEINLINE, false}, {"FORCENOINLINE", K_FORCEINLINE, false},
+    {"UE_FORCEINLINE_HINT", K_FORCEINLINE, false}, {"FORCEINLINE_DEBUGGABLE", K_FORCEINLINE, false}};
+
+cpp_token_slot_t cpp_token_slots[CPP_TOKEN_SLOTS];
+
+static void build_token_table(void) {
+    for (size_t i = 0; i < sizeof token_words / sizeof token_words[0]; i++) {
+        const token_word_t *word = &token_words[i];
+        uint64_t hash = cbm_name_hash(word->text, strlen(word->text), false);
+        uint32_t slot = cpp_token_slot(hash);
+        while (cpp_token_slots[slot].hash) {
+            slot = (slot + 1) % CPP_TOKEN_SLOTS;
+        }
+        cpp_token_slots[slot] = (cpp_token_slot_t){hash, word->token, word->cpp_only};
+    }
+}
+
 /* ---- set-up ---- */
 
 static BOOL CALLBACK build_tables(PINIT_ONCE once, PVOID param, PVOID *context) {
@@ -598,6 +650,7 @@ static BOOL CALLBACK build_tables(PINIT_ONCE once, PVOID param, PVOID *context) 
         }
         macro_slots[i] = (uint16_t)m;
     }
+    build_token_table();
     return TRUE;
 }
 

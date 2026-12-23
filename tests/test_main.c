@@ -356,6 +356,10 @@ int main(int argc, char **argv) {
         (void)SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     }
 
+    /* Many tests judge the old graph of C and C++, which the program does not build any more, and the
+     * tools on top of it. They run as long as that code exists; test_code_tools.c turns it off and
+     * tests what took its place. */
+    (void)cbm_setenv("CBM_OLD_C_GRAPH", "1", 1);
     th_clear_git_repo_env();
     if (!isolate_home()) {
         (void)fprintf(stderr, "cannot create a private home directory for the tests\n");

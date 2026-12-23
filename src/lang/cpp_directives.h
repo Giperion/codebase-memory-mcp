@@ -392,6 +392,7 @@ static void read_define(scanner_t *s, const char *p, const char *end) {
         sym->parent = -1; /* macros have no scope */
         sym->flags &= (uint16_t)~CBM_SYMF_NON_PUBLIC;
         sym->end_line = line_at(s, offset_of(s, end));
+        sym->end_offset = offset_of(s, end);
     }
 }
 

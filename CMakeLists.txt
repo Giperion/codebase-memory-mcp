@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(codebase_memory C CXX)
 
 set(CMAKE_C_STANDARD 11)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 if(NOT WIN32)
   message(FATAL_ERROR "Only Windows is supported.")
@@ -34,7 +34,7 @@ set_source_files_properties(vendored/sqlite3/sqlite3.c PROPERTIES COMPILE_DEFINI
 
 # --- our code ----------------------------------------------------------------
 file(GLOB CORE CONFIGURE_DEPENDS src/cli/*.c src/discover/*.c src/foundation/*.c src/git/*.c src/graph_buffer/*.c
-  src/lang/*.c src/mcp/*.c src/names/*.c src/pipeline/*.c src/store/*.c src/watcher/*.c ${X}/*.c)
+  src/lang/*.c src/mcp/*.c src/names/*.c src/pipeline/*.c src/refs/*.c src/refs/*.cpp src/store/*.c src/watcher/*.c ${X}/*.c)
 list(FILTER CORE EXCLUDE REGEX "/(ts_runtime|grammar_[a-z_]+)\\.c$")
 list(APPEND CORE ${X}/preprocessor.cpp)
 
@@ -64,9 +64,14 @@ target_compile_options(tests PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-si
 target_link_options(tests PRIVATE LINKER:/STACK:8388608)
 add_dependencies(tests codebase-memory-mcp) # test_exe.c runs it
 
-# --- reference symbols from clangd, to judge the scanners: "cmake --build --preset release --target oracle" ------
-file(GLOB ORACLE CONFIGURE_DEPENDS tests/oracle/*.cpp)
-add_executable(oracle EXCLUDE_FROM_ALL ${ORACLE} vendored/yyjson/yyjson.c vendored/sqlite3/sqlite3.c)
-target_include_directories(oracle PRIVATE vendored)
-target_link_libraries(oracle PRIVATE psapi)
+# --- the oracle: symbols from clangd and calls from libclang, to judge our scanner and resolver -------------------
+# "cmake --build --preset release --target oracle", see tests/oracle/main.cpp.
+file(GLOB ORACLE CONFIGURE_DEPENDS tests/oracle/*.cpp tests/oracle/calls/*.cpp)
+file(GLOB ORACLE_LANG CONFIGURE_DEPENDS src/lang/*.c)
+add_executable(oracle EXCLUDE_FROM_ALL ${ORACLE} ${ORACLE_LANG} vendored/yyjson/yyjson.c vendored/sqlite3/sqlite3.c)
+target_include_directories(oracle PRIVATE src vendored)
+get_filename_component(LLVM_BIN ${CMAKE_CXX_COMPILER} DIRECTORY)
+target_link_libraries(oracle PRIVATE psapi delayimp ${LLVM_BIN}/../lib/libclang.lib)
+# libclang.dll is not copied: it is loaded from the folder of clang.exe at the first call. Syntax trees are deep.
+target_link_options(oracle PRIVATE LINKER:/DELAYLOAD:libclang.dll LINKER:/STACK:268435456)
 set_source_files_properties(${ORACLE} PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")

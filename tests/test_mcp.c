@@ -920,7 +920,7 @@ TEST(mcp_initialize_response) {
     ASSERT_NULL(strstr(json, "\"resources\""));
     ASSERT_NOT_NULL(strstr(json, "\"instructions\":"));
     ASSERT_NOT_NULL(strstr(json, "search_graph"));
-    ASSERT_NOT_NULL(strstr(json, "refresh automatically"));
+    ASSERT_NOT_NULL(strstr(json, "as new as the files on disk"));
     ASSERT_NOT_NULL(strstr(json, "2025-11-25"));
     free(json);
 
@@ -946,9 +946,9 @@ TEST(mcp_initialize_response) {
 
 TEST(mcp_tools_list) {
     static const char *const expected[] = {
-        "index_repository", "find_symbol",          "search_graph",  "trace_path",
-        "get_code_snippet", "get_file_outline",     "list_projects", "delete_project",
-        "index_status",     "check_index_coverage",
+        "index_repository",     "find_symbol",      "find_references", "search_graph",
+        "trace_path",           "get_code_snippet", "get_file_outline", "list_projects",
+        "delete_project",       "index_status",     "check_index_coverage",
     };
     const size_t expected_count = sizeof(expected) / sizeof(expected[0]);
     char *json = cbm_mcp_tools_list();
@@ -1026,7 +1026,7 @@ TEST(mcp_tools_list_latest_metadata) {
      * family (for example DEFINES or CONTAINS_FILE). Keep the public contract
      * aligned with the store query. */
     ASSERT_NOT_NULL(strstr(json, "To find a name use find_symbol"));
-    ASSERT_NOT_NULL(strstr(json, "Rows keep qn/file/lines and in/out over CALLS"));
+    ASSERT_NOT_NULL(strstr(json, "in/out counts (CALLS/"));
     ASSERT_NOT_NULL(strstr(json, "USAGE"));
     ASSERT_NOT_NULL(strstr(json, "CALL_REFERENCE"));
     ASSERT_NOT_NULL(strstr(json, "INHERITS"));
@@ -1099,8 +1099,8 @@ TEST(mcp_metadata_byte_budget) {
 
     char *json = cbm_mcp_tools_list();
     ASSERT_NOT_NULL(json);
-    /* The reviewed budget of the ten tools. */
-    ASSERT_LT((int)strlen(json), 12 * 1024);
+    /* The reviewed budget of the eleven tools; 12 KiB before find_references came. */
+    ASSERT_LT((int)strlen(json), 13 * 1024);
 
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
@@ -1122,8 +1122,8 @@ TEST(mcp_metadata_byte_budget) {
 }
 
 static bool mcp_tool_loads_upfront(const char *name) {
-    return strcmp(name, "find_symbol") == 0 || strcmp(name, "search_graph") == 0 ||
-           strcmp(name, "trace_path") == 0 || strcmp(name, "get_code_snippet") == 0;
+    return strcmp(name, "find_symbol") == 0 || strcmp(name, "find_references") == 0 ||
+           strcmp(name, "get_code_snippet") == 0;
 }
 
 TEST(mcp_tools_list_loads_structural_path_upfront) {
@@ -1157,7 +1157,7 @@ TEST(mcp_tools_list_loads_structural_path_upfront) {
             ASSERT_NULL(meta);
         }
     }
-    ASSERT_EQ(upfront, 4);
+    ASSERT_EQ(upfront, 3);
     yyjson_doc_free(doc);
     free(resp);
     cbm_mcp_server_free(srv);
@@ -1176,7 +1176,7 @@ TEST(mcp_server_instructions_name_structural_questions) {
         yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "instructions"));
     ASSERT_NOT_NULL(instructions);
     ASSERT_LTE((int)strlen(instructions), 4096);
-    ASSERT_NOT_NULL(strstr(instructions, "code knowledge graph"));
+    ASSERT_NOT_NULL(strstr(instructions, "code index of the repository"));
     ASSERT_NOT_NULL(strstr(instructions, "who calls a function"));
     ASSERT_NOT_NULL(strstr(instructions, "call chains"));
     ASSERT_NOT_NULL(strstr(instructions, "(C, C++, C#, Rust)"));
@@ -1200,6 +1200,7 @@ TEST(mcp_tools_have_behavior_annotations) {
          * left in place, never rebuilt. So the read-only annotations are
          * honest and plan-mode clients can expose these tools (#2118). */
         {"find_symbol", true, false, true, false},
+        {"find_references", true, false, true, false},
         {"search_graph", true, false, true, false},
         {"trace_path", true, false, true, false},
         {"get_code_snippet", true, false, true, false},
@@ -4798,7 +4799,8 @@ TEST(tool_list_projects_tree_uses_one_stable_header_and_keeps_json_direct) {
 
     bool tree_shape =
         tree && strstr(tree, "projects_refs:") &&
-        strstr(tree, "projects: 12  (cols: name root_path branch nodes edges size_bytes)") &&
+        strstr(tree, "projects: 12  (cols: name root_path branch nodes edges size_bytes "
+                     "c_cpp_symbols)") &&
         strstr(tree, "lean-project-00") && strstr(tree, "lean-project-11") &&
         strstr(tree, "total: 12") && strstr(tree, "returned: 12") &&
         strstr(tree, "has_more: false") && !strstr(tree, "\"name\":");
@@ -13897,7 +13899,7 @@ TEST(bm25_searches_legacy_four_column_fts_without_error_issue518) {
 }
 
 /* #2144: the tool schema advertises both flags and the description explains
- * the deadline problem and the polling pattern. */
+ * what the call waits for and the polling pattern. */
 TEST(index_repository_schema_documents_async_polling_issue2144) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -13907,7 +13909,7 @@ TEST(index_repository_schema_documents_async_polling_issue2144) {
     ASSERT_NOT_NULL(resp);
     ASSERT_NOT_NULL(strstr(resp, "\"async\":{\"type\":\"boolean\""));
     ASSERT_NOT_NULL(strstr(resp, "\"status\":{\"type\":\"boolean\""));
-    ASSERT_NOT_NULL(strstr(resp, "per-call deadline"));
+    ASSERT_NOT_NULL(strstr(resp, "Returns when C and C++ are ready"));
     ASSERT_NOT_NULL(strstr(resp, "poll with status:true"));
     free(resp);
     PASS();

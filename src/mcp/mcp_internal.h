@@ -1,6 +1,7 @@
 #ifndef CBM_MCP_INTERNAL_H
 #define CBM_MCP_INTERNAL_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 
 #include "mcp/mcp.h"
@@ -11,6 +12,18 @@ enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
 
 /* Serializes a tool payload; strings that are no UTF-8 are encoded. free() the result. */
 char *cbm_mcp_doc_to_str(yyjson_mut_doc *doc);
+
+/* A copy in which every byte that is no UTF-8 became U+FFFD. free() it. */
+char *cbm_mcp_utf8_lossy(const char *text);
+
+/* True for a tool result with isError; its text, free() it. */
+bool cbm_mcp_result_is_error(const char *result);
+char *cbm_mcp_result_text(const char *result);
+
+/* Lists the files of an indexed project and scans the new and changed ones: the first stage of
+ * index_repository with the options of the last run. In a worker process where index_repository has
+ * one. Returns a tool result. */
+char *cbm_mcp_run_names_stage(const char *project, const atomic_int *cancel_requested);
 
 /* Map an internal resolver strategy (as recorded on a CALLS edge by
  * pass_calls.c) to the CLOSED public class published by trace_path's

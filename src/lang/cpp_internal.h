@@ -3,6 +3,7 @@
 #define CBM_CPP_INTERNAL_H
 
 #include "lang/lang.h"
+#include "lang/name_hash.h"
 
 typedef enum {
     KW_NONE = 0,
@@ -87,6 +88,18 @@ bool cpp_macro_is_mixed_case(const char *text, uint32_t len);
 /* 0 where a code generator reads the source instead of a compiler: "#if !CPP" */
 extern const char cpp_compiled_macro[];
 
+/* Keywords by the hash of their text, open addressing; hash 0 = empty. */
+enum { CPP_TOKEN_SLOTS = 512 };
+typedef struct {
+    uint64_t hash;
+    uint16_t token; /* see cpp_tokens.h */
+    bool cpp_only;  /* an ordinary name in a .c file */
+} cpp_token_slot_t;
+extern cpp_token_slot_t cpp_token_slots[CPP_TOKEN_SLOTS];
+static inline uint32_t cpp_token_slot(uint64_t hash) {
+    return (uint32_t)(hash >> 40) % CPP_TOKEN_SLOTS;
+}
+
 /* Builds the lookup tables once; safe from any thread. */
 void cpp_tables_init(void);
 
@@ -94,5 +107,11 @@ void cpp_tables_init(void);
  * Returns false when braces or parentheses did not balance. */
 bool cpp_scan_sse2(const char *path, const char *source, size_t len, cbm_sym_sink_t *sink, bool recover);
 bool cpp_scan_avx2(const char *path, const char *source, size_t len, cbm_sym_sink_t *sink, bool recover);
+
+/* The tokens of a source without its symbols, see cbm_lang_module_t.tokenize. */
+void cpp_tokenize_sse2(const char *source, size_t len, bool plain_c, cbm_token_sink_t *out);
+void cpp_tokenize_avx2(const char *source, size_t len, bool plain_c, cbm_token_sink_t *out);
+/* Fills places and links from the tokens. */
+void cpp_place_symbols(const cbm_sym_sink_t *symbols, cbm_token_sink_t *out);
 
 #endif

@@ -1153,9 +1153,22 @@ static void parse_enumerator(scanner_t *s) {
     }
 }
 
+/* First character of the declaration, with its template header; annotations are not part of it. */
+static uint32_t declaration_start(const scanner_t *s) {
+    const token_t *t = token(s, 0);
+    if (s->st.template_pos) {
+        return s->st.template_pos;
+    }
+    if (t->kind == T_TYPE) {
+        return t->pos < s->sink->count ? s->sink->items[t->pos].decl_offset : 0;
+    }
+    return t->pos;
+}
+
 /* Reports what the tokens declare and starts afresh. `end` is the position of the last character. */
 static void finish_declaration(scanner_t *s, end_t how, uint32_t end) {
     uint32_t first = s->sink->count;
+    uint32_t start = declaration_start(s);
     if (s->st.count) {
         if (in_enum(s)) {
             parse_enumerator(s);
@@ -1167,6 +1180,8 @@ static void finish_declaration(scanner_t *s, end_t how, uint32_t end) {
         uint32_t line = line_at(s, end);
         for (uint32_t i = first; i < s->sink->count; i++) {
             set_end_line(s, (int32_t)i, line);
+            s->sink->items[i].decl_offset = start;
+            set_end_offset(s, (int32_t)i, end);
         }
     }
     new_declaration(s);

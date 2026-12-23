@@ -22,12 +22,14 @@ Strings split(std::string_view s, char separator);
 bool starts_with_nocase(std::string_view s, std::string_view prefix);
 bool contains_nocase(std::string_view s, std::string_view part);
 uint64_t fnv1a(std::string_view s, uint64_t seed = 1469598103934665603ull);
+void keep_random(Strings &items, size_t count, uint64_t seed); // the same ones each time, in random order
 
 std::string join_path(const std::string &base, std::string path); // resolves "..", keeps absolute paths
 std::string absolute_path(const std::string &path);
 std::string parent_dir(const std::string &path);
 std::string base_name(const std::string &path);
 std::string extension(const std::string &path); // lower case, with the dot
+std::string own_program();                      // the path of oracle.exe
 
 struct DirEntry {
     std::string name;
@@ -70,6 +72,7 @@ class Process {
     // Appends what is available; false at the end of the stream or after the deadline.
     bool read(std::string &buffer, double deadline);
     uint64_t memory() const;
+    bool alive() const;
 
   private:
     void *process_ = nullptr, *job_ = nullptr, *in_ = nullptr, *out_ = nullptr;

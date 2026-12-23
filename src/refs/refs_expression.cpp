@@ -1,0 +1,1194 @@
+// Types of expressions, and what a name in an expression means.
+#include "refs/refs_shared.h"
+
+#include "refs/refs_data.h"
+
+#include <algorithm>
+
+namespace refs {
+
+static Type unknown(Reason why) {
+    Type t;
+    t.why = why;
+    return t;
+}
+static Type builtin(uint32_t keyword, int pointers = 0) {
+    Type t;
+    t.kind = T_BUILTIN;
+    t.symbol = keyword;
+    t.name = 0;
+    t.pointers = uint8_t(pointers);
+    return t;
+}
+static Type number() { // the token does not tell float from double
+    Type t = builtin(K_FLOAT);
+    t.vague = true;
+    return t;
+}
+static Type string(uint32_t keyword) {
+    Type t = builtin(keyword, 1);
+    t.constant = true;
+    return t;
+}
+static bool known(const Type &t) {
+    return t.kind != T_UNKNOWN && t.kind != T_NAMED;
+}
+
+static Type with_place(Type t, bool constant = false) { // the value of a variable, field ...
+    t.constant |= constant && !t.pointers && t.ref == NO_REF;
+    t.ref = LVALUE_REF;
+    t.zero = false;
+    return t;
+}
+
+// ---- locals ----
+
+Local *Resolver::find_local(uint32_t name, uint32_t i) {
+    if (!body || name == NONE) {
+        return nullptr;
+    }
+    for (size_t k = body->locals.size(); k-- > 0;) {
+        Local &l = body->locals[k];
+        if (l.name == name && l.at <= i && i < l.end) {
+            return &l;
+        }
+    }
+    return nullptr;
+}
+
+Type Resolver::local_type(Local &l) {
+    if (l.state == 2) {
+        return l.result;
+    }
+    if (l.state == 1 || depth > 30) {
+        if (l.state != 1) {
+            hit_limit();
+        }
+        return unknown(WHY_EXPRESSION);
+    }
+    l.state = 1;
+    bool before = limited;
+    limited = false;
+    depth++;
+    const View &v = body->view;
+    uint32_t next;
+    Type t;
+    t.kind = T_AUTO;
+    if (l.type != NONE) {
+        t = parse_type(v, l.type, v.count, body->context, next, l.kind == LOCAL_ALIAS);
+    }
+    if (l.kind == LOCAL_BINDING) {
+        t = l.init < v.count ? expression(v, l.init, v.count, body->context, next) : unknown(WHY_EXPRESSION);
+        t = l.pointers ? range_element(t) : t;
+        if (t.kind == T_CLASS && t.symbol == shared.pair_class && l.index < t.arg_count) {
+            t = t.args[l.index];
+        } else if (t.kind == T_CLASS) {
+            const ni_decl_t &cls = ix.decls[t.symbol];
+            uint32_t index = l.index;
+            uint32_t s = t.symbol + 1, end = ix.files[cls.file].first + ix.files[cls.file].count;
+            for (; s < end && ix.decls[s].decl_token < cls.end_token; s++) {
+                if (ix.decls[s].parent == t.symbol && ix.decls[s].kind == CBM_SYM_FIELD && index-- == 0) {
+                    break;
+                }
+            }
+            bool found = s < end && ix.decls[s].parent == t.symbol;
+            t = found ? value_type(s, &t) : unknown(WHY_NO_MEMBER);
+        } else if (known(t)) {
+            t = unknown(WHY_EXPRESSION);
+        }
+    } else if (t.kind == T_AUTO) {
+        if (l.init == NONE || l.init >= v.count) {
+            t = unknown(WHY_DEPENDENT); // auto parameter
+        } else {
+            bool constant = t.constant, reference = false;
+            for (uint32_t i = next; i < l.at; i++) {
+                reference |= v.t[i] == '&' || v.t[i] == TK_AND;
+            }
+            t = expression(v, l.init, v.count, body->context, next);
+            t = l.kind == LOCAL_RANGE ? range_element(t) : t;
+            t.constant = (t.constant && (reference || t.pointers)) || (constant && !t.pointers);
+        }
+    } else if (l.kind != LOCAL_ALIAS) {
+        t.pointers = uint8_t(t.pointers + l.pointers);
+    }
+    depth--;
+    if (l.kind != LOCAL_ALIAS) {
+        t = with_place(t);
+    }
+    l.state = limited ? 0 : 2; // the next try may find out more
+    l.result = t;
+    limited |= before;
+    return t;
+}
+
+// ---- expressions ----
+
+// Operators with a lower level than `least` end it.
+Type Resolver::expression(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next, int least) {
+    if (depth > 40 || too_much()) {
+        hit_limit();
+        next = end;
+        return unknown(WHY_TOO_MUCH);
+    }
+    depth++;
+    end = std::min(end, v.count);
+    Type left = unary(v, i, end, c, next);
+    uint32_t first = v.at(i + 1) == '(' ? v.name(i) : uint32_t(NONE);
+    if (first != NONE && (first == n_make || first == n_make_and_assign) && shared.shared_ref_class != NONE) {
+        uint32_t ignored; // SNew(SType).Text(...): only behind the arguments comes the widget
+        uint32_t type = first == n_make ? i + 2 : next_argument(v, i + 2, skip_group(v, i + 1));
+        Type widget = parse_type(v, type, end, c, ignored);
+        left = Type();
+        left.kind = T_CLASS;
+        left.symbol = shared.shared_ref_class;
+        left.args = keep(widget);
+        left.arg_count = 1;
+    }
+    while (next < end && next > i) {
+        uint32_t sign = next, after, length = 1;
+        if (v.t[sign] == '?') {
+            if (least > LEVEL_ASSIGN) {
+                break;
+            }
+            Type yes = expression(v, sign + 1, end, c, after);
+            left = yes;
+            if (v.at(after) == ':') {
+                Type no = expression(v, after + 1, end, c, next);
+                left = known(yes) && !(yes.kind == T_BUILTIN && no.kind == T_CLASS) ? yes : no;
+            } else {
+                next = after;
+            }
+            break;
+        }
+        int level = operator_level(v, sign, length);
+        if (!level || level < least) {
+            break;
+        }
+        uint32_t operand = sign + length;
+        Type right = expression(v, operand, end, c, after, level == LEVEL_ASSIGN ? level : level + 1);
+        next = std::max(after, operand);
+        if (level != LEVEL_ASSIGN) {
+            left = operated(v, sign, left, right, c);
+        }
+        if (after <= operand) {
+            break;
+        }
+    }
+    depth--;
+    return left;
+}
+
+Type Resolver::unary(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next) {
+    next = i;
+    if (i >= end || depth > 60) {
+        if (i < end) {
+            hit_limit();
+        }
+        return unknown(WHY_EXPRESSION);
+    }
+    depth++;
+    Type t;
+    switch (v.t[i]) {
+    case '*':
+        t = dereferenced(unary(v, i + 1, end, c, next));
+        break;
+    case '&':
+        t = unary(v, i + 1, end, c, next);
+        t.pointers++;
+        t.ref = NO_REF;
+        break;
+    case '!':
+        unary(v, i + 1, end, c, next);
+        t = builtin(K_BOOL);
+        break;
+    case '-':
+    case '+':
+    case '~':
+        t = unary(v, i + 1, end, c, next);
+        t = is_object(t) ? operated(v, i, t, Type(), c) : t;
+        break;
+    case TK_INCDEC:
+    case K_CO_AWAIT:
+        t = unary(v, i + 1, end, c, next);
+        break;
+    case K_SIZEOF:
+    case K_ALIGNOF:
+        next = v.at(i + 1) == '(' ? skip_group(v, i + 1) + 1 : i + 2;
+        t = builtin(K_LONG);
+        break;
+    case K_NEW: {
+        uint32_t k = i + 1;
+        if (v.at(k) == '(') {
+            k = skip_group(v, k) + 1;
+        }
+        t = parse_type(v, k, end, c, next);
+        t.pointers++;
+        while (v.at(next) == '(' || v.at(next) == '[' || v.at(next) == '{') {
+            next = skip_group(v, next) + 1;
+        }
+        break;
+    }
+    case '(': { // a cast?
+        uint32_t close = skip_group(v, i), behind;
+        uint16_t after = v.at(close + 1), first = v.at(i + 1);
+        bool operand = after >= CBM_FIRST_NAME || after == '(' || after == K_THIS || after == TK_NUMBER ||
+                       after == TK_FLOAT || after == '&' || after == '*' || after == TK_STRING || after == K_NEW ||
+                       after == TK_SCOPE;
+        bool type_like = (first >= K_VOID && first <= K_CONST) || first == TK_SCOPE || first == K_STRUCT ||
+                         (v.is_name(i + 1) && !find_local(v.name(i + 1), i));
+        if (operand && type_like && close > i + 1 && close < end) {
+            uint16_t last = v.t[close - 1];
+            Type cast = parse_type(v, i + 1, close, c, behind);
+            if (behind == close && (known(cast) || last == '*') &&
+                (cast.kind == T_BUILTIN || cast.pointers || after == '(' || after >= CBM_FIRST_NAME)) {
+                uint32_t ignored;
+                unary(v, close + 1, end, c, ignored);
+                next = ignored;
+                t = cast;
+                break;
+            }
+        }
+        t = postfix(v, i, end, c, next);
+        break;
+    }
+    default:
+        t = postfix(v, i, end, c, next);
+    }
+    depth--;
+    return t;
+}
+
+Type Resolver::primary(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next) {
+    uint16_t t = v.at(i);
+    next = i + 1;
+    if (t >= CBM_FIRST_NAME || t == TK_SCOPE) {
+        return named(v, i, end, c, next);
+    }
+    if (t >= K_VOID && t <= K_AUTO) {
+        Type r = parse_type(v, i, end, c, next);
+        if (v.at(next) == '(' || v.at(next) == '{') {
+            next = skip_group(v, next) + 1;
+        }
+        return r;
+    }
+    switch (t) {
+    case K_THIS: {
+        Type r = c.self;
+        if (r.kind != T_CLASS) {
+            r = Type();
+            r.symbol = class_of_scope(c.scope, c.file);
+            r.kind = r.symbol == NONE ? T_UNKNOWN : T_CLASS;
+            r.why = r.symbol == NONE ? WHY_NAME_UNKNOWN : WHY_NONE;
+        }
+        r.pointers = 1;
+        r.ref = NO_REF;
+        r.constant = c.constant;
+        return r;
+    }
+    case '(': {
+        uint32_t close = skip_group(v, i), inner;
+        next = close + 1;
+        return expression(v, i + 1, close, c, inner);
+    }
+    case K_DYNAMIC_CAST:
+    case K_STATIC_CAST:
+    case K_REINTERPRET_CAST:
+    case K_CONST_CAST: {
+        uint32_t behind = v.at(i + 1) == '<' ? skip_angles(v, i + 1) : 0, inner;
+        if (!behind) {
+            return unknown(WHY_EXPRESSION);
+        }
+        next = v.at(behind) == '(' ? skip_group(v, behind) + 1 : behind;
+        return parse_type(v, i + 2, behind - 1, c, inner);
+    }
+    case '[': { // a lambda
+        uint32_t close = skip_group(v, i), k = close + 1;
+        if (v.at(k) == '(') {
+            k = skip_group(v, k) + 1;
+        }
+        Type r;
+        r.kind = T_LAMBDA;
+        for (uint32_t limit = k + 40; k < end && k < limit && v.t[k] != '{'; k++) {
+            if (v.t[k] == TK_ARROW) {
+                uint32_t inner;
+                r.args = keep(parse_type(v, k + 1, end, c, inner));
+            }
+        }
+        next = v.at(k) == '{' ? skip_group(v, k) + 1 : k;
+        if (v.at(k) == '{' && body && v.t == body->view.t) {
+            r.symbol = k; // the result is worked out if somebody calls it
+        }
+        return r;
+    }
+    case TK_NUMBER:
+    case TK_ZERO:
+    case TK_ONE: {
+        Type r = builtin(K_INT); // or 64u
+        r.vague = t == TK_NUMBER;
+        r.zero = t == TK_ZERO;
+        return r;
+    }
+    case TK_FLOAT:
+        next = i + 1;
+        return number();
+    case TK_CHAR:
+        return builtin(K_CHAR);
+    case TK_STRING:
+        while (v.at(next) == TK_STRING) {
+            next++;
+        }
+        return string(K_CHAR);
+    case K_TRUE:
+    case K_FALSE:
+        return builtin(K_BOOL);
+    case K_NULLPTR:
+        return builtin(K_NULLPTR, 1);
+    default:
+        next = i;
+        return unknown(WHY_EXPRESSION);
+    }
+}
+
+Type Resolver::postfix(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next) {
+    if (!body || v.t != body->view.t || &c != &body->context) {
+        return postfix_uncached(v, i, end, c, next);
+    }
+    uint64_t key = uint64_t(i) << 32 | end;
+    auto it = body->known.find(key);
+    if (it != body->known.end()) {
+        next = it->second.next;
+        return it->second.type;
+    }
+    bool before = limited;
+    limited = false;
+    Type t = postfix_uncached(v, i, end, c, next);
+    if (!limited && depth < 20) {
+        body->known[key] = {t, next};
+        learnt++;
+    }
+    limited |= before;
+    return t;
+}
+
+Type Resolver::postfix_uncached(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next) {
+    Type t = primary(v, i, end, c, next);
+    while (next < end && next > i) {
+        uint16_t op = v.t[next];
+        if (op == '.' || op == TK_ARROW) {
+            Type object = op == TK_ARROW ? pointee(t) : t;
+            object.pointers = 0;
+            t = member_type(object, v, next + 1, c, next);
+            if (v.t[next - 1] != ')') { // a member of a temporary is one, too
+                RefKind place = op == TK_ARROW ? LVALUE_REF : object.ref;
+                t.ref = place == LVALUE_REF || t.ref == LVALUE_REF ? LVALUE_REF : NO_REF;
+            }
+        } else if (op == '[') {
+            uint32_t close = skip_group(v, next);
+            t = element(t);
+            next = close + 1;
+        } else if (op == '(') { // the result of an object or a pointer to a function
+            uint32_t close = skip_group(v, next);
+            if ((t.kind == T_FUNCTION || t.kind == T_LAMBDA) && t.args) {
+                t = *t.args;
+            } else if (t.kind == T_LAMBDA) {
+                t = lambda_result(t, c);
+            } else if (t.kind == T_CLASS && !t.pointers) {
+                bool wrapper = t.arg_count && t.args[0].kind == T_FUNCTION && t.args[0].args;
+                t = wrapper ? *t.args[0].args : call_operator(t, "()", n_call);
+            } else {
+                t = unknown(t.why ? t.why : WHY_NO_RESULT);
+            }
+            next = close + 1;
+        } else if (op == TK_INCDEC) {
+            next++;
+        } else {
+            break;
+        }
+    }
+    return t;
+}
+
+// Of the first "return" in its body.
+Type Resolver::lambda_result(const Type &lambda, const Context &c) {
+    enum { DEEPEST = 20 };
+    if (!body || lambda.symbol >= body->view.count || depth > DEEPEST) {
+        return unknown(WHY_NO_RESULT);
+    }
+    const View &v = body->view;
+    for (uint32_t i = lambda.symbol, end = skip_group(v, i); i < end; i++) {
+        if (v.t[i] == K_RETURN && v.at(i + 1) != ';') {
+            uint32_t next;
+            depth++;
+            Type t = expression(v, i + 1, end, c, next);
+            depth--;
+            t.ref = NO_REF;
+            t.constant &= t.pointers != 0;
+            return t;
+        }
+    }
+    return unknown(WHY_NO_RESULT);
+}
+
+Type Resolver::call_result(const Found &f, const Type *args, uint32_t arg_count, const View &v, uint32_t open,
+                           const Context &c) {
+    Candidate chosen = choose_overload(f, v, open, c, nullptr);
+    if (chosen.symbol == NONE) {
+        return unknown(WHY_NO_RESULT);
+    }
+    const Type *owner = chosen.owner.kind == T_CLASS ? &chosen.owner : nullptr;
+    std::vector<Type> given;
+    if (ix.decls[chosen.symbol].flags & CBM_SYMF_TEMPLATE) {
+        given = argument_types(v, open, c);
+    }
+    Type t = result_type(chosen.symbol, owner, args, arg_count, &given);
+    if (!known(t) || t.kind == T_PARAM) { // another overload may say more
+        for (uint32_t s : f.group) {
+            const ni_decl_t &sym = ix.decls[s];
+            if (s != chosen.symbol && is_function_kind(sym.kind) && !(sym.marks & CBM_PLACE_QUALIFIED)) {
+                Type other = result_type(s, f.owner.kind == T_CLASS ? &f.owner : nullptr, args, arg_count, &given);
+                if (known(other) && other.kind != T_PARAM) {
+                    other.likely = true;
+                    return other;
+                }
+            }
+        }
+    }
+    t.likely |= f.likely;
+    return t;
+}
+
+Type Resolver::generated_type(uint32_t name) const {
+    Type t;
+    t.symbol = name == n_static_class ? shared.uclass : name == n_static_struct ? shared.uscriptstruct : uint32_t(NONE);
+    t.kind = t.symbol == NONE ? T_UNKNOWN : T_CLASS;
+    t.pointers = t.symbol != NONE;
+    t.why = t.symbol == NONE ? WHY_NO_RESULT : WHY_NONE;
+    return t;
+}
+
+// The type of a member of "struct FLocal { int32 A; TArray<int32> B; };" in the function itself. T_LOCAL: symbol is its
+// '{'.
+bool Resolver::local_member(const Type &t, uint32_t name, Type &out) {
+    if (!body || t.kind != T_LOCAL || t.symbol >= body->view.count) {
+        return false;
+    }
+    const View &v = body->view;
+    uint32_t end = skip_group(v, t.symbol), start = t.symbol + 1;
+    for (uint32_t i = start; i < end; i++) {
+        uint16_t k = v.t[i];
+        if (k == ';' || k == '}' || (k == ':' && v.t[i - 1] >= K_PUBLIC && v.t[i - 1] <= K_PROTECTED)) {
+            start = i + 1;
+        } else if (k == '{') {
+            i = skip_group(v, i);
+            start = i + 1;
+        } else if (v.name(i) == name && i > start && v.t[i - 1] != '.' && v.t[i - 1] != TK_ARROW) {
+            uint32_t next;
+            out = parse_type(v, start, i, body->context, next);
+            return true;
+        } else if (k == '(' || k == '[') {
+            i = skip_group(v, i);
+        }
+    }
+    return false;
+}
+
+// A name, maybe with its scope, and a call behind it.
+Type Resolver::named(const View &v, uint32_t i, uint32_t end, const Context &c, uint32_t &next) {
+    Path p;
+    if (!parse_path(v, i, true, p)) {
+        next = i;
+        return unknown(WHY_EXPRESSION);
+    }
+    next = p.next;
+    const Path::Part &last = p.parts[p.count - 1];
+    uint32_t name = v.name(last.at);
+    uint32_t place = place_in_body(v, i);
+    if (p.count == 1 && !p.global && place != NONE) {
+        if (Local *l = find_local(name, place)) {
+            if (l->kind == LOCAL_ALIAS) {
+                if (v.at(next) == '(' || v.at(next) == '{') {
+                    next = skip_group(v, next) + 1;
+                }
+            }
+            Type t = local_type(*l);
+            if (t.kind == T_LAMBDA && v.at(next) == '(' && !t.args) {
+                t = lambda_result(t, c);
+                next = skip_group(v, next) + 1;
+            }
+            return t;
+        }
+    }
+    if (p.count == 1 && !p.global) {
+        for (const Env *e = c.env; e; e = e->next) {
+            if (e->name == name && (v.at(next) == '(' || v.at(next) == '{')) {
+                next = skip_group(v, next) + 1;
+                return e->type;
+            }
+        }
+    }
+    uint32_t arg_count = 0;
+    const Type *args = last.args ? parse_args(v, last, c, arg_count) : nullptr;
+    Found f;
+    if (p.count > 1 || p.global) {
+        Type outer = p.count > 1 ? type_of_path(v, p, p.count - 1, c) : Type();
+        if (p.count == 1 || outer.kind == T_NAMESPACE) {
+            f.scope = p.count == 1 ? 0 : outer.symbol;
+            f.group = group(f.scope, name);
+            f.likely = outer.likely;
+        } else if (outer.kind == T_CLASS) {
+            outer.pointers = 0;
+            find_member(outer, name, WANT_ANY, c.file, f);
+            if (!f && is_generated(name)) {
+                next = v.at(next) == '(' ? skip_group(v, next) + 1 : next;
+                return generated_type(name);
+            }
+        } else {
+            next = v.at(next) == '(' ? skip_group(v, next) + 1 : next;
+            return unknown(outer.kind == T_PARAM ? WHY_DEPENDENT : outer.why ? outer.why : WHY_NAME_UNKNOWN);
+        }
+    } else {
+        f = lookup(name, WANT_ANY, c);
+        std::string_view text = ix.name(name);
+        bool macro = shared.is_macro(name) && (!f || is_caps(text)) && macro_here(name, c.file, bool(f));
+        if (macro) {
+            bool call = v.at(next) == '(';
+            uint32_t open = next;
+            next = call ? skip_group(v, next) + 1 : next;
+            if (shared.text_macros.count(name)) {
+                return v.at(open + 1) == TK_CHAR ? builtin(K_WCHAR) : string(K_WCHAR);
+            }
+            bool same = false; // as its argument
+            each_word(cbm_refs_same_macros, [&](std::string_view word) { same |= text.starts_with(word); });
+            if (call && same) {
+                uint32_t inner;
+                return expression(v, open + 1, next - 1, c, inner);
+            }
+            uint32_t behind = open;
+            std::unique_ptr<Expansion> e = depth < 20 ? expansion(v, i, c.file, &behind) : nullptr;
+            if (e && e->view.count && !(e->view.count == 1 && e->view.name(0) == name)) {
+                next = behind;
+                const View &w = e->view;
+                uint32_t at;
+                depth += 4;
+                Type t = expression(w, 0, w.count, c, at);
+                bool goes_on = v.at(next) == '.' || v.at(next) == TK_ARROW || v.at(next) == '[';
+                while (goes_on && at < w.count) { // a member of the last operand
+                    uint32_t from = at + 1;
+                    t = unary(w, from, w.count, c, at);
+                    at = std::max(at, from);
+                }
+                depth -= 4;
+                return t;
+            }
+            if (!f) {
+                return unknown(WHY_NAME_UNKNOWN);
+            }
+            next = open;
+        }
+        if (!f && is_generated(name) && v.at(next) == '(') {
+            next = skip_group(v, next) + 1;
+            return generated_type(name);
+        }
+        if (!f) {
+            f = lookup_anywhere(name, WANT_ANY, c, v.at(next) == '(' ? int(count_arguments(v, next)) : -1);
+        }
+    }
+    if (!f) {
+        next = v.at(next) == '(' ? skip_group(v, next) + 1 : next;
+        return unknown(f.why == WHY_NOT_FOUND || !f.why ? WHY_NAME_UNKNOWN : f.why);
+    }
+    bool call = v.at(next) == '(';
+    if (f.made) {
+        next = call ? skip_group(v, next) + 1 : next;
+        return made_member_type(f.owner, *f.made, name);
+    }
+    if (call && any_wanted(f.group, WANT_FUNCTION, c.file)) {
+        f.owner.constant |= p.count == 1 && c.constant;
+        uint32_t open = next;
+        next = skip_group(v, next) + 1;
+        return call_result(f, args, arg_count, v, open, c);
+    }
+    uint32_t type = choose(f.group, WANT_TYPE, c.file);
+    if (type != NONE) {
+        if (call || v.at(next) == '{') {
+            next = skip_group(v, next) + 1;
+        }
+        return type_from(f, name, args, arg_count, c);
+    }
+    for (uint32_t s : f.group) {
+        if (is_value_kind(ix.decls[s].kind) && wanted(s, WANT_VALUE, c.file)) {
+            Type t = value_type(s, f.owner.kind == T_CLASS ? &f.owner : nullptr);
+            t.likely |= f.likely;
+            bool own = p.count == 1 && f.owner.kind == T_CLASS && !(ix.decls[s].flags & CBM_SYMF_STATIC);
+            return with_place(t, own && c.constant && !is_mutable(s));
+        }
+    }
+    Type t = unknown(WHY_NO_RESULT);
+    t.kind = T_FUNCTION;
+    return t;
+}
+
+// `i`: the member behind "." or "->" of an object of type `t`.
+Type Resolver::member_type(const Type &t, const View &v, uint32_t i, const Context &c, uint32_t &next) {
+    Path p;
+    if (!parse_path(v, i, true, p)) {
+        next = v.at(i) == '~' ? i + 2 : i + 1; // a destructor or an operator
+        while (next < v.count && v.t[next] != '(' && v.t[next] != ';') {
+            next++;
+        }
+        next = v.at(next) == '(' ? skip_group(v, next) + 1 : next;
+        return unknown(WHY_EXPRESSION);
+    }
+    next = p.next;
+    bool call = v.at(next) == '(';
+    uint32_t open = next;
+    next = call ? skip_group(v, next) + 1 : next;
+    if (t.kind == T_LOCAL) {
+        Type r;
+        return local_member(t, v.name(p.parts[p.count - 1].at), r) ? r : unknown(WHY_NO_MEMBER);
+    }
+    if (t.kind != T_CLASS) {
+        Type r = unknown(t.kind == T_PARAM ? WHY_DEPENDENT : t.why ? t.why : WHY_EXPRESSION);
+        r.name = t.name;
+        return r;
+    }
+    const Path::Part &last = p.parts[p.count - 1];
+    if (t.symbol == shared.pair_class && t.arg_count == 2 && !call) {
+        uint32_t field = v.name(last.at);
+        if (field == shared.n_pair_first || field == shared.n_pair_second) {
+            return t.args[field == shared.n_pair_second];
+        }
+    }
+    uint32_t arg_count = 0;
+    const Type *args = last.args ? parse_args(v, last, c, arg_count) : nullptr;
+    Found f;
+    if (!find_member(t, v.name(last.at), WANT_ANY, c.file, f)) {
+        return unknown(f.why == WHY_NOT_FOUND ? WHY_NO_MEMBER : f.why);
+    }
+    if (f.made) {
+        return made_member_type(f.owner, *f.made, v.name(last.at));
+    }
+    if (call && any_wanted(f.group, WANT_FUNCTION, c.file)) {
+        return call_result(f, args, arg_count, v, open, c);
+    }
+    for (uint32_t s : f.group) {
+        if (is_value_kind(ix.decls[s].kind)) {
+            const ni_decl_t &sym = ix.decls[s];
+            if (call && (sym.flags & CBM_SYMF_VIA_MACRO)) { // SLATE_ARGUMENT(int32, Count): also a function
+                return made_type(sym.file, sym.decl_token, sym.name, true, context_of(s, &f.owner));
+            }
+            Type r = value_type(s, &f.owner);
+            r.constant |= t.constant && !r.pointers && !r.ref && !is_mutable(s);
+            r.likely |= t.likely;
+            if (call) {
+                bool wrapper = r.kind == T_CLASS && r.arg_count && r.args[0].kind == T_FUNCTION && r.args[0].args;
+                r = wrapper                          ? *r.args[0].args
+                    : r.kind == T_FUNCTION && r.args ? *r.args
+                                                     : call_operator(r, "()", n_call);
+            }
+            return r;
+        }
+    }
+    return unknown(WHY_NO_RESULT);
+}
+
+// First token of the postfix expression whose last token is `last`; NONE if it is none.
+uint32_t Resolver::expression_start(const View &v, uint32_t last) const {
+    uint32_t i = last;
+    for (;;) {
+        uint16_t t = v.at(i);
+        if (t == ')' || t == ']' || t == '}') {
+            uint32_t open = v.match ? v.match[i] : NONE;
+            if (open == NONE) {
+                return NONE;
+            }
+            if (!open) {
+                return open;
+            }
+            uint16_t before = v.t[open - 1];
+            if (before >= CBM_FIRST_NAME || before == ')' || before == ']' || (before == '>' && t != '}') ||
+                (before == '}' && t == ')')) {
+                i = open - 1;
+                continue;
+            }
+            if (before >= K_VOID && before <= K_DECLTYPE) {
+                return open - 1;
+            }
+            return t == '}' ? NONE : open;
+        }
+        if (t == '>') {
+            uint32_t open = angles_start(v, i);
+            if (!open) {
+                return NONE;
+            }
+            i = open - 1;
+            if (v.t[i] >= K_DYNAMIC_CAST && v.t[i] <= K_CONST_CAST) {
+                return i;
+            }
+            if (v.t[i] < CBM_FIRST_NAME) {
+                return NONE;
+            }
+            continue;
+        }
+        if (t == TK_INCDEC && i) {
+            i--;
+            continue;
+        }
+        if (t < CBM_FIRST_NAME && t != K_THIS && t != TK_STRING && t != TK_NUMBER) {
+            return NONE;
+        }
+        if (!i) {
+            return i;
+        }
+        uint16_t before = v.t[i - 1];
+        if (before == K_TEMPLATE && i > 1) {
+            i--;
+            before = v.t[i - 1];
+        }
+        if (before == TK_SCOPE) {
+            if (i > 1 && (v.t[i - 2] >= CBM_FIRST_NAME || v.t[i - 2] == '>')) {
+                i -= 2;
+                continue;
+            }
+            return i - 1;
+        }
+        if ((before == '.' || before == TK_ARROW) && i > 1) {
+            i -= 2;
+            continue;
+        }
+        return i;
+    }
+}
+
+Type Resolver::type_before(Body &b, uint32_t i, uint32_t *start) {
+    body = &b;
+    return type_before(b.view, i, b.context, start);
+}
+
+Type Resolver::type_before(const View &v, uint32_t i, const Context &c, uint32_t *start) {
+    uint32_t first = i ? expression_start(v, i - 1) : NONE;
+    if (start) {
+        *start = first;
+    }
+    if (first == NONE) {
+        return unknown(WHY_EXPRESSION);
+    }
+    uint32_t next;
+    Type t = postfix(v, first, i, c, next);
+    return next == i ? t : unknown(t.why ? t.why : WHY_EXPRESSION);
+}
+
+// ---- what a name means ----
+
+// Something of the group `f` is meant; which, is decided by what stands around token i.
+static bool is_access(uint16_t t) {
+    return t == '.' || t == TK_ARROW || t == TK_SCOPE || t == K_TEMPLATE;
+}
+
+void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Context &c) {
+    uint32_t behind = i + 1;
+    if (v.at(behind) == '<') {
+        Path p;
+        parse_path(v, i, true, p);
+        behind = p.count == 1 ? p.next : behind;
+    }
+    bool call = v.at(behind) == '(';
+    use.decided = true;
+    use.likely |= f.likely;
+    use.owner = f.owner.kind == T_CLASS ? f.owner.symbol : uint32_t(NONE);
+    if (f.made) {
+        use.symbol = f.made->symbol;
+        use.made = v.name(i);
+        use.kind = call ? USE_CALL : f.made->function ? USE_FUNCTION : USE_VALUE;
+        use.called = call;
+        return;
+    }
+    if (f.owner.kind == T_CLASS && ix.decls[f.owner.symbol].name == v.name(i) && f.scope != NONE &&
+        ix.decls[f.owner.symbol].inner == f.scope) { // inside of the class its name is found among the constructors
+        use.symbol = f.owner.symbol;
+        use.owner = NONE;
+        use.kind = USE_TYPE;
+        if (call) {
+            Candidate chosen = choose_overload(f, v, behind, c, &use.overloads);
+            use.kind = USE_CONSTRUCT;
+            use.called = true;
+            use.owner = f.owner.symbol;
+            use.symbol = chosen.symbol != NONE ? chosen.symbol : use.symbol;
+        }
+        return;
+    }
+    // Two programs can use one name, for a function and for a type.
+    bool is_type = f.owner.kind != T_CLASS && any_wanted(f.group, WANT_TYPE, c.file) &&
+                   (v.is_name(behind) || (visibility(f.group, WANT_TYPE, c.file) == VISIBLE &&
+                                          visibility(f.group, WANT_FUNCTION, c.file) != VISIBLE));
+    if (!is_type && any_wanted(f.group, WANT_FUNCTION, c.file)) {
+        if (Type &object = f.owner; object.kind == T_CLASS && (!i || !is_access(v.t[i - 1]))) { // this->f()
+            object.constant = c.constant;
+        }
+        Candidate chosen = choose_overload(f, v, call ? behind : uint32_t(NONE), c, &use.overloads);
+        use.symbol = chosen.symbol;
+        use.owner = chosen.owner.kind == T_CLASS ? chosen.owner.symbol : uint32_t(NONE);
+        use.kind = call ? USE_CALL : USE_FUNCTION;
+        use.called = call;
+        return;
+    }
+    uint32_t type = choose(f.group, WANT_TYPE, c.file);
+    if (type != NONE) {
+        use.symbol = type;
+        use.owner = NONE;
+        use.kind = USE_TYPE;
+        if ((call || v.at(behind) == '{') && is_class_kind(ix.decls[type].kind)) {
+            use.kind = USE_CONSTRUCT;
+            use.called = true;
+            Found inner;
+            inner.owner.kind = T_CLASS;
+            inner.owner.symbol = type;
+            inner.group = group(ix.decls[type].inner, ix.decls[type].name);
+            if (any_wanted(inner.group, WANT_FUNCTION, c.file)) {
+                use.owner = type;
+                use.symbol = choose_overload(inner, v, call ? behind : uint32_t(NONE), c, &use.overloads).symbol;
+            }
+        }
+        return;
+    }
+    if (uint32_t s = choose(f.group, WANT_VALUE, c.file); s != NONE) {
+        {
+            use.symbol = s;
+            use.kind = call && (ix.decls[s].flags & CBM_SYMF_VIA_MACRO) ? USE_CALL : USE_VALUE;
+            use.called = call;
+            return;
+        }
+    }
+    for (uint32_t s : f.group) {
+        if (ix.decls[s].kind == CBM_SYM_NAMESPACE) {
+            use.symbol = s;
+            use.kind = USE_NAMESPACE;
+            return;
+        }
+    }
+    use.decided = false;
+    use.kind = USE_UNKNOWN;
+    use.why = WHY_NOT_FOUND;
+}
+
+Use Resolver::resolve_sign(Body &b, uint32_t token, uint32_t wanted) {
+    uint32_t i = b.index_of(token);
+    return i == NONE ? Use() : resolve_with(b, [&] { return resolve_sign_once(b, i, wanted); });
+}
+
+Use Resolver::resolve(Body &b, uint32_t token) {
+    uint32_t i = b.index_of(token);
+    if (i == NONE) {
+        Use use;
+        View file = file_view(b.file);
+        uint32_t k = token;
+        while (k > 0 && file.t[k - 1] != TK_LINE_END && !(file.t[k - 1] >= TK_DEFINE && file.t[k - 1] <= TK_ENDIF) &&
+               token - k < 100) {
+            k--;
+        }
+        if (k && ((file.t[k - 1] >= TK_IF && file.t[k - 1] <= TK_ELIF) || file.t[k - 1] == TK_INCLUDE_BY)) { // #if NAME
+            use.kind = USE_MACRO;
+            use.decided = true;
+            use.called = file.at(token + 1) == '(';
+            use.symbol = macro_definition(file.name(token), b.file);
+            return use;
+        }
+        use.kind = USE_UNKNOWN;
+        use.why = WHY_BRANCH;
+        return use;
+    }
+    return resolve_with(b, [&] { return resolve_once(b, i); });
+}
+
+Use Resolver::resolve_once(Body &b, uint32_t i) {
+    uint16_t left = i ? b.view.t[i - 1] : uint16_t(0), right = b.view.at(i + 1);
+    if ((left == '(' || left == ',') &&
+        (right == ')' || right == ',')) {   // UE_LOG(LogTemp, Warning, ...): Warning is a part
+        Use other = resolve_expanded(b, i); // of something else
+        if (other.decided && other.kind != USE_MACRO) {
+            return other;
+        }
+        start_place();
+    }
+    Use use = resolve_in(b, b.view, i);
+    if (!use.decided ? use.kind == USE_UNKNOWN : use.likely) {
+        Use other = resolve_expanded(b, i);
+        if (other.decided) {
+            return other;
+        }
+    }
+    return use;
+}
+
+Use Resolver::resolve_expanded(Body &b, uint32_t i) {
+    enum { FAR_AWAY = 3000 };
+    const View &v = b.view;
+    Use none;
+    int levels = 0;
+    for (uint32_t k = i; k-- > 1 && i - k < FAR_AWAY && levels < 4;) {
+        uint16_t t = v.t[k];
+        if ((t == ')' || t == ']' || t == '}') && v.match[k] != NONE) {
+            k = v.match[k];
+            continue;
+        }
+        if (t == '{' || t == ';' || t == '}') {
+            break;
+        }
+        if (t != '(' || !v.is_name(k - 1) || !macro_here(v.name(k - 1), b.file)) {
+            continue;
+        }
+        levels++;
+        std::unique_ptr<Expansion> e = expansion(v, k - 1, b.file, nullptr);
+        if (!e) {
+            continue;
+        }
+        auto it = std::find(e->origin.begin(), e->origin.end(), i);
+        if (it == e->origin.end()) {
+            continue;
+        }
+        depth = 0;
+        Use use = resolve_in(b, e->view, uint32_t(it - e->origin.begin()));
+        if (use.decided && !use.likely) {
+            return use;
+        }
+    }
+    return none;
+}
+
+// "~A();" and "p->~A();". False: the '~' at i - 1 is an operator.
+bool Resolver::resolve_destructor(Body &b, const View &v, uint32_t i, Use &use) {
+    if (v.t == b.view.t && b.symbol != NONE && ix.decls[b.symbol].name_token == b.origin[i - 1]) {
+        return true; // the declaration itself
+    }
+    uint32_t dot = i > 1 ? i - 2 : 0;
+    if (!dot || (v.t[dot] != '.' && v.t[dot] != TK_ARROW && v.t[dot] != TK_SCOPE)) {
+        return false;
+    }
+    use.qualified = v.t[dot] == TK_SCOPE;
+    use.kind = USE_UNKNOWN;
+    use.why = WHY_TYPE_UNKNOWN;
+    Type t;
+    if (!use.qualified) {
+        t = type_before(v, dot, b.context, nullptr);
+        t = v.t[dot] == TK_ARROW ? pointee(t) : t;
+    }
+    if (t.kind != T_CLASS) { // the name says it, too
+        use.likely = !use.qualified;
+        Found f = lookup(v.name(i), WANT_TYPE, b.context);
+        t = f ? type_from(f, v.name(i), nullptr, 0, b.context) : t;
+    }
+    if (t.kind != T_CLASS) {
+        use.why = t.kind == T_PARAM ? WHY_DEPENDENT : t.why ? t.why : WHY_TYPE_UNKNOWN;
+        return true;
+    }
+    const ni_decl_t &cls = ix.decls[real_class(t.symbol)];
+    if (v.name(i) != cls.name && v.name(i) != ix.decls[t.symbol].name) {
+        use = Use(); // an alias
+        return false;
+    }
+    use.kind = USE_TYPE; // the compiler makes the destructor
+    use.symbol = t.symbol;
+    use.decided = true;
+    uint32_t name = ix.find_name("~" + std::string(ix.name(cls.name)));
+    Range declared = name == NONE ? Range() : group(cls.inner, name);
+    uint32_t s = choose(declared, WANT_FUNCTION, b.file);
+    if (s != NONE) {
+        for (uint32_t other : declared) { // the one in the class
+            s = is_repeated(s) && !is_repeated(other) ? other : s;
+        }
+        use.kind = USE_CALL;
+        use.symbol = s;
+        use.owner = t.symbol;
+        use.called = v.at(i + 1) == '(';
+    }
+    return true;
+}
+
+Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
+    const Context &c = b.context;
+    Use use;
+    uint32_t name = v.name(i);
+    uint16_t before = i ? v.t[i - 1] : uint16_t(0);
+    auto undecided = [&](Reason why) {
+        use.kind = USE_UNKNOWN;
+        use.why = why ? why : WHY_EXPRESSION;
+        return use;
+    };
+    auto called_macro = [&] { // OnClicked.AddDynamic(this, &X::f)
+        uint32_t macro = v.at(i + 1) == '(' && shared.is_macro(name) ? macro_definition(name, c.file) : uint32_t(NONE);
+        if (macro == NONE || !takes_arguments(macro) || !reaches_macro(macro, c.file)) {
+            return false;
+        }
+        use.kind = USE_MACRO;
+        use.decided = use.called = true;
+        use.symbol = macro;
+        return true;
+    };
+    if (v.t == b.view.t && b.symbol != NONE && ix.decls[b.symbol].name == name &&
+        ix.decls[b.symbol].name_token == b.origin[i]) {
+        return use; // the declaration itself
+    }
+    if (before == '~' && resolve_destructor(b, v, i, use)) {
+        return use;
+    }
+    if (before == K_TEMPLATE && i > 1) {
+        before = v.t[i - 2];
+    }
+    if (before == '.' || before == TK_ARROW) {
+        uint32_t dot = i - 1 - (v.t[i - 1] == K_TEMPLATE);
+        if (before == '.' && dot && (v.t[dot - 1] == '{' || v.t[dot - 1] == ',')) {
+            return undecided(WHY_EXPRESSION); // {.Name = 1}
+        }
+        Type t = type_before(v, dot, c, nullptr);
+        if (before == TK_ARROW) {
+            t = pointee(t);
+        }
+        if (t.kind == T_LOCAL) {
+            Type ignored;
+            return local_member(t, name, ignored) ? use : undecided(WHY_NO_MEMBER); // nothing the index knows
+        }
+        if (t.kind != T_CLASS) {
+            return called_macro() ? use
+                                  : undecided(t.kind == T_PARAM ? WHY_DEPENDENT
+                                              : t.why           ? t.why
+                                                                : WHY_TYPE_UNKNOWN);
+        }
+        if (v.at(i + 1) == TK_SCOPE) { // x->A::f()
+            Path p;
+            p.count = 2;
+            p.parts[0] = {i, 0, 0};
+            Type scope = type_of_path(v, p, 1, c);
+            if (scope.kind != T_CLASS) {
+                return undecided(scope.why);
+            }
+            use.kind = USE_TYPE;
+            use.symbol = scope.symbol;
+            use.decided = true;
+            return use;
+        }
+        Found f;
+        t.pointers = 0;
+        if (!find_member(t, name, WANT_ANY, c.file, f)) {
+            return called_macro() ? use : undecided(f.why == WHY_NOT_FOUND ? WHY_NO_MEMBER : f.why);
+        }
+        f.likely |= t.likely;
+        decide(use, f, v, i, c);
+        return use;
+    }
+    if (before == TK_SCOPE && i > 1 && (v.t[i - 2] >= CBM_FIRST_NAME || v.t[i - 2] == '>')) {
+        uint32_t first = i;
+        while (first > 1 && v.t[first - 1] == TK_SCOPE) {
+            uint32_t k = first - 2;
+            if (v.t[k] == '>') {
+                k = angles_start(v, k);
+                k = k ? k - 1 : 0;
+            }
+            if (v.t[k] < CBM_FIRST_NAME) {
+                break;
+            }
+            first = k;
+        }
+        Path p;
+        bool global = first && v.t[first - 1] == TK_SCOPE;
+        if (!parse_path(v, first - global, true, p)) {
+            return undecided(WHY_EXPRESSION);
+        }
+        uint32_t parts = 0;
+        while (parts < p.count && p.parts[parts].at != i) {
+            parts++;
+        }
+        if (!parts || parts == p.count) {
+            return undecided(WHY_EXPRESSION);
+        }
+        use.qualified = true;
+        Local *alias = global ? nullptr : find_local(v.name(first), place_in_body(v, first));
+        Type outer =
+            alias && alias->kind == LOCAL_ALIAS && parts == 1 ? local_type(*alias) : type_of_path(v, p, parts, c);
+        Found f;
+        if (outer.kind == T_NAMESPACE) {
+            f.group = group(outer.symbol, name);
+            f.scope = outer.symbol;
+            if (!any_wanted(f.group, WANT_ANY, c.file)) {
+                return undecided(WHY_NOT_FOUND);
+            }
+        } else if (outer.kind == T_CLASS) {
+            outer.pointers = 0;
+            if (!find_member(outer, name, WANT_ANY, c.file, f)) {
+                if (is_generated(name) || name == n_super || name == n_this_class) {
+                    use.kind = is_generated(name) ? USE_CALL : USE_TYPE;
+                    use.called = is_generated(name);
+                    use.made = name;
+                    use.decided = true;
+                    use.owner = outer.symbol;
+                    return use;
+                }
+                return undecided(f.why == WHY_NOT_FOUND ? WHY_NO_MEMBER : f.why);
+            }
+        } else {
+            return undecided(outer.kind == T_PARAM ? WHY_DEPENDENT : outer.why ? outer.why : WHY_TYPE_UNKNOWN);
+        }
+        f.likely |= outer.likely;
+        decide(use, f, v, i, c);
+        return use;
+    }
+    if (before != TK_SCOPE) {
+        if (find_local(name, place_in_body(v, i))) {
+            return use;
+        }
+    }
+    bool is_type = false;
+    if (before != TK_SCOPE && is_template_parameter(name, c, &is_type)) {
+        return use;
+    }
+    Found f;
+    if (before == TK_SCOPE) {
+        f.group = group(0, name);
+        f.scope = 0;
+        if (!any_wanted(f.group, WANT_ANY, c.file)) {
+            return undecided(WHY_NOT_FOUND);
+        }
+    } else {
+        f = lookup(name, v.at(i + 1) == TK_SCOPE ? WANT_TYPE | WANT_NAMESPACE : WANT_ANY, c);
+    }
+    if (shared.is_macro(name)) { // the preprocessor comes first, if it is a macro here
+        bool caps = is_caps(ix.name(name)), sure = f && !f.likely;
+        uint32_t macro = macro_definition(name, c.file);
+        bool call =
+            v.at(i + 1) == '(' && macro != NONE && takes_arguments(macro); // check(x), whatever else has the name
+        if ((caps || !sure || call) && macro_here(name, c.file, sure)) {
+            use.kind = USE_MACRO;
+            use.decided = true;
+            use.called = v.at(i + 1) == '(';
+            use.symbol = macro;
+            use.likely = !reaches_macro(use.symbol, c.file);
+            return use;
+        }
+    }
+    if (!f && ix.name(name).ends_with(cbm_refs_api_tail)) {
+        use.kind = USE_MACRO;
+        use.decided = true;
+        return use;
+    }
+    if (!f) {
+        if (name == n_super || name == n_this_class || is_generated(name)) {
+            use.kind = is_generated(name) ? USE_CALL : USE_TYPE;
+            use.called = is_generated(name);
+            use.made = name;
+            use.owner = class_of_scope(c.scope, c.file);
+            use.decided = use.owner != NONE;
+            return use;
+        }
+        Reason why = f.why;
+        bool call = v.at(i + 1) == '(';
+        if (why == WHY_NOT_FOUND || !call) {
+            f = lookup_anywhere(name, WANT_ANY, c, call ? int(count_arguments(v, i + 1)) : -1);
+        }
+        if (!f) {
+            return undecided(f.why == WHY_AMBIGUOUS ? WHY_AMBIGUOUS : why);
+        }
+    }
+    decide(use, f, v, i, c);
+    return use;
+}
+
+} // namespace refs

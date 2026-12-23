@@ -134,10 +134,10 @@ static uint32_t fame_of(const ni_fame_t *fame) {
     return bits < FAME_WORST ? FAME_WORST - bits : FAME_BEST;
 }
 
-void ni_count_fame(const ni_new_file_t *file, const ni_new_symbol_t *symbol, ni_fame_t *name) {
+void ni_count_fame(const ni_new_file_t *file, const ni_decl_t *symbol, ni_fame_t *name) {
     if (symbol->flags & CBM_SYMF_FORWARD) {
         InterlockedIncrementNoFence(&name->forwards);
-    } else if (symbol->kind == CBM_SYM_FUNCTION && !symbol->scope && file->place == PLACE_OPEN) {
+    } else if (symbol->kind == CBM_SYM_FUNCTION && !symbol->shown && file->place == PLACE_OPEN) {
         InterlockedIncrementNoFence(&name->open_functions);
     }
 }
@@ -155,7 +155,7 @@ static bool is_home(const char *path, const ni_new_name_t *type) {
     return false;
 }
 
-static uint32_t size_rank(const ni_new_file_t *file, const ni_new_symbol_t *symbol, const ni_new_name_t *name) {
+static uint32_t size_rank(const ni_new_file_t *file, const ni_decl_t *symbol, const ni_new_name_t *name) {
     enum { UNKNOWN_SIZE = 1 }; /* a type named by a macro: the lines are those of the macro */
     uint32_t lines = symbol->end_line > symbol->line ? symbol->end_line - symbol->line : 0;
     if (lines >= 500 || is_home(file->path, name)) {
@@ -164,9 +164,9 @@ static uint32_t size_rank(const ni_new_file_t *file, const ni_new_symbol_t *symb
     return symbol->flags & CBM_SYMF_VIA_MACRO ? UNKNOWN_SIZE : lines >= 100 ? 1 : lines >= 20 ? 2 : 3;
 }
 
-static ni_step_t step_of(const ni_new_file_t *file, const ni_new_symbol_t *symbol, fine_t fine) {
+static ni_step_t step_of(const ni_new_file_t *file, const ni_decl_t *symbol, fine_t fine) {
     bool source_macro = (symbol->flags & CBM_SYMF_VIA_MACRO) && file->place == PLACE_SOURCE;
-    bool only_here = file->place == PLACE_SOURCE || (file->place == PLACE_INNER && symbol->scope);
+    bool only_here = file->place == PLACE_SOURCE || (file->place == PLACE_INNER && symbol->shown);
     if (symbol->flags & CBM_SYMF_FORWARD) {
         return NI_STEP_FORWARD + file->aside;
     }
@@ -186,7 +186,7 @@ static ni_step_t step_of(const ni_new_file_t *file, const ni_new_symbol_t *symbo
     return NI_STEP_DEFINITION + declared;
 }
 
-static uint32_t standing_of(const ni_new_file_t *file, const ni_new_symbol_t *symbol, fine_t fine, uint32_t fame,
+static uint32_t standing_of(const ni_new_file_t *file, const ni_decl_t *symbol, fine_t fine, uint32_t fame,
                             const ni_fame_t *name) {
     enum { WORST = 3 };
     if (file->foreign || (symbol->flags & CBM_SYMF_MIRROR)) {
@@ -198,15 +198,15 @@ static uint32_t standing_of(const ni_new_file_t *file, const ni_new_symbol_t *sy
     if (symbol->kind == CBM_SYM_METHOD) {
         return fame > FAMOUS;
     }
-    if (fine == FINE_FUNCTION && !symbol->scope && name->open_functions) {
+    if (fine == FINE_FUNCTION && !symbol->shown && name->open_functions) {
         return 0; /* the definition in a source file of what a header offers */
     }
     bool open = file->place == PLACE_OPEN;
-    bool local = symbol->scope || (fine == FINE_FUNCTION && !open && (symbol->flags & CBM_SYMF_STATIC));
+    bool local = symbol->shown || (fine == FINE_FUNCTION && !open && (symbol->flags & CBM_SYMF_STATIC));
     return (local ? 2 : 0) + !open;
 }
 
-uint16_t ni_rank_symbol(const ni_new_file_t *file, const ni_new_symbol_t *symbol, const ni_new_name_t *name,
+uint16_t ni_rank_symbol(const ni_new_file_t *file, const ni_decl_t *symbol, const ni_new_name_t *name,
                         const ni_new_name_t *scope, const ni_fame_t *fame, const ni_fame_t *scope_fame) {
     bool constructor = scope && scope->len == name->len && memcmp(scope->text, name->text, name->len) == 0;
     fine_t fine = fine_of(symbol->kind, constructor);

@@ -269,18 +269,26 @@ static uint32_t prefix_bound(const cbm_name_index_t *ix, const char *prefix, boo
     return low;
 }
 
+bool ni_files_below(const cbm_name_index_t *ix, const char *path_prefix, uint32_t *first, uint32_t *end) {
+    *first = 0;
+    *end = ix->head->files;
+    if (!path_prefix || !*path_prefix) {
+        return true;
+    }
+    char *prefix = relative_path(ix, path_prefix);
+    if (prefix) {
+        *first = prefix_bound(ix, prefix, false);
+        *end = prefix_bound(ix, prefix, true);
+    }
+    free(prefix);
+    return prefix != NULL;
+}
+
 static bool set_filters(search_t *s) {
     const cbm_name_query_t *q = s->query;
-    s->end_file = s->ix->head->files;
     s->lang = NI_NONE;
-    if (q->path_prefix && *q->path_prefix) {
-        char *prefix = relative_path(s->ix, q->path_prefix);
-        if (!prefix) {
-            return false;
-        }
-        s->first_file = prefix_bound(s->ix, prefix, false);
-        s->end_file = prefix_bound(s->ix, prefix, true);
-        free(prefix);
+    if (!ni_files_below(s->ix, q->path_prefix, &s->first_file, &s->end_file)) {
+        return false;
     }
     if (q->lang && *q->lang) {
         s->lang = NI_MAX_LANGS; /* unknown: matches no file */
@@ -421,10 +429,9 @@ static int64_t macro_beside(const cbm_name_index_t *ix, uint32_t symbol) {
         return NI_NONE;
     }
     for (uint32_t i = 0; i < file->count; i++) {
-        uint32_t other = ix->file_syms[file->first + i];
-        if (other < symbols && ix->sym_line[other] == ix->sym_line[symbol] &&
-            ni_meta_kind(ix->sym_meta[other]) == CBM_SYM_MACRO) {
-            return ni_name_of_symbol(ix, other);
+        const ni_decl_t *other = &ix->decls[file->first + i];
+        if (other->line == ix->sym_line[symbol] && other->kind == CBM_SYM_MACRO && other->name < ix->head->names) {
+            return other->name;
         }
     }
     return NI_NONE;
@@ -732,24 +739,34 @@ static const char *scope_text(CBMArena *memory, const cbm_name_index_t *ix, uint
     return text;
 }
 
-static bool fill_hit(CBMArena *memory, const cbm_name_index_t *ix, const candidate_t *c, uint32_t name,
+/* What a hit says about a symbol. */
+typedef struct {
+    uint32_t name, file, scope, line, end_line;
+    uint16_t flags;
+    uint8_t kind;
+} shown_t;
+
+static shown_t show_symbol(const cbm_name_index_t *ix, uint32_t symbol) {
+    uint32_t meta = ix->sym_meta[symbol];
+    return (shown_t){ni_name_of_symbol(ix, symbol), ix->sym_file[symbol], ix->sym_scope[symbol], ix->sym_line[symbol],
+                     ix->sym_end[symbol], (uint16_t)meta, (uint8_t)ni_meta_kind(meta)};
+}
+
+static bool fill_hit(CBMArena *memory, const cbm_name_index_t *ix, const shown_t *s, uint64_t rank,
                      cbm_name_hit_t *hit) {
-    uint32_t file = ix->sym_file[c->symbol];
-    uint32_t lang = file < ix->head->files ? ix->files[file].lang : NI_MAX_LANGS;
-    uint32_t meta = ix->sym_meta[c->symbol];
+    uint32_t lang = s->file < ix->head->files ? ix->files[s->file].lang : NI_MAX_LANGS;
     uint32_t len = 0;
-    const char *text = ni_name(ix, name, &len);
+    const char *text = s->name < ix->head->names ? ni_name(ix, s->name, &len) : "";
     bool known = lang < ix->head->langs;
-    *hit = (cbm_name_hit_t){
-        .name = cbm_arena_strndup(memory, text, len),
-        .scope = scope_text(memory, ix, ix->sym_scope[c->symbol], known ? ix->langs[lang].separator : "::"),
-        .path = cbm_arena_strdup(memory, ni_file_path(ix, file)),
-        .lang = cbm_arena_strdup(memory, known ? ix->langs[lang].name : ""),
-        .line = ix->sym_line[c->symbol],
-        .end_line = ix->sym_end[c->symbol],
-        .flags = (uint16_t)meta,
-        .kind = (uint8_t)ni_meta_kind(meta),
-        .score = 1.0f / (1.0f + (float)(c->rank >> 32) / 20.0f)};
+    *hit = (cbm_name_hit_t){.name = cbm_arena_strndup(memory, text, len),
+                            .scope = scope_text(memory, ix, s->scope, known ? ix->langs[lang].separator : "::"),
+                            .path = cbm_arena_strdup(memory, ni_file_path(ix, s->file)),
+                            .lang = cbm_arena_strdup(memory, known ? ix->langs[lang].name : ""),
+                            .line = s->line,
+                            .end_line = s->end_line,
+                            .flags = s->flags,
+                            .kind = s->kind,
+                            .score = 1.0f / (1.0f + (float)(rank >> 32) / 20.0f)};
     return hit->name && hit->scope && hit->path && hit->lang;
 }
 
@@ -777,8 +794,8 @@ static bool fill_result(search_t *s, cbm_name_result_t *out) {
     out->hits = cbm_arena_alloc(memory, (count + 1ull) * sizeof(*out->hits));
     bool done = out->hits != NULL;
     for (; done && out->count < count; out->count++) {
-        const candidate_t *c = &all[out->count];
-        done = fill_hit(memory, s->ix, c, ni_name_of_symbol(s->ix, c->symbol), &out->hits[out->count]);
+        const shown_t shown = show_symbol(s->ix, all[out->count].symbol);
+        done = fill_hit(memory, s->ix, &shown, all[out->count].rank, &out->hits[out->count]);
     }
     free(all);
     return done;
@@ -850,10 +867,9 @@ bool cbm_name_index_file_symbols(const cbm_name_index_t *ix, const char *path, c
     out->hits = cbm_arena_alloc(memory, (count + 1ull) * sizeof(*out->hits));
     bool done = out->hits != NULL;
     for (uint32_t i = 0; done && i < count; i++) {
-        candidate_t c = {.symbol = ix->file_syms[file->first + i]};
-        if (c.symbol < symbols) {
-            done = fill_hit(memory, ix, &c, ni_name_of_symbol(ix, c.symbol), &out->hits[out->count++]);
-        }
+        const ni_decl_t *d = &ix->decls[file->first + i];
+        const shown_t shown = {d->name, d->file, d->shown, d->line, d->end_line, d->flags, d->kind};
+        done = fill_hit(memory, ix, &shown, 0, &out->hits[out->count++]);
     }
     out->total = (uint64_t)out->count;
     if (!done) {

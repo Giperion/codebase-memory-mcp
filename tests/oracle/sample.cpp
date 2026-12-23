@@ -6,6 +6,7 @@
 static const char *const USAGE =
     "usage: oracle sample --units <file> --out <folder> [--seed <n>] [--headers <prefix>]... [--pick "
     "<n>:<c|h|*>:<prefix>]...\n"
+    "                     [--exclude <list of files>]...\n"
     "  --headers takes all headers below a folder, --pick n random files: c = compiled files, h = headers.\n"
     "  A prefix may be a list a,b,c; one that starts with * may stand anywhere in the path.\n"
     "  Third-party files are taken only when the prefix contains \"ThirdParty\".\n"
@@ -25,21 +26,20 @@ static bool is_source(const SourceUnit &unit, char role) {
     return role == 'h' ? header : role == 'c' ? unit.role == 'c' : header || unit.role == 'c';
 }
 
-static void pick(const UnitIndex &index, const std::string &spec, uint64_t seed, std::set<std::string> &chosen) {
+static void pick(const UnitIndex &index, const std::string &spec, uint64_t seed, const std::set<std::string> &excluded,
+                 std::set<std::string> &chosen) {
     size_t first = spec.find(':'), second = spec.find(':', first + 1);
     size_t wanted = strtoull(spec.c_str(), nullptr, 10);
     std::string prefixes = spec.substr(second + 1);
-    std::vector<std::pair<uint64_t, std::string>> candidates;
+    Strings candidates;
     for (const SourceUnit &u : index.units) {
-        if (is_source(u, spec[first + 1]) && matches(u.path, prefixes) && !chosen.count(u.path)) {
-            candidates.push_back({fnv1a(u.path, seed), u.path});
+        if (is_source(u, spec[first + 1]) && matches(u.path, prefixes) && !chosen.count(u.path) &&
+            !excluded.count(u.path)) {
+            candidates.push_back(u.path);
         }
     }
-    std::sort(candidates.begin(), candidates.end());
-    candidates.resize(std::min(wanted, candidates.size()));
-    for (auto &[hash, path] : candidates) {
-        chosen.insert(path);
-    }
+    keep_random(candidates, wanted, seed);
+    chosen.insert(candidates.begin(), candidates.end());
     printf("%6zu files for %s\n", candidates.size(), spec.c_str());
 }
 
@@ -51,12 +51,20 @@ int sample_command(const Options &options) {
         return 2;
     }
     uint64_t seed = fnv1a(options.get("seed", "1"));
-    std::set<std::string> chosen;
+    std::set<std::string> chosen, excluded;
+    for (const std::string &list : options.all("exclude")) {
+        Strings files = read_lines(list);
+        if (files.empty()) {
+            fprintf(stderr, "cannot read %s\n", list.c_str());
+            return 2;
+        }
+        excluded.insert(files.begin(), files.end());
+    }
     for (const std::string &prefix : options.all("headers")) {
-        pick(index, "1000000:h:" + prefix, seed, chosen);
+        pick(index, "1000000:h:" + prefix, seed, excluded, chosen);
     }
     for (const std::string &spec : options.all("pick")) {
-        pick(index, spec, seed, chosen);
+        pick(index, spec, seed, excluded, chosen);
     }
     std::string all, dev, holdout;
     for (const std::string &path : chosen) {

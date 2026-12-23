@@ -39,5 +39,8 @@ const cbm_lang_module_t *cbm_source_lang(const char *path, const cbm_source_t *s
 
 /* Runs lang->scan(). False if it crashed; the sink then holds nothing and is safe to use again. */
 bool cbm_source_scan(const cbm_lang_module_t *lang, const char *path, const cbm_source_t *source, cbm_sym_sink_t *sink);
+/* The same, and then lang->tokenize() if the language has it. */
+bool cbm_source_scan_tokens(const cbm_lang_module_t *lang, const char *path, const cbm_source_t *source,
+                            cbm_sym_sink_t *sink, cbm_token_sink_t *tokens);
 
 #endif

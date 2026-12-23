@@ -1,5 +1,6 @@
-/* The name index: every symbol of a project in one memory-mapped file, searched by a fragment of the name. Built
- * before and independently of the call graph. */
+/* The index of a project in one memory-mapped file: every symbol, searched here by a fragment of the name, and the
+ * tokens of every source, from which refs/refs.h answers who uses a symbol. Built before and independently of the call
+ * graph. */
 #ifndef CBM_NAME_INDEX_H
 #define CBM_NAME_INDEX_H
 
@@ -11,11 +12,13 @@ typedef struct cbm_name_index cbm_name_index_t;
 
 /* ---- building: shards are filled by different threads at the same time ---- */
 cbm_name_builder_t *cbm_name_builder_new(int shards, const char *root);
-/* Copies what it needs; the sink can be reset afterwards. */
+/* Copies what it needs; the sinks can be reset afterwards. `tokens` belongs to the same symbols; NULL if the language
+ * has no references. */
 bool cbm_name_builder_add(cbm_name_builder_t *b, int shard, const cbm_listed_file_t *file,
-                          const cbm_lang_module_t *lang, const cbm_symbol_t *symbols, uint32_t count);
-/* Takes over the symbols of a file from the previous index without scanning it again; its marks (project, plugin, third
- * party) are the new ones. */
+                          const cbm_lang_module_t *lang, const cbm_symbol_t *symbols, uint32_t count,
+                          const cbm_token_sink_t *tokens);
+/* Takes over a file from the previous index without scanning it again; its marks (project, plugin, third party) are the
+ * new ones. The previous index must be the same for all files, and stay open until the builder is freed. */
 bool cbm_name_builder_reuse(cbm_name_builder_t *b, int shard, const cbm_name_index_t *old,
                             const cbm_listed_file_t *file);
 /* The folder of the game project, relative to the root: all files below it get CBM_FILEF_PROJECT. NULL = none. */
@@ -25,11 +28,14 @@ bool cbm_name_builder_is_same(const cbm_name_builder_t *b, const cbm_name_index_
 /* Writes a temporary file next to `path` and renames it over `path`; readers of the old file are not disturbed. */
 bool cbm_name_builder_finish(cbm_name_builder_t *b, const char *path);
 void cbm_name_builder_free(cbm_name_builder_t *b);
+/* An index can be read as soon as it is finished; it gets to the disk in the background. Waits for that. Happens by
+ * itself when the program ends. */
+void cbm_name_index_settle(void);
 
 /* ---- reading ---- */
 cbm_name_index_t *cbm_name_index_open(const char *path); /* NULL if missing, damaged or of another version */
-/* Reads the whole file and compares its checksum. Opening does not, for the sake of the searches; so check an index
- * before its data goes on into a new one. */
+/* Reads the whole file and compares its checksum. Opening does not, for the sake of the searches, which can live with
+ * damage; so check an index before its data goes on into a new one or is used for references. */
 bool cbm_name_index_verify(const cbm_name_index_t *ix);
 void cbm_name_index_close(cbm_name_index_t *ix);
 /* Deletes the file even while other processes have it open; they keep what they see. True if there is none. */

@@ -183,6 +183,7 @@ struct cbm_pipeline {
     atomic_int *cancelled;
     bool background;                         /* reserve CPU headroom when no user is waiting */
     const cbm_source_selection_t *selection; /* NULL: the walk of discover.c decides */
+    bool without_c_family;                   /* see cbm_pipeline_leave_out_c_family() */
 
     /* Indexing state (set during run) */
     cbm_gbuf_t *gbuf;
@@ -403,6 +404,12 @@ void cbm_pipeline_set_selection(cbm_pipeline_t *p, const cbm_source_selection_t 
     }
 }
 
+void cbm_pipeline_leave_out_c_family(cbm_pipeline_t *p) {
+    if (p) {
+        p->without_c_family = true;
+    }
+}
+
 static int compare_texts(const void *left, const void *right) {
     return strcmp(*(char *const *)left, *(char *const *)right);
 }
@@ -432,6 +439,19 @@ int cbm_pipeline_relpath_is_excluded(const char *rel_path, char *const *excluded
     return 0;
 }
 
+static void drop_c_family(cbm_file_info_t *files, int *count) {
+    int kept = 0;
+    for (int i = 0; i < *count; i++) {
+        if (files[i].language == CBM_LANG_C || files[i].language == CBM_LANG_CPP) {
+            free(files[i].path);
+            free(files[i].rel_path);
+        } else {
+            files[kept++] = files[i];
+        }
+    }
+    *count = kept;
+}
+
 int cbm_pipeline_discover(const cbm_pipeline_t *p, cbm_index_mode_t mode, cbm_file_info_t **out,
                           int *count, char ***excluded, int *excluded_count,
                           cbm_ignored_file_t **ignored, int *ignored_count, int *ignored_total) {
@@ -441,6 +461,9 @@ int cbm_pipeline_discover(const cbm_pipeline_t *p, cbm_index_mode_t mode, cbm_fi
                                          excluded_count, ignored, ignored_count, ignored_total)
                  : cbm_discover_ex2(p->repo_path, &opts, out, count, excluded, excluded_count,
                                     ignored, ignored_count, ignored_total);
+    if (rc == 0 && p->without_c_family) {
+        drop_c_family(*out, count);
+    }
     if (rc == 0 && *excluded_count > 1) {
         qsort(*excluded, (size_t)*excluded_count, sizeof(**excluded), compare_texts);
     }
@@ -449,8 +472,12 @@ int cbm_pipeline_discover(const cbm_pipeline_t *p, cbm_index_mode_t mode, cbm_fi
 
 bool cbm_pipeline_deselects(const cbm_pipeline_t *p, const char *rel_path) {
     const char *slash = strrchr(rel_path, '/');
+    CBMLanguage lang = cbm_language_for_filename(slash ? slash + 1 : rel_path);
+    if (p->without_c_family && (lang == CBM_LANG_C || lang == CBM_LANG_CPP)) {
+        return true;
+    }
     return p->selection && !cbm_discover_mode_skips(rel_path, p->requested_mode) &&
-           cbm_language_for_filename(slash ? slash + 1 : rel_path) != CBM_LANG_COUNT;
+           lang != CBM_LANG_COUNT;
 }
 
 /* Bad files are left out by the discovery; the report names them as skipped. */

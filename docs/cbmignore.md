@@ -8,17 +8,19 @@ subdirectories are not read.
 It applies at **file discovery time** — the directory walk that selects files
 for parsing. Every indexing path uses the same discovery: the initial
 `index_repository`, manual re-indexing, and background auto-sync. A path
-matched by `.cbmignore` never enters the graph. Changes to `.cbmignore` take
-effect on the next (re-)index.
+matched by `.cbmignore` never enters an index. For C and C++ a change of
+`.cbmignore` takes effect with the next question, for C# and Rust with the next
+update of their graph.
 
 Unlike `.gitignore`, it has no effect on git itself — it only shapes what the
 indexer sees. Commit it to share indexing excludes with your team, or list it
 in `.gitignore` to keep personal excludes untracked.
 
-Both stages, the name index and the call graph, read the same files.
+The index of C and C++ and the graph of C# and Rust follow the same rules.
 
 To verify it works: directory subtrees skipped during discovery are reported
-in the `index_repository` response under `excluded`
+by `index_status` with `diagnostics=summary` under `not_indexed`, and on the command
+line in the `index_repository` response under `excluded`
 (`{"dirs": [up to 25 paths], "count": <total>, "truncated": <bool>}`).
 
 ## Syntax
@@ -84,7 +86,7 @@ see `uproject` and `third_party` in the [README](../README.md); a folder brought
 A file is left out when `.cbmignore` matches it or when its name says that it is generated
 (`*.generated.h`, `*.gen.cpp`, `*.g.cs` ...). A `.gitignore` rule for single files has no effect. The modes
 `moderate` and `fast` leave more files out of the graph (`docs`, `examples`, `testdata` ...), not out
-of the names. Links are not followed.
+of the index of C and C++. Links are not followed.
 
 Within `.cbmignore` the last matching pattern wins, so `!pattern` brings back something an earlier
 line excluded. A file whose folder is left out cannot be brought back; negate the folder.

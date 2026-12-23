@@ -31,9 +31,9 @@ typedef struct {
 
 /* Sets the marks of a file. `project`: folder of the game project, "." for the root itself, NULL for none. */
 void ni_rank_file(ni_new_file_t *file, const char *project);
-void ni_count_fame(const ni_new_file_t *file, const ni_new_symbol_t *symbol, ni_fame_t *name);
+void ni_count_fame(const ni_new_file_t *file, const ni_decl_t *symbol, ni_fame_t *name);
 /* step << NI_DETAIL_BITS | detail. `scope` and `scope_fame` belong to the innermost scope; NULL at file level. */
-uint16_t ni_rank_symbol(const ni_new_file_t *file, const ni_new_symbol_t *symbol, const ni_new_name_t *name,
+uint16_t ni_rank_symbol(const ni_new_file_t *file, const ni_decl_t *symbol, const ni_new_name_t *name,
                         const ni_new_name_t *scope, const ni_fame_t *fame, const ni_fame_t *scope_fame);
 
 #endif

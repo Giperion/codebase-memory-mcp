@@ -177,6 +177,7 @@ TEST(names_stage_scans_once_and_reuses_what_did_not_change) {
 
 /* All bytes of the index file; free() them. */
 static char *index_bytes(const fixture_t *fx, size_t *size) {
+    cbm_name_index_settle();
     int64_t bytes = cbm_file_size(fx->index);
     char *data = calloc(1, bytes > 0 ? (size_t)bytes : 1);
     FILE *file = cbm_fopen(fx->index, "rb");
@@ -683,7 +684,7 @@ TEST(find_symbol_works_without_a_graph) {
 
     ASSERT_TRUE(answers(srv, "list_projects", "{}", "small"));
     ASSERT_TRUE(answers(srv, "index_status", "{\"project\":\"small\"}", "names_only"));
-    ASSERT_TRUE(answers(srv, "search_graph", "{\"project\":\"small\",\"query\":\"x\"}", "no call graph"));
+    ASSERT_TRUE(answers(srv, "search_graph", "{\"project\":\"small\",\"query\":\"x\"}", "no graph of C# and Rust"));
     ASSERT_TRUE(
         answers(srv, "get_file_outline", "{\"project\":\"small\",\"file_path\":\"Source/World.h\"}", "UWorld::Tick"));
     cbm_mcp_server_t *other = cbm_mcp_server_new(NULL); /* has the index open while it is deleted */

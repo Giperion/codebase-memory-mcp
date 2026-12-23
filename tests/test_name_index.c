@@ -5,10 +5,11 @@
 #include <stdint.h>
 
 #include "names/name_index.h"
+#include "names/name_internal.h"
 #include "names/name_match.h"
 
-static const cbm_lang_module_t cpp = {"c++", NULL, "::", NULL};
-static const cbm_lang_module_t csharp = {"c#", NULL, ".", NULL};
+static const cbm_lang_module_t cpp = {.name = "c++", .scope_separator = "::"};
+static const cbm_lang_module_t csharp = {.name = "c#", .scope_separator = "."};
 
 /* ---- a small code base ---- */
 
@@ -110,7 +111,7 @@ static bool add_rows(cbm_name_builder_t *b, int shard, const row_t *rows, uint32
         symbols[i] = to_symbol(&rows[i]);
     }
     cbm_listed_file_t file = listed(rows, count);
-    return cbm_name_builder_add(b, shard, &file, &cpp, symbols, count);
+    return cbm_name_builder_add(b, shard, &file, &cpp, symbols, count, NULL);
 }
 
 /* `step` changes which shard gets which file. */
@@ -586,9 +587,9 @@ TEST(name_index_takes_marks_from_the_listing) {
         }
         ASSERT_TRUE(cbm_name_builder_set_project(b, step == 2 ? "B" : NULL));
         ASSERT_EQ(cbm_name_builder_is_same(b, old), step == 0);
-        cbm_name_index_close(old);
         ASSERT_TRUE(cbm_name_builder_finish(b, index_path));
         cbm_name_builder_free(b);
+        cbm_name_index_close(old);
         cbm_name_index_t *ix = cbm_name_index_open(index_path);
         cbm_name_result_t r = find(ix, "run");
         ASSERT_EQ(r.count, 2);
@@ -861,12 +862,12 @@ static bool write_scopes(void) {
                                       symbol("Run", NULL, 1, CBM_SYM_METHOD)};
     cbm_name_builder_t *b = cbm_name_builder_new(2, NULL);
     cbm_listed_file_t file = {.path = "a.cpp", .size = 1, .mtime = 1};
-    bool done = cbm_name_builder_add(b, 0, &file, &cpp, in_cpp, sizeof(in_cpp) / sizeof(in_cpp[0]));
+    bool done = cbm_name_builder_add(b, 0, &file, &cpp, in_cpp, sizeof(in_cpp) / sizeof(in_cpp[0]), NULL);
     file.path = "b.cs";
-    done = done && cbm_name_builder_add(b, 1, &file, &csharp, in_csharp, 3);
+    done = done && cbm_name_builder_add(b, 1, &file, &csharp, in_csharp, 3, NULL);
     file.path = "empty.h";
-    done = done && cbm_name_builder_add(b, 1, &file, &cpp, NULL, 0);
-    done = done && !cbm_name_builder_add(b, 2, &file, &cpp, NULL, 0); /* no such shard */
+    done = done && cbm_name_builder_add(b, 1, &file, &cpp, NULL, 0, NULL);
+    done = done && !cbm_name_builder_add(b, 2, &file, &cpp, NULL, 0, NULL); /* no such shard */
     done = done && cbm_name_builder_finish(b, index_path);
     cbm_name_builder_free(b);
     return done;
@@ -919,6 +920,7 @@ static bool write_file(const char *path, const char *data, size_t size) {
 }
 
 static bool same_files(const char *a, const char *b) {
+    cbm_name_index_settle();
     size_t a_size = 0;
     size_t b_size = 0;
     char *a_data = read_all(a, &a_size);
@@ -949,7 +951,7 @@ TEST(name_index_does_not_depend_on_the_order_of_languages) {
         cbm_name_builder_t *b = cbm_name_builder_new(1, "");
         for (int k = 0; k < 2; k++) {
             int file = k ^ i;
-            ASSERT_TRUE(cbm_name_builder_add(b, 0, &files[file], file ? &csharp : &cpp, &one, 1));
+            ASSERT_TRUE(cbm_name_builder_add(b, 0, &files[file], file ? &csharp : &cpp, &one, 1, NULL));
         }
         snprintf(paths[i], sizeof(paths[i]), "%s/%d.names", test_dir, i);
         ASSERT_TRUE(cbm_name_builder_finish(b, paths[i]));
@@ -984,9 +986,9 @@ TEST(name_index_reuses_unchanged_files) {
     ASSERT_FALSE(cbm_name_builder_reuse(b, 0, old, &unknown));
     ASSERT_FALSE(cbm_name_index_file_current(old, &unknown));
     ASSERT_FALSE(cbm_name_builder_is_same(b, old)); /* some files were scanned again */
-    cbm_name_index_close(old);                      /* before finish: the builder has copies */
     ASSERT_TRUE(cbm_name_builder_finish(b, other));
     cbm_name_builder_free(b);
+    cbm_name_index_close(old);
     ASSERT_TRUE(same_files(index_path, other));
     th_cleanup(test_dir);
     PASS();
@@ -1042,6 +1044,8 @@ static void use_damaged(const char *path) {
     cbm_name_index_close(ix);
 }
 
+enum { SETTLED_AT = offsetof(ni_header_t, settled) };
+
 /* What the stage does before it copies from an old index. */
 static bool passes_check(const char *path) {
     cbm_name_index_t *ix = cbm_name_index_open(path);
@@ -1060,7 +1064,7 @@ TEST(name_index_survives_damage) {
         ASSERT_TRUE(write_file(index_path, data, cut));
         ASSERT_NULL(cbm_name_index_open(index_path));
     }
-    static const int in_header[] = {0, 8, 16, 24, 40, 60}; /* magic, version, size ... */
+    static const int in_header[] = {0, 8, 16, 24, 32, 60}; /* magic, version, size ... */
     for (int i = 0; i < 6; i++) {
         data[in_header[i]] ^= 1;
         ASSERT_TRUE(write_file(index_path, data, size));
@@ -1073,6 +1077,9 @@ TEST(name_index_survives_damage) {
         size_t len = 1 + next_random(&state) % (i % 2 ? 4 : 200);
         char saved[200];
         len = at + len > size ? size - at : len;
+        if (at < SETTLED_AT + sizeof(uint64_t) && at + len > SETTLED_AT) {
+            continue; /* not part of the checksum, see the next test */
+        }
         memcpy(saved, data + at, len);
         for (size_t k = 0; k < len; k++) {
             data[at + k] = i % 3 ? (char)next_random(&state) : (char)0xFF;
@@ -1082,6 +1089,44 @@ TEST(name_index_survives_damage) {
         ASSERT_EQ(passes_check(index_path), !changed);
         use_damaged(index_path);
         memcpy(data + at, saved, len);
+    }
+    free(data);
+    th_cleanup(test_dir);
+    PASS();
+}
+
+/* A power failure can leave holes in a file that was not on the disk yet. The next start of the system looks for them. */
+TEST(name_index_looks_for_holes_after_a_restart) {
+    ASSERT_TRUE(make_dir());
+    ASSERT_TRUE(write_rows(index_path, unreal, UNREAL_ROWS, 2, 1));
+    cbm_name_index_settle();
+    size_t size = 0;
+    char *data = read_all(index_path, &size);
+    ASSERT_NOT_NULL(data);
+    uint64_t *settled = (uint64_t *)(void *)(data + SETTLED_AT);
+    ASSERT_EQ(*settled, NI_SETTLED);
+    const struct {
+        uint64_t settled;
+        bool hole, opens;
+    } cases[] = {{NI_SETTLED, true, true}, /* searches bear it, and the rest checks for itself */
+                 {ni_system_start(), true, true},
+                 {ni_system_start() - 86400, true, false},
+                 {ni_system_start() - 86400, false, true}};
+    memset(data + size - 400, 0xAB, 4); /* so that there is something to lose */
+    for (int i = 0; i < 4; i++) {
+        char *copy = malloc(size);
+        ASSERT_NOT_NULL(copy);
+        memcpy(copy, data, size);
+        ni_header_t *head = (ni_header_t *)(void *)copy;
+        head->body = ni_body_checksum(head, copy);
+        head->checksum = ni_checksum(head, copy);
+        head->settled = cases[i].settled;
+        memset(copy + size - 400, cases[i].hole ? 0 : 0xAB, 4);
+        ASSERT_TRUE(write_file(index_path, copy, size));
+        free(copy);
+        cbm_name_index_t *ix = cbm_name_index_open(index_path);
+        ASSERT_EQ(ix != NULL, cases[i].opens);
+        cbm_name_index_close(ix);
     }
     free(data);
     th_cleanup(test_dir);
@@ -1202,5 +1247,6 @@ SUITE(name_index) {
     RUN_TEST(name_index_reuses_unchanged_files);
     RUN_TEST(name_index_empty);
     RUN_TEST(name_index_survives_damage);
+    RUN_TEST(name_index_looks_for_holes_after_a_restart);
     RUN_TEST(name_index_replaced_under_another_process);
 }

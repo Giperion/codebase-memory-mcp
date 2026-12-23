@@ -24,6 +24,8 @@
 // Targets outside of the source tree (system headers, generated code) and functions declared by a macro are not judged,
 // and neither are calls in templates that libclang cannot resolve; those with candidates want one of that name.
 // For a namespace any place that opens it is right.
+// Of fields the rows "field: read" and "field: written" also want the right kind: a tool that knows the field but calls
+// "x = 1" a read is wrong there, and so is one that calls "f(x)" a write. "x[0] = 1" may be either.
 // Superfluous answers are counted only in files without errors, and not in code that the preprocessor switched off.
 #pragma once
 #include "links.h"
@@ -68,8 +70,10 @@ struct Report {
     size_t silent = 0;
 };
 // Names of the rows that have a limit.
-extern const char *const NAMED_CALLS, *const DECLARED_OBJECTS, *const OPERATORS, *const MACROS, *const QUALIFIERS,
-                                                                                                    *const IN_ARGUMENTS;
+extern const char *const NAMED_CALLS,
+    *const DECLARED_OBJECTS, *const OPERATORS, *const MACROS, *const QUALIFIERS, *const IN_ARGUMENTS,
+                                                                                     *const FIELDS_READ,
+                                                                                         *const FIELDS_WRITTEN;
 
 // The reference files of a list, and what can be said about a symbol with the help of all of them.
 class References {

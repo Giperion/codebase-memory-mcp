@@ -550,6 +550,15 @@ class Walker {
         return "read";
     }
 
+    // libclang names a member like this in front of a constructor's body, in "{.Name = 1}" and in offsetof(T, Name).
+    // Only the last one writes nothing.
+    const char *named_member(const Frame &f) const {
+        CXCursor p = f.cursor;
+        size_t start = position(clang_getRangeStart(clang_getCursorExtent(p))).offset;
+        bool braced = start < code_.size() && (code_[start] == '.' || code_[start] == '[');
+        return p.kind == CXCursor_UnexposedExpr && !braced ? "read" : "write";
+    }
+
     void function_named(CXCursor function, const Position &p, const Frame &f) {
         std::string name = take(clang_getCursorSpelling(function));
         if (!in_main(p) || (is_symbolic(name) && text_.compare(p.offset, 8, "operator") != 0)) {
@@ -589,7 +598,7 @@ class Walker {
         if (r.kind == CXCursor_EnumConstantDecl) {
             kind = "enum";
         } else if (r.kind == CXCursor_FieldDecl) {
-            kind = c.kind == CXCursor_MemberRef ? "write" : access(c, &f);
+            kind = c.kind == CXCursor_MemberRef ? named_member(f) : access(c, &f);
         } else if (r.kind == CXCursor_VarDecl && clang_getCursorLinkage(r) != CXLinkage_NoLinkage) {
             kind = access(c, &f);
         } else if (is_type(r.kind)) {

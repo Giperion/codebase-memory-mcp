@@ -1539,17 +1539,360 @@ static const char slate_cpp[] =
 TEST(rules_names_that_a_macro_makes_belong_to_the_member) {
     tree_t t;
     ASSERT_TRUE(open_source(&t, slate_cpp));
-    ASSERT_STR_EQ(uses(&t, "SBox::FArguments::Text"), "13>14, value 19>14, 21>14, 22>14");
+    ASSERT_STR_EQ(uses(&t, "SBox::FArguments::Text"), "value 13>14, value 19>14, 21>14, 22>14");
     ASSERT_STR_EQ(uses(&t, "SBox::Text"), "value 19>17");
     /* The made name leads to the member. */
     ASSERT_STR_EQ(targets(&t, "Text_Lambda"), "SBox::FArguments::Text 14");
     ASSERT_STR_EQ(targets(&t, "SBox::FArguments::_Text"), "SBox::FArguments::Text 14");
     ASSERT_STR_EQ(targets(&t, "Text_Other"), "");
     ASSERT_STR_EQ(targets(&t, "_Text"), "_Text 25, SBox::FArguments::Text 14"); /* both have the name */
-    ASSERT_STR_EQ(uses(&t, "_Text"), "13>14, value 19>14, 21>14, 22>14");
+    ASSERT_STR_EQ(uses(&t, "_Text"), "value 13>14, value 19>14, 21>14, 22>14");
     const char *tip = uses(&t, "Tip_Lambda");
     ASSERT_NOT_NULL(strstr(tip, "19>"));
     ASSERT_NOT_NULL(strstr(tip, "23>"));
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- who writes a value ---- */
+
+static const char *writers(const tree_t *t, const char *name) {
+    return ask_with(t, cbm_refs_uses, (cbm_ref_query_t){.name = name, .writes = true});
+}
+
+/* In front of a constructor's body the member is meant, whatever the parameters are called. */
+TEST(rules_a_parameter_does_not_hide_the_member) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "#define X(a, b) a\n"
+                                "#define QUIET\n"
+                                "struct FBase { FBase(int); int Below; };\n"
+                                "struct FHost : FBase {\n"
+                                "    int Count, Next; int X;\n"
+                                "    FHost(int FBase, int Count, int Next, int X) noexcept(sizeof(Count) > 1)\n"
+                                "        : FBase(FBase),\n"
+                                "          Count(Count)\n"
+                                "#if WITH_EDITOR\n"
+                                "        QUIET\n"
+                                "        , Next{Next}\n"
+                                "#endif\n"
+                                "        , X(X)\n"
+                                "    {\n"
+                                "        Count = 1;\n"
+                                "    }\n"
+                                "    int Read(int Step) const {\n"
+                                "        auto Late = [Count = Count, Step] { return Count + Step; };\n"
+                                "        auto Other = [&Next(Next)] { return Next; };\n"
+                                "        for (int Next : Next) { Step += Next; }\n"
+                                "        return X + Late() + Other();\n"
+                                "    }\n"
+                                "};\n"));
+    ASSERT_STR_EQ(uses(&t, "FHost::Count"), "value 8>5, value 18>5");
+    ASSERT_STR_EQ(writers(&t, "FHost::Count"), "value 8>5");
+    ASSERT_STR_EQ(uses(&t, "FHost::Next"), "value 11>5, value 19>5, value 20>5");
+    ASSERT_STR_EQ(uses(&t, "FHost::X"), "value 13>5, value 21>5"); /* and not the macro of this name */
+    ASSERT_STR_EQ(callers(&t, "FBase::FBase"), "construct 7>3");
+    close_tree(&t);
+    PASS();
+}
+
+/* A reference is bound to an object that is there already. */
+TEST(rules_a_reference_is_no_object) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FCache { FCache(); FCache(const FCache &); };\n"
+                                "struct FUser {\n"
+                                "    FCache &One; const FCache &Two; FCache &&Three; FCache Own;\n"
+                                "    FUser(FCache &In) : One(In),\n"
+                                "        Two(In),\n"
+                                "        Three(In),\n"
+                                "        Own(In) {}\n"
+                                "};\n"));
+    ASSERT_STR_EQ(callers(&t, "FCache::FCache"), "construct 7>1");
+    ASSERT_STR_EQ(callers(&t, "FCache"), "construct 7>1");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_what_an_assignment_changes) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FIn { int Deep; }; struct A {\n"
+                                "    unsigned x; int *p; FIn in; FIn list[2]; A *next;\n"
+                                "    void Run(A *a, int b) {\n"
+                                "        x >>= 1;\n"
+                                "        x <<= 1;\n"
+                                "        a->x >>= b;\n"
+                                "        (x) = 3;\n"
+                                "        if (x) ++b;\n"
+                                "        *p = 4;\n"
+                                "        p = &b;\n"
+                                "        ++in.Deep;\n"
+                                "        --a->list[b].Deep;\n"
+                                "        ++a->next->x;\n"
+                                "        if (TBox<x> >= b) { b = x; }\n"
+                                "    }\n"
+                                "};\n"));
+    ASSERT_STR_EQ(writers(&t, "A::x"), "value 4>2, value 5>2, value 6>2, value 7>2, value 13>2");
+    ASSERT_STR_EQ(writers(&t, "A::p"), "value 10>2");
+    ASSERT_STR_EQ(writers(&t, "A::in"), "");
+    ASSERT_STR_EQ(writers(&t, "A::next"), "");
+    ASSERT_STR_EQ(writers(&t, "FIn::Deep"), "value 11>1, value 12>1");
+    close_tree(&t);
+    PASS();
+}
+
+/* What a macro does with its argument stands in its text. */
+TEST(rules_a_macro_that_assigns_to_its_argument) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "#define MARK(c, name) Mark(#c, name)\n"
+                                "#define SET_AND_MARK(c, name, value) \\\n"
+                                "    do { if (name != value) { name = value; MARK(c, name); } } while (0)\n"
+                                "#define SET_THIS(name, value) SET_AND_MARK(A, this->name, value)\n"
+                                "#define GROW(name) ++name\n"
+                                "#define DECLARE(name) int name = 0\n"
+                                "#define POINT(name) *name = 0\n"
+                                "#define PASTE(name) Own##name = 0\n"
+                                "struct A { int x, *p; bool OwnX; int Own; };\n"
+                                "struct B : A { void Run(A *a, int b) {\n"
+                                "    SET_AND_MARK(A, x, b);\n"
+                                "    SET_AND_MARK(A, a->x, b);\n"
+                                "    SET_THIS(x, 1);\n"
+                                "    GROW(x);\n"
+                                "    MARK(A, x);\n"
+                                "    SET_AND_MARK(A, b, x);\n"
+                                "    POINT(p);\n"
+                                "    SET_AND_MARK(A, b, Take(x));\n"
+                                "} void Other() { DECLARE(x); } };\n"));
+    ASSERT_STR_EQ(writers(&t, "A::x"), "value 11>9, value 12>9, value 13>9, value 14>9");
+    ASSERT_STR_EQ(writers(&t, "A::p"), "");
+    close_tree(&t);
+    PASS();
+}
+
+/* The places that may let somebody else change the value are counted. */
+TEST(rules_what_may_change_a_value_out_of_sight) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FList { int Num() const; void Add(int); int Size; };\n"
+                                "struct FArchive {}; FArchive &operator<<(FArchive &, FList &);\n"
+                                "void Read(const FList &); void Fill(FList &); void Point(FList *); void Copy(FList);\n"
+                                "struct A { FList List;\n"
+                                "    FList &Get() { return List; }\n" /* handed */
+                                "    const FList &See() { return List; }\n"
+                                "    void Run(FArchive &Ar) {\n"
+                                "        Read(List); Copy(List);\n"
+                                "        Fill(List);\n"   /* handed */
+                                "        Point(&List);\n" /* handed */
+                                "        const FList &One = List;\n"
+                                "        FList &Two = List;\n" /* handed */
+                                "        Ar << List;\n"        /* handed */
+                                "        int N = List.Num() + List.Size;\n"
+                                "        List.Add(1);\n"   /* inside */
+                                "        List.Size = 2;\n" /* inside */
+                                "        List = FList();\n"
+                                "    }\n"
+                                "};\n"));
+    cbm_ref_query_t query = {.name = "A::List", .limit = 10, .writes = true};
+    ASSERT_STR_EQ(writers(&t, "A::List"), "value 17>4");
+    const char *why = gaps(&t, cbm_refs_uses, query);
+    ASSERT_NOT_NULL(strstr(why, "5 places hand it to a reference, a pointer or a function that may change it, 2 change "
+                                "a member of it"));
+    query.name = "FList::Size";
+    ASSERT_NULL(strstr(gaps(&t, cbm_refs_uses, query), "places hand it"));
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- macros that make an object ---- */
+
+static const char widgets_cpp[] = "template <class T> class TSharedRef { public: T *operator->(); };\n"
+                                  "class SBase { public: struct FArguments {}; void Construct(const FArguments &); };\n"
+                                  "class SBox : public SBase { public: void Construct(const FArguments &);\n"
+                                  "    void Construct(const FArguments &, int); };\n"
+                                  "class SPlain : public SBox {};\n"
+                                  "class SOther : public SBase { public: void Construct(const FArguments &); };\n"
+                                  "#define SNew(T, ...) Make<T>(__VA_ARGS__) <<= T::FArguments()\n"
+                                  "#define SAssignNew(To, T, ...) Make<T>(__VA_ARGS__).Expose(To) <<= T::FArguments()\n"
+                                  "#define SArgumentNew(In, T, ...) Make<T>(__VA_ARGS__) <<= In\n"
+                                  "struct FHost { SBox *Field; void Build() {\n"
+                                  "    SNew(SBox);\n"
+                                  "    SNew(SPlain).Text(1);\n"
+                                  "    SAssignNew(Field, SBox, 5);\n"
+                                  "    SArgumentNew(Field, ::SBox);\n"
+                                  "    SNew(SOther);\n"
+                                  "    SNew(SUnknown);\n"
+                                  "#if ONE\n    if (Field) {\n#else\n    if (SNew(SOther)) {\n#endif\n    }\n"
+                                  "    Other(SBox);\n"
+                                  "} };\n"
+                                  "void SBox::Construct(const FArguments &) { Prepare(); }\n"
+                                  "void Prepare() {}\n"
+                                  "void Open(FHost &Host) { Host.Build(); }\n";
+
+TEST(rules_a_macro_calls_a_method_of_what_it_makes) {
+    tree_t t;
+    cbm_ref_result_t r;
+    ASSERT_TRUE(open_source(&t, widgets_cpp));
+    /* Also for a class that inherits the method, and the overload with the arguments that follow. */
+    ASSERT_STR_EQ(callers(&t, "SBox::Construct"), "11>3, 12>3, 13>4, 14>3");
+    ASSERT_STR_EQ(callers(&t, "SOther::Construct"), "15>6");
+    ASSERT_STR_EQ(callers(&t, "SBase::Construct"), "");
+    cbm_ref_query_t query = {.name = "SOther::Construct", .limit = 10};
+    ASSERT_NOT_NULL(
+        strstr(gaps(&t, cbm_refs_callers, query), "2 places of SNew, SAssignNew, SArgumentNew may call it"));
+    /* The object is written to the first argument. */
+    ASSERT_STR_EQ(writers(&t, "FHost::Field"), "value 13>10");
+    /* Chains go through them, up and down. */
+    query.name = "Prepare";
+    ASSERT_TRUE(cbm_refs_chain(t.refs, &query, 3, false, &r));
+    ASSERT_EQ(r.count, 3);
+    ASSERT_STR_EQ(r.hits[0].around->name, "Construct");
+    ASSERT_STR_EQ(r.hits[1].around->name, "Build");
+    ASSERT_STR_EQ(r.hits[2].around->name, "Open");
+    cbm_ref_result_free(&r);
+    query.name = "Open";
+    ASSERT_TRUE(cbm_refs_chain(t.refs, &query, 3, true, &r));
+    bool prepared = false;
+    for (int i = 0; i < r.count; i++) {
+        prepared |= r.hits[i].level == 3 && strcmp(r.hits[i].to->name, "Prepare") == 0;
+    }
+    ASSERT_TRUE(prepared);
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- classes that are only declared ---- */
+
+static const char *certainty_of(const tree_t *t, const char *name, const char *path) {
+    static char text[CBM_SZ_1K];
+    cbm_ref_query_t query = {.name = name, .path_prefix = path, .limit = 100};
+    cbm_ref_result_t r;
+    size_t len = 0;
+    text[0] = '\0';
+    if (!cbm_refs_uses(t->refs, &query, &r)) {
+        return "failed";
+    }
+    for (int i = 0; i < r.count && r.hits[i].to; i++) {
+        len += (size_t)snprintf(text + len, sizeof(text) - len, "%s%u%s>%s", i ? ", " : "", r.hits[i].line,
+                                r.hits[i].likely ? "~" : "", r.hits[i].to->path);
+    }
+    cbm_ref_result_free(&r);
+    return text;
+}
+
+/* "class FThing;" with two definitions: not the nearest one, but the one that the files see, or else most files. */
+TEST(rules_a_declared_class_is_the_one_that_is_seen) {
+    static const source_t sources[] = {
+        {"Core/Thing.h", "class FThing { public: void Work(); };\n"},
+        {"Plugin/Test/Stub.h", "class FThing { public: void Work(); };\n"},
+        {"Plugin/Test/Stub.cpp", "#include \"Stub.h\"\nFThing *Fake;\n"},
+        {"Plugin/Code/User.h", "class FThing;\nstruct FUser {\nFThing *Thing;\n};\n"},
+        {"Plugin/Code/User.cpp", "#include \"User.h\"\n#include \"../../Core/Thing.h\"\n"
+                                 "void Go(FUser &U) { U.Thing->Work(); }\n"},
+        {"Plugin/Code/Loose.h", "class FThing;\nextern\nFThing *Loose;\n"},
+        {"Plugin/Code/Loose.cpp", "#include \"Loose.h\"\nint None;\n"},
+        {"Core/A.cpp", "#include \"Thing.h\"\n"},
+        {"Core/B.cpp", "#include \"Thing.h\"\n"},
+    };
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, sizeof(sources) / sizeof(sources[0])));
+    /* All that include User.h see Core/Thing.h: that is certain. */
+    ASSERT_STR_EQ(certainty_of(&t, "FThing", "Plugin/Code/User.h"), "3>Core/Thing.h");
+    /* Nobody who sees Loose.h sees a definition: a guess, but not the nearer one. */
+    ASSERT_STR_EQ(certainty_of(&t, "FThing", "Plugin/Code/Loose.h"), "3~>Core/Thing.h");
+    ASSERT_STR_EQ(certainty_of(&t, "FThing", "Plugin/Test/Stub.cpp"), "2>Plugin/Test/Stub.h");
+    /* The file with the call knows the class, whatever the declaration of the field sees. */
+    ASSERT_STR_EQ(certainty_of(&t, "FThing::Work", "Plugin/Code"), "3>Core/Thing.h");
+    close_tree(&t);
+    PASS();
+}
+
+/* A header specializes a class of the standard library, and some test has a copy of that class. */
+TEST(rules_a_class_that_is_only_specialized) {
+    static const source_t sources[] = {
+        {"Names.h", "struct FName { int Id; }; namespace std { template <class T> struct atomic; }\n"
+                    "template <> struct std::atomic<FName> { FName load() const; };\n"},
+        {"Lib/test.h", "namespace std { template <class T> struct atomic { T load(); }; }\n"},
+        {"Use.cpp", "#include \"Names.h\"\nstd::atomic<int> Number;\nstd::atomic<FName> Name;\n"
+                    "void Run() {\nNumber.load();\nName.load();\n}\n"},
+        {"Lib/test.cpp", "#include \"test.h\"\nstd::atomic<int> Own;\n"},
+    };
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    ASSERT_STR_EQ(certainty_of(&t, "std::atomic", "Use.cpp"), "2~>Names.h, 3~>Names.h");
+    ASSERT_STR_EQ(certainty_of(&t, "std::atomic", "Lib/test.cpp"), "2>Lib/test.h");
+    ASSERT_NOT_NULL(strstr(certainty_of(&t, "std::atomic::load", "Use.cpp"), "6"));
+    ASSERT_NULL(strstr(certainty_of(&t, "std::atomic::load", "Use.cpp"), "5"));
+    close_tree(&t);
+    PASS();
+}
+
+/* The constructors of two classes of one name belong each to its own. */
+TEST(rules_constructors_know_their_class) {
+    static const source_t sources[] = {{"Main.cpp", "struct FName { FName(int); }; FName One(1);\n"},
+                                       {"Trace.h", "struct FName { FName(int); };\n"}};
+    tree_t t;
+    cbm_ref_result_t r;
+    ASSERT_TRUE(open_sources(&t, sources, 2));
+    cbm_ref_query_t query = {.name = "FName", .limit = 0};
+    ASSERT_TRUE(cbm_refs_targets(t.refs, &query, &r));
+    ASSERT_EQ(r.target_count, 4);
+    for (int i = 0; i < r.target_count; i++) {
+        int cls = r.targets[i].class_target;
+        ASSERT_EQ(cls >= 0, r.targets[i].symbol.kind == CBM_SYM_METHOD);
+        ASSERT_TRUE(cls < 0 || strcmp(r.targets[i].symbol.path, r.targets[cls].symbol.path) == 0);
+    }
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- arrays, and values that have the name of a function ---- */
+
+TEST(rules_a_type_that_is_named_with_its_kind) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FItem { int Key; }; template <class T> struct TPtr { T *operator->(); };\n"
+                                "void Run(TList &All) {\n"
+                                "    for (TPtr<struct FItem> One : All) { One->Key = 1; }\n"
+                                "    TPtr<FItem> Two(new FItem());\n"
+                                "    Two->Key = 2;\n"
+                                "}\n"));
+    ASSERT_STR_EQ(writers(&t, "FItem::Key"), "value 3>1, value 5>1");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_references_to_arrays) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FCell { void Touch(); };\n"
+                                "void R();\n"
+                                "void Run(const double (&R)[3][3], FCell (*Cells)[4], FCell Grid[2][5]) {\n"
+                                "    double A = R[1][2] + R[0][0];\n"
+                                "    Cells[0][1].Touch();\n"
+                                "    Grid[1][1].Touch();\n"
+                                "    FCell Own[2][2];\n"
+                                "    Own[0][1].Touch();\n"
+                                "}\n"));
+    ASSERT_STR_EQ(uses(&t, "R"), "");
+    ASSERT_STR_EQ(callers(&t, "FCell::Touch"), "5>1, 6>1, 8>1");
+    close_tree(&t);
+    PASS();
+}
+
+/* "x.Transition.Before": what is no call can be no function. */
+TEST(rules_a_member_without_a_call_is_no_function) {
+    tree_t t;
+    cbm_ref_result_t r;
+    ASSERT_TRUE(open_source(&t, "struct FList { void Transition(int); };\n"
+                                "#define CALL(f) (f)(1)\n"
+                                "void Run(FOutside &x) {\n"
+                                "    x.Transition.Before = 1;\n"
+                                "    Take(x.Transition);\n"
+                                "    x.Transition(1);\n"
+                                "    CALL(x.Transition);\n"
+                                "}\n"));
+    ASSERT_STR_EQ(uses(&t, "FList::Transition"), "6?, 7?");
+    cbm_ref_query_t query = {.name = "FList::Transition", .limit = 10};
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.unlikely, 2);
+    cbm_ref_result_free(&r);
     close_tree(&t);
     PASS();
 }
@@ -1828,6 +2171,18 @@ SUITE(refs_rules) {
     RUN_TEST(rules_other_meanings_are_told_apart);
     RUN_TEST(rules_a_visible_macro_beats_one_from_elsewhere);
     RUN_TEST(rules_names_that_a_macro_makes_belong_to_the_member);
+    RUN_TEST(rules_a_parameter_does_not_hide_the_member);
+    RUN_TEST(rules_a_reference_is_no_object);
+    RUN_TEST(rules_what_an_assignment_changes);
+    RUN_TEST(rules_a_macro_that_assigns_to_its_argument);
+    RUN_TEST(rules_what_may_change_a_value_out_of_sight);
+    RUN_TEST(rules_a_macro_calls_a_method_of_what_it_makes);
+    RUN_TEST(rules_a_declared_class_is_the_one_that_is_seen);
+    RUN_TEST(rules_a_class_that_is_only_specialized);
+    RUN_TEST(rules_constructors_know_their_class);
+    RUN_TEST(rules_a_type_that_is_named_with_its_kind);
+    RUN_TEST(rules_references_to_arrays);
+    RUN_TEST(rules_a_member_without_a_call_is_no_function);
     RUN_TEST(rules_chains_end_at_variables);
     RUN_TEST(rules_names_in_braced_lists);
     RUN_TEST(rules_members_of_types_without_a_name);

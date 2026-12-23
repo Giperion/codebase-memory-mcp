@@ -181,7 +181,9 @@ void cbm_refs_add_totals(ask_t *a, const cbm_ref_result_t *answer) {
         add_others(a, answer);
     }
     if (answer->unlikely) {
-        snprintf(text, sizeof(text), "%llu unresolved calls whose number of arguments does not fit", answer->unlikely);
+        snprintf(text, sizeof(text),
+                 "%llu unresolved places that cannot mean it: the number of arguments does not fit, or no call follows",
+                 answer->unlikely);
         cbm_refs_add_text(a, "not_counted", text);
     }
     if (answer->left_out && a->relation != R_CALLEES) { /* those are operators, and `incomplete` tells it */
@@ -191,6 +193,27 @@ void cbm_refs_add_totals(ask_t *a, const cbm_ref_result_t *answer) {
                  type ? " places that name the class" : "");
         cbm_refs_add_text(a, a->writes ? "reads" : type ? "all_uses" : "uses_without_call", text);
     }
+}
+
+/* Who changes the signature has to know that the calls through a derived class are not among these places. */
+static void add_virtual(ask_t *a) {
+    cbm_ref_query_t query = a->query;
+    cbm_ref_result_t overrides;
+    query.path_prefix = NULL;
+    query.limit = 0;
+    query.uses = 0;
+    if (!cbm_ask(a, R_OVERRIDES, 1, &query, &overrides)) {
+        return;
+    }
+    if (overrides.total) {
+        char text[192];
+        snprintf(text, sizeof(text),
+                 "%llu overrides%s; a call through a derived class counts for the override there; relation=overrides "
+                 "lists them",
+                 overrides.total, overrides.incomplete ? " or more" : "");
+        cbm_refs_add_text(a, "virtual", text);
+    }
+    cbm_ref_result_free(&overrides);
 }
 
 /* What nobody can see in the sources, and what the index does not have. */
@@ -214,10 +237,8 @@ void cbm_refs_add_blind_spots(ask_t *a, const cbm_ref_result_t *answer) {
     } else if (asks_who && (t->symbol.flags & CBM_SYMF_REFLECTED)) {
         cbm_refs_add_text(a, "not_visible", "reflected: Blueprints, assets and calls by name may use it, too");
     }
-    if (t->is_virtual && a->relation == R_CALLERS && a->depth == 1) {
-        cbm_refs_add_text(
-            a, "virtual",
-            "a call through a derived class counts for the override there; relation=overrides lists them");
+    if (t->is_virtual && asks_who && a->depth == 1) {
+        add_virtual(a);
     }
     if (answer->incomplete) {
         cbm_sb_append(&text, answer->incomplete_reason);

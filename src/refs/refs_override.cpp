@@ -46,11 +46,7 @@ uint32_t Resolver::class_behind(uint32_t alias) {
     if (!is_object(t)) {
         return NONE;
     }
-    uint32_t cls = t.symbol;
-    if (ix.decls[cls].flags & CBM_SYMF_FORWARD) {
-        uint32_t better = choose(group(ix.decls[cls].scope, ix.decls[cls].name), WANT_TYPE, ix.decls[alias].file);
-        cls = better == NONE ? cls : better;
-    }
+    uint32_t cls = known_here(t, ix.decls[alias].file).symbol;
     return is_class_kind(ix.decls[cls].kind) ? cls : uint32_t(NONE);
 }
 

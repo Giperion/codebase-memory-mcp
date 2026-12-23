@@ -78,10 +78,20 @@ typedef struct {
     const char *super, *this_class;      /* written by the header tool into every reflected class */
     const char *static_class, *class_of; /* function, and the class it returns a pointer to */
     const char *static_struct, *struct_of;
-    const char *generated_start;               /* of other generated functions: Execute_Foo() */
-    const char *make, *make_and_assign, *made; /* SNew(SType) and SAssignNew(Field, SType) give made<SType> */
+    const char *generated_start; /* of other generated functions: Execute_Foo() */
+    const char *created;         /* what the macros below give: created<SType> */
 } cbm_refs_names_t;
 extern const cbm_refs_names_t cbm_refs_names;
+
+/* Macros that make an object of the class that argument `type` names, and then call its method `calls` with the
+ * arguments behind it: SAssignNew(Field, SType, 1). Argument `assigns` gets the object, -1: none does. */
+typedef struct {
+    const char *name;
+    int type;
+    const char *calls;
+    int assigns;
+} cbm_refs_creator_t;
+extern const cbm_refs_creator_t cbm_refs_creators[]; /* ends with name == NULL */
 
 /* "FFoo_Execute() { ... }" defines a macro of the header tool: the body of a method that gets the members of FFoo and
  * one parameter. The type of that stands behind "word = " in the annotation of the class or of a base class. */

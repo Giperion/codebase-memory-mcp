@@ -78,9 +78,9 @@ struct Shared {
     Facts<std::unordered_set<uint32_t>> imported;                        // names of using-declarations
     Facts<int8_t> macro_values;                                          // by name
     std::mutex reach_locks[256];
-    Facts<std::vector<Using>> usings;                   // by file
-    Facts<std::vector<uint32_t>> needs;                 // by operator, see Resolver
-    Facts<uint32_t> member_parameters, text_parameters; // by symbol, see Resolver
+    Facts<std::vector<Using>> usings;                                       // by file
+    Facts<std::vector<uint32_t>> needs;                                     // by operator, see Resolver
+    Facts<uint32_t> member_parameters, text_parameters, written_parameters; // by symbol, see Resolver
     // by file
     Facts<std::vector<Span>> inactive[2];            // see Resolver::macro_value
     Facts<std::vector<uint32_t>> includes;           // files, only those in branches that count
@@ -110,6 +110,15 @@ struct Shared {
     };
     std::unordered_map<uint32_t, Operators> operators; // by name; empty until the engine has filled it
     uint32_t pair_class = NONE, uclass = NONE, uscriptstruct = NONE, shared_ref_class = NONE;
+    std::vector<Creator> creators;
+    const Creator *creator(uint32_t name) const {
+        for (const Creator &c : creators) {
+            if (c.name == name) {
+                return &c;
+            }
+        }
+        return nullptr;
+    }
     uint32_t n_defined, n_va_args, n_va_opt, n_pair_first, n_pair_second;
 
     explicit Shared(const RefIndex &ix);

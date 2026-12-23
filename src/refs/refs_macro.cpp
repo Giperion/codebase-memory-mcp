@@ -351,9 +351,10 @@ template <class F> uint32_t Resolver::judge_parameters(uint32_t macro, bool all,
         if (!v.is_name(i) || k >= std::min<size_t>(parameters.size(), MOST)) {
             continue;
         }
+        before = all ? before : v.t[path_start(v, i) - 1]; // OTHER(this->param)
         bool passed = (before == '(' || before == ',') && !calls.empty() && calls.back().argument < MOST;
         bool alone = v.t[i + 1] == ',' || v.t[i + 1] == ')';
-        bool fit = fits(before, passed && (alone || !all) ? calls.back().macro : uint32_t(NONE),
+        bool fit = fits(v, i, passed && (alone || !all) ? calls.back().macro : uint32_t(NONE),
                         passed ? calls.back().argument : 0);
         (fit ? good : bad) |= 1u << k;
     }
@@ -365,7 +366,8 @@ uint32_t Resolver::member_parameters(uint32_t macro) {
     if (const uint32_t *known = shared.member_parameters.find(macro)) {
         return *known;
     }
-    uint32_t found = judge_parameters(macro, false, [&](uint16_t before, uint32_t called, uint32_t argument) {
+    uint32_t found = judge_parameters(macro, false, [&](const View &v, uint32_t i, uint32_t called, uint32_t argument) {
+        uint16_t before = v.t[i - 1];
         return before == '.' || before == TK_ARROW || before == TK_SCOPE ||
                (called != NONE && (member_parameters(called) >> argument & 1));
     });
@@ -378,12 +380,31 @@ uint32_t Resolver::text_parameters(uint32_t macro) {
     if (const uint32_t *known = shared.text_parameters.find(macro)) {
         return *known;
     }
-    uint32_t found = judge_parameters(macro, true, [&](uint16_t before, uint32_t called, uint32_t argument) {
-        return before == '#' || (called != NONE && (text_parameters(called) >> argument & 1));
+    uint32_t found = judge_parameters(macro, true, [&](const View &v, uint32_t i, uint32_t called, uint32_t argument) {
+        return v.t[i - 1] == '#' || (called != NONE && (text_parameters(called) >> argument & 1));
     });
     bool sound = !macro_circle;
     macro_circle &= !macros.empty();
     return sound ? *shared.text_parameters.store(macro, found) : found;
+}
+
+// The parameters of a macro that its text assigns to.
+uint32_t Resolver::written_parameters(uint32_t macro) {
+    if (const uint32_t *known = shared.written_parameters.find(macro)) {
+        return *known;
+    }
+    uint32_t found = judge_parameters(macro, false, [&](const View &v, uint32_t i, uint32_t called, uint32_t argument) {
+        uint16_t before = v.t[path_start(v, i) - 1], next = v.at(i + 1);
+        if (called != NONE && (next == ',' || next == ')')) {
+            return (written_parameters(called) >> argument & 1) != 0;
+        }
+        bool declares = before >= CBM_FIRST_NAME || before == '>' || before == '*' || before == '&' || before == '[' ||
+                        before == TK_PASTE || (before >= K_VOID && before <= K_VOLATILE); // "int Name = 0"
+        return !declares && is_assigned(v, i);
+    });
+    bool sound = !macro_circle;
+    macro_circle &= !macros.empty();
+    return sound ? *shared.written_parameters.store(macro, found) : found;
 }
 
 uint32_t Resolver::macro_around(Body &b, uint32_t i, uint32_t &argument, uint32_t &open) {

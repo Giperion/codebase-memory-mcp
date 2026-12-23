@@ -111,9 +111,14 @@ const cbm_refs_names_t cbm_refs_names = {
     .static_struct = "StaticStruct",
     .struct_of = "UScriptStruct",
     .generated_start = "Execute_",
-    .make = "SNew",
-    .make_and_assign = "SAssignNew",
-    .made = "TSharedRef",
+    .created = "TSharedRef",
+};
+
+const cbm_refs_creator_t cbm_refs_creators[] = {
+    {"SNew", 0, "Construct", -1},
+    {"SAssignNew", 1, "Construct", 0},
+    {"SArgumentNew", 1, "Construct", -1},
+    {NULL, 0, NULL, -1},
 };
 
 const cbm_refs_method_t cbm_refs_method = {"_Execute", "ExecuteContext", "FRigVMExecuteContext", "ExecuteContext"};

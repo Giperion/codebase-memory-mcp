@@ -60,6 +60,7 @@ struct Type {
     RefKind ref = NO_REF;        // of an expression: LVALUE_REF if it has a name or a place, else it is a temporary
     bool constant = false;       // what it is, or what it points to
     bool likely = false;         // something on the way was chosen by likelihood
+    bool guessed = false;        // no #include says which class of this name it is; the file that asks may know it
     bool vague = false;          // a number like 1.0f or 1.0: float or double
     bool zero = false;           // the number 0, which can be a pointer
     const Type *args = nullptr;  // template arguments; T_FUNCTION: the result
@@ -120,6 +121,7 @@ struct Local {
     uint8_t state; // 0 = type not asked for yet, 1 = being found out, 2 = known
     Type result;
     bool parameter = false;
+    uint32_t hidden = 0; // up to here its name means something else: "[X = X]", "for (auto &X : X)"
 };
 
 // One function, or the declaration around a place outside of functions.
@@ -178,6 +180,13 @@ struct Use {
     uint32_t made = NONE;    // the name, if a macro in the class `owner` declares it
 };
 
+enum Access : uint8_t { // what a place does to the value that it names
+    ACCESS_READ,
+    ACCESS_WRITE,
+    ACCESS_INSIDE, // changes a member, or calls a function that may: "x.y = 1", "x.f()"
+    ACCESS_HANDED  // to a pointer, a reference, or a function that may change it
+};
+
 struct Path {
     struct Part {
         uint32_t at, args, args_end; // template arguments between them, 0 = none
@@ -206,11 +215,17 @@ struct Using {       // "using namespace A;" or "using A::name;"
 };
 
 struct Reach {                 // a set of files
+    uint32_t count = 0;        // of them
     std::vector<uint32_t> few; // sorted
     std::vector<bool> all;     // instead, if there are many
     bool has(uint32_t file) const {
         return all.empty() ? std::binary_search(few.begin(), few.end(), file) : all[file];
     }
+};
+
+struct Creator { // see cbm_refs_creator_t
+    uint32_t name, calls;
+    int type, assigns;
 };
 
 struct Shared; // caches of all threads
@@ -234,6 +249,12 @@ class Resolver {
     // The constructor that runs for the type or field that is named here, if there is no call to be seen: "FType
     // Name(1);"
     Use resolve_object(Body &body, uint32_t token);
+    // "SNew(SType)": the call of the method of the class named here, see cbm_refs_creator_t.
+    Use resolve_created(Body &body, uint32_t token);
+    uint32_t created_type(uint32_t file, uint32_t token) const;
+    bool is_no_function(Body &body, uint32_t i); // "x.y.z": y can only be a value
+    bool is_changed(Body &body, uint32_t token); // the value that is named there, see cbm_ref_hit_t.written
+    Access access_of(Body &body, uint32_t token);
     uint32_t operator_key(uint32_t symbol, size_t parameter); // see Shared::Operators
 
     const std::vector<Type> &bases(uint32_t cls);
@@ -477,7 +498,7 @@ class Resolver {
     struct CachedChoice {
         const uint32_t *first = nullptr;
         uint32_t file = NONE, want = 0, symbol = NONE;
-        bool ambiguous = false;
+        bool ambiguous = false, guess = false;
     };
     std::vector<CachedChoice> choices;
     CachedChoice &choice(Range g, uint32_t file, uint32_t want) {
@@ -489,7 +510,9 @@ class Resolver {
     bool is_generated(
         uint32_t name) const; // by Unreal's header tool: StaticClass(), StaticStruct(), IFoo::Execute_Bar()
     Type generated_type(uint32_t name) const;
-    uint32_t choose_uncached(Range g, uint32_t want, uint32_t file, bool *ambiguous);
+    uint32_t choose_uncached(Range g, uint32_t want, uint32_t file, bool &ambiguous, bool &guess);
+    uint32_t choose_unseen(Range g, uint32_t want, uint32_t file, uint32_t best, bool &guess);
+    Type known_here(Type t, uint32_t file);
 
     void *allocate(size_t bytes) {
         return scratch.take(bytes);
@@ -516,7 +539,8 @@ class Resolver {
     // lookup
     bool wanted(uint32_t symbol, uint32_t want, uint32_t file) const;
     bool any_wanted(Range g, uint32_t want, uint32_t file);
-    uint32_t choose(Range g, uint32_t want, uint32_t file, bool *ambiguous = nullptr);
+    // `ambiguous`: two are as good. `guess`: of a type, no #include leads to it, and there are others.
+    uint32_t choose(Range g, uint32_t want, uint32_t file, bool *ambiguous = nullptr, bool *guess = nullptr);
     bool find_member(const Type &cls, uint32_t name, uint32_t want, uint32_t file, Found &out, int level = 0);
     Found lookup(uint32_t name, uint32_t want, const Context &c);
     Found lookup_uncached(uint32_t name, uint32_t want, const Context &c);
@@ -544,6 +568,7 @@ class Resolver {
     const Type *parse_args(const View &v, const Path::Part &part, const Context &c, uint32_t &count);
     // The class template or its specialization for these arguments.
     uint32_t specialization(uint32_t cls, const Type *args, uint32_t count);
+    bool is_specialized_for(uint32_t cls, const Type *args, uint32_t count);
     const std::vector<Type> &special_arguments(uint32_t cls, std::vector<Type> &own);
     int fits_specialization(const Type &wanted, const Type &given);
     std::string_view number_text(const Type &number);
@@ -579,6 +604,13 @@ class Resolver {
     Type call_result(const Found &f, const Type *args, uint32_t arg_count, const View &v, uint32_t open,
                      const Context &c);
     uint32_t expression_start(const View &v, uint32_t last) const;
+    static uint32_t path_start(const View &v, uint32_t i) { // of "this->A.B" for B
+        while (i > 1 && (v.t[i - 1] == '.' || v.t[i - 1] == TK_ARROW || v.t[i - 1] == TK_SCOPE) &&
+               (v.is_name(i - 2) || v.t[i - 2] == K_THIS)) {
+            i -= 2;
+        }
+        return i;
+    }
     struct Candidate {
         uint32_t symbol;
         Type owner;
@@ -603,9 +635,9 @@ class Resolver {
     bool same_class(uint32_t a, uint32_t b) const;
     std::vector<Type> argument_types(const View &v, uint32_t open, const Context &c);
     // The function that a call means; `open` NONE: named without a call. Owner: the class that declares it.
-    // `any`: one that fits the number of arguments is enough.
+    // `any`: one that fits the number of arguments is enough. `skipped`: so many arguments are not for the function.
     Candidate choose_overload(const Found &f, const View &v, uint32_t open, const Context &c, uint16_t *fitting,
-                              bool any = false);
+                              bool any = false, uint32_t skipped = 0);
     bool imports(uint32_t cls, uint32_t name);            // "using Base::Name;" in the class
     bool is_kept(const View &v, const Context &c) const { // what comes out can be kept in the body
         return body && v.t == body->view.t && &c == &body->context && !limited && depth < DEEPEST_KEPT;
@@ -615,6 +647,7 @@ class Resolver {
         return !body ? uint32_t(NONE) : v.t == body->view.t ? i : v.place;
     }
     uint32_t next_argument(const View &v, uint32_t i, uint32_t end) const; // behind the next ','
+    uint32_t argument_at(const View &v, uint32_t open, int index) const;   // where it starts
 
     // operators
     static int operator_level(const View &v, uint32_t i, uint32_t &length); // 0 = none with two operands
@@ -669,6 +702,26 @@ class Resolver {
     Type named_class(const View &v, uint32_t i, const Context &c, uint32_t &behind);
     bool declares_object(const View &v, uint32_t &name) const;
     Use resolve_object_once(Body &b, uint32_t i);
+    const Creator *creator_around(const View &v, uint32_t start, uint32_t &open);
+    Use resolve_created_once(Body &b, uint32_t i);
+
+    // what changes a value
+    bool is_in_initializers(const View &v, uint32_t i, uint32_t token) const;
+    bool initializes(uint32_t file, uint32_t token, uint32_t around);
+    bool resolve_initialized(Body &b, uint32_t i, Use &use);
+    bool is_assigned(const View &v, uint32_t i) const;
+    bool is_written_argument(Body &b, uint32_t i);
+    bool binds_reference(const Body &b, uint32_t i) const;
+    Access access_once(Body &b, uint32_t i);
+    Type own_class(const Context &c) { // T_CLASS, with symbol NONE if there is none
+        Type self = c.self;
+        if (self.kind != T_CLASS) {
+            self = Type();
+            self.kind = T_CLASS;
+            self.symbol = class_of_scope(c.scope, c.file);
+        }
+        return self;
+    }
 
     // macros
     struct Token {
@@ -695,7 +748,9 @@ class Resolver {
     uint32_t member_parameters(uint32_t macro);
     // Those that only become a string: "#Name", also in a macro that they are passed to.
     uint32_t text_parameters(uint32_t macro);
-    // Which parameters pass `fits(token, macro or NONE, argument)` where they stand: in one place, or `all` of them.
+    uint32_t written_parameters(uint32_t macro); // "param = 1", also in a macro that they are passed to
+    // Which parameters pass `fits(view, token, macro or NONE, argument)` where they stand: in one place, or `all` of
+    // them. The macro is the one that they are an argument of.
     template <class F> uint32_t judge_parameters(uint32_t macro, bool all, F fits);
     std::vector<uint32_t> macros; // for which it is running
     bool macro_circle = false;
@@ -731,6 +786,8 @@ class Resolver {
     bool local_member(const Type &t, uint32_t name, Type &out); // of a class defined in the function
     enum DeclarationIn { IN_STATEMENT, IN_PARAMETERS, IN_CONDITION, IN_CATCH, IN_MACRO };
     void read_declaration(Body &b, uint32_t i, uint32_t scope_end, DeclarationIn in);
+    uint32_t header_end(const View &v, uint32_t i) const;
+    uint8_t dimensions(const View &v, uint32_t i) const;
     bool is_operand(Body &b, uint32_t i, const Path &p);
     void read_parameters(Body &b, uint32_t open, uint32_t scope_end);
     uint32_t statement_end(const View &v, uint32_t i) const;
@@ -776,7 +833,6 @@ class Resolver {
     // names with a meaning of their own
     uint32_t n_super, n_this_class, n_static_class, n_static_struct, n_arrow, n_star, n_square, n_call, n_begin,
         n_assign, n_offsetof, n_builtin_offsetof, n_equal, n_initializer_list;
-    uint32_t n_make, n_make_and_assign;
 };
 
 int common_folders(const char *a, const char *b);

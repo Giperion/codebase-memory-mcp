@@ -547,30 +547,18 @@ static bool is_nested(const char *full, const char *wanted) {
     return len > tail + 1 && strcmp(full + len - tail, wanted) == 0 && memcmp(full + len - tail - 2, "::", 2) == 0;
 }
 
-/* The constructors of a class do not count: a question about the class is one about them, too. */
-static bool is_constructor_of(const cbm_ref_symbol_t *s, const cbm_ref_symbol_t *cls) {
-    char *name = cbm_symbol_full_name(cls);
-    bool same = name && strcmp(s->scope, name) == 0;
-    free(name);
-    return same;
-}
-
 enum { FOLDED = 0 }; /* cbm_ref_target_t.declarations: counted with its class, and no candidate */
 
-/* Constructors are no candidates beside their class. */
+/* Constructors are no candidates beside their class: a question about the class is one about them, too. */
 static void fold_constructors(cbm_ref_result_t *found) {
-    static const uint32_t classes = /* one name can be a class here and an alias there */
-        1u << CBM_SYM_CLASS | 1u << CBM_SYM_STRUCT | 1u << CBM_SYM_UNION | 1u << CBM_SYM_ALIAS;
     cbm_ref_target_t *targets = (cbm_ref_target_t *)found->targets;
-    for (int cls = 0; cls < found->target_count; cls++) {
-        for (int i = 0; classes >> targets[cls].symbol.kind & 1 && i < found->target_count; i++) {
-            if (cbm_is_function_kind(targets[i].symbol.kind) &&
-                is_constructor_of(&targets[i].symbol, &targets[cls].symbol)) {
-                targets[i].declarations = FOLDED;
-                targets[cls].places += targets[i].places;
-                targets[cls].likely += targets[i].likely;
-                targets[i].places = targets[i].likely = 0;
-            }
+    for (int i = 0; i < found->target_count; i++) {
+        int cls = targets[i].class_target;
+        if (cls >= 0) {
+            targets[i].declarations = FOLDED;
+            targets[cls].places += targets[i].places;
+            targets[cls].likely += targets[i].likely;
+            targets[i].places = targets[i].likely = 0;
         }
     }
 }

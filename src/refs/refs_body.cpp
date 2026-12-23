@@ -14,8 +14,6 @@ Resolver::Resolver(const RefIndex &ix, Shared &shared)
     n_this_class = name(cbm_refs_names.this_class);
     n_static_class = name(cbm_refs_names.static_class);
     n_static_struct = name(cbm_refs_names.static_struct);
-    n_make = name(cbm_refs_names.make);
-    n_make_and_assign = name(cbm_refs_names.make_and_assign);
     n_arrow = name("operator->");
     n_star = name("operator*");
     n_square = name("operator[]");
@@ -199,7 +197,7 @@ bool Resolver::is_operand(Body &b, uint32_t i, const Path &p) {
     }
     for (size_t k = b.locals.size(); k-- > 0;) {
         const Local &l = b.locals[k];
-        if (l.name == name && l.at <= i && i < l.end) {
+        if (l.name == name && l.at <= i && i < l.end && i >= l.hidden) {
             return l.kind != LOCAL_ALIAS && l.kind != LOCAL_CLASS;
         }
     }
@@ -221,6 +219,27 @@ bool Resolver::is_operand(Body &b, uint32_t i, const Path &p) {
         return false;
     }
     return both || (f && !f.made && any_wanted(f.group, WANT_VALUE, b.file));
+}
+
+// The ')' behind "for (auto &X : X)", 0 if there is none. `i`: behind the ':'.
+uint32_t Resolver::header_end(const View &v, uint32_t i) const {
+    for (; i < v.count && v.t[i] != ';' && v.t[i] != '}'; i++) {
+        if (v.t[i] == ')') {
+            return i;
+        }
+        i = v.t[i] == '(' || v.t[i] == '[' || v.t[i] == '{' ? skip_group(v, i) : i;
+    }
+    return 0;
+}
+
+// The dimensions behind a name: "[3][4]".
+uint8_t Resolver::dimensions(const View &v, uint32_t i) const {
+    uint8_t count = 0;
+    while (v.at(i) == '[' && count < 8) {
+        i = skip_group(v, i) + 1;
+        count++;
+    }
+    return count;
 }
 
 // If a declaration starts at i, notes the names it declares. Mostly the syntax is enough: "A * B;" declares B.
@@ -280,6 +299,7 @@ void Resolver::read_declaration(Body &b, uint32_t i, uint32_t scope_end, Declara
         if (first && is_auto && v.at(j) == '[') {
             uint32_t close = skip_group(v, j), index = 0;
             uint16_t next = v.at(close + 1);
+            uint32_t hidden = next == ':' ? header_end(v, close + 2) : 0;
             if (next == '=' || next == ':' || next == '{' || next == '(') {
                 for (uint32_t k = j + 1; k < close; k++) {
                     if (v.is_name(k)) {
@@ -292,7 +312,9 @@ void Resolver::read_declaration(Body &b, uint32_t i, uint32_t scope_end, Declara
                                             uint8_t(index++),
                                             LOCAL_BINDING,
                                             0,
-                                            {}});
+                                            {},
+                                            false,
+                                            hidden});
                     }
                 }
             }
@@ -305,6 +327,13 @@ void Resolver::read_declaration(Body &b, uint32_t i, uint32_t scope_end, Declara
             unknown.why = WHY_NO_RESULT;
             l.result.args = keep(unknown);
             b.locals.push_back(l);
+            return;
+        }
+        bool plain_type = j && v.t[j - 1] >= K_VOID && v.t[j - 1] <= K_CONST;
+        if (v.at(j) == '(' && (v.at(j + 1) == '&' || v.at(j + 1) == '*' || v.at(j + 1) == TK_AND) && v.is_name(j + 2) &&
+            v.at(j + 3) == ')' && v.at(j + 4) == '[' && (parameter || plain_type)) { // const double (&Name)[3][3]
+            uint8_t depth = uint8_t(stars + dimensions(v, j + 4) + (v.at(j + 1) == '*'));
+            b.locals.push_back({v.name(j + 2), j + 2, scope_end, type, NONE, depth, 0, LOCAL_PLAIN, 0, {}, parameter});
             return;
         }
         if (!v.is_name(j)) {
@@ -338,10 +367,9 @@ void Resolver::read_declaration(Body &b, uint32_t i, uint32_t scope_end, Declara
         if (next == '=' || next == ':' || next == '{' || next == '(') {
             l.init = j + 2;
         }
-        if (next == '[') {
-            l.pointers++;
-        }
+        l.pointers = uint8_t(l.pointers + dimensions(v, j + 1));
         l.parameter = parameter;
+        l.hidden = next == ':' ? header_end(v, j + 2) : 0;
         b.locals.push_back(l);
         if (in != IN_STATEMENT || next == ':') {
             return;
@@ -439,7 +467,9 @@ void Resolver::find_locals(Body &b) {
     for (uint32_t i = start; i < v.count; i++) {
         uint16_t t = v.t[i];
         begins |= i == begins_at;
-        if ((t == K_STRUCT || t == K_CLASS || t == K_UNION) && v.is_name(i + 1) && i > start) {
+        bool names_type =
+            v.at(i + 2) == '>' || v.at(i + 2) == ')' || v.at(i + 2) == ','; // for (TPtr<class A> P : All) {
+        if ((t == K_STRUCT || t == K_CLASS || t == K_UNION) && v.is_name(i + 1) && i > start && !names_type) {
             uint32_t k = i + 1;
             while (k < v.count && v.t[k] != '{' && v.t[k] != ';' && v.t[k] != '(' && v.t[k] != '=' && v.t[k] != '*' &&
                    v.t[k] != '&') {
@@ -538,9 +568,11 @@ void Resolver::find_locals(Body &b) {
                 continue;
             }
             blocks.push_back(j);
-            for (uint32_t k = i + 1; k + 1 < close; k++) { // [Name = expression]
-                if (v.is_name(k) && v.t[k + 1] == '=') {
-                    b.locals.push_back({v.name(k), k, b.match[j], NONE, k + 2, 0, 0, LOCAL_PLAIN, 0, {}});
+            for (uint32_t k = i + 1; k + 1 < close; k++) { // [Name = expression, Other(expression)]
+                uint16_t left = v.t[k - 1], right = v.t[k + 1];
+                bool starts = left == '[' || left == ',' || left == '&' || left == TK_ELLIPSIS;
+                if (v.is_name(k) && (right == '=' || (starts && (right == '(' || right == '{')))) {
+                    b.locals.push_back({v.name(k), k, b.match[j], NONE, k + 2, 0, 0, LOCAL_PLAIN, 0, {}, false, close});
                 } else if (v.t[k] == '(' || v.t[k] == '{') {
                     k = skip_group(v, k);
                 }

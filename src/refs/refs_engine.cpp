@@ -195,7 +195,8 @@ struct Engine::Asked {
     const std::vector<Target> &targets;
     std::vector<uint32_t> names;      // to look for in the sources; the first is that of the targets
     std::vector<uint32_t> made_names; // the same, see Target
-    bool functions = false, destructors = false, operators = false;
+    std::vector<uint32_t> creators;   // the same: macros that call the target, see cbm_refs_creator_t
+    bool functions = false, only_functions = true, destructors = false, operators = false;
     bool objects = false; // also constructors that nothing calls by name
     bool foreign = false; // some of it is third-party code
     bool macros = false;
@@ -224,6 +225,7 @@ struct Engine::Asked {
             }
             foreign |= (ix.files[ix.decls[t.symbols[0]].file].flags & CBM_FILEF_THIRD_PARTY) != 0;
             functions |= t.is_function;
+            only_functions &= t.is_function && t.made_names.empty();
             destructors |= t.is_destructor;
             operators |= t.is_operator;
             if (!t.generated) {
@@ -307,6 +309,10 @@ struct Engine::Asked {
         if (same == by_scope.end() && use.symbol != NONE) { // found in a base class
             same = by_scope.find(sort_key(ix.decls[use.symbol].scope, sort));
         }
+        if (sort == SORT_TYPE && use.symbol != NONE && same != by_scope.end() &&
+            ix.decls[use.symbol].name != targets[size_t(same->second)].name) {
+            same = by_scope.end(); // another class at file level: the member of a constructor's list is of that
+        }
         if (same != by_scope.end()) {
             // A declaration that is not in the target: another symbol, or one that near_target() has left out.
             const Target &t = targets[size_t(same->second)];
@@ -357,6 +363,10 @@ void Engine::look_at_name(uint32_t file, uint32_t token, NameOf what, const Aske
     }
     if (use.kind == USE_UNKNOWN) {
         out.limited += use.limited;
+        if (!use.called && asked.only_functions && i != NONE && r.is_no_function(w.body, i)) {
+            out.unlikely++;
+            return;
+        }
         // Execute_Foo(Object, ...) has one more than Foo(...).
         bool counts = use.called && asked.functions && i != NONE && what != MADE_OF_TARGET;
         uint32_t open = counts ? r.call_open(w.body.view, i) : uint32_t(NONE);
@@ -369,8 +379,14 @@ void Engine::look_at_name(uint32_t file, uint32_t token, NameOf what, const Aske
         out.other.made += use.symbol == NONE && use.made != NONE;
         return;
     }
-    if (limits.writes_only && certainty != CBM_REF_UNRESOLVED) {
-        wanted &= is_written({file, token, around, target, certainty, use});
+    if (limits.writes_only && certainty != CBM_REF_UNRESOLVED && wanted) {
+        bool setter = use.kind == USE_CALL && ix.decls[asked.targets[size_t(target)].symbols[0]].kind == CBM_SYM_FIELD;
+        Access access = use.kind == USE_VALUE ? r.access_of(w.body, token)
+                        : setter              ? ACCESS_INSIDE // SNew(SType).Text(...)
+                                              : ACCESS_READ;
+        wanted = access == ACCESS_WRITE;
+        out.inside += access == ACCESS_INSIDE;
+        out.handed += access == ACCESS_HANDED;
     }
     if (!wanted) {
         out.left_out++;
@@ -383,39 +399,36 @@ void Engine::look_at_name(uint32_t file, uint32_t token, NameOf what, const Aske
     }
 }
 
-bool Engine::is_written(const Place &p) const {
+bool Engine::is_written(const Place &p, int thread) {
     if (p.use.kind != USE_VALUE) {
         return false;
     }
-    const ni_file_t &f = ix.files[p.file];
-    const uint16_t *t = ix.tokens + f.tokens;
-    uint32_t next = p.token + 1, first = p.token; // the row ends with a zero
-    while (t[next] == '[') {
-        uint32_t level = 0;
-        for (; next < f.token_count; next++) {
-            level += t[next] == '[';
-            if (t[next] == ']' && --level == 0) {
-                break;
-            }
-        }
-        next += next < f.token_count;
+    Body &body = workers[size_t(thread)].body;
+    resolver(thread).load(p.file, p.token, p.around, body);
+    return resolver(thread).is_changed(body, p.token);
+}
+
+// `token`: the name of a macro that calls the target for an object of the class that its argument names.
+void Engine::look_at_created(uint32_t file, uint32_t token, const Asked &asked, const Limits &limits, Worker &w,
+                             Answer &out) {
+    Resolver &r = *w.resolver;
+    uint32_t type = r.created_type(file, token);
+    if (type == NONE || !(limits.uses >> CBM_REF_CALL & 1)) {
+        return;
     }
-    if (t[next] == '=' || t[next] == TK_ASSIGN_OP || t[next] == TK_INCDEC) {
-        return true;
+    uint32_t around = r.enclosing(file, type);
+    r.load(file, type, around, w.body);
+    Use use = r.resolve_created(w.body, type);
+    if (use.kind != USE_CALL) { // also in a branch that was dropped
+        out.unknown_created++;
+        return;
     }
-    while (first > 1 && (t[first - 1] == '.' || t[first - 1] == TK_ARROW || t[first - 1] == TK_SCOPE) &&
-           (t[first - 2] >= CBM_FIRST_NAME || t[first - 2] == K_THIS)) {
-        first -= 2;
+    cbm_ref_certainty_t certainty;
+    int target = asked.find(use, r, certainty);
+    if (target >= 0) {
+        out.places.push_back({file, type, around, target, certainty, use});
+        out.count(out.places.back());
     }
-    if (first && t[first - 1] == TK_INCDEC) { // "++x", but not "y++ x" or "a++ + x"
-        return true;
-    }
-    if (p.around == NONE || (t[next] != '(' && t[next] != '{') || !first ||
-        (t[first - 1] != ':' && t[first - 1] != ',')) {
-        return false;
-    }
-    const ni_decl_t &d = ix.decls[p.around]; // A::A() : x(1)
-    return is_function_kind(d.kind) && d.body_token != NONE && p.token > d.name_token && p.token < d.body_token;
 }
 
 // Does a constructor run here, though nothing calls it? Also remembers members of the class: it is made where the
@@ -449,6 +462,20 @@ void Engine::look_at_file(uint32_t file, const Asked &asked, const Limits &limit
     const uint32_t *names = ix.local_names + f.names;
     cbm_test_fault("refs", ix.path(file));
     out.files++;
+    for (uint32_t name : asked.creators) {
+        uint32_t local = uint32_t(std::find(names, names + f.name_count, name) - names);
+        uint16_t wanted = uint16_t(CBM_FIRST_NAME + local);
+        w.tokens.clear();
+        if (local < f.name_count) {
+            find_tokens(ix.tokens + f.tokens, f.token_count, wanted, wanted, w.tokens);
+        }
+        for (uint32_t token : w.tokens) {
+            if (is_over(limits, w, out)) {
+                return;
+            }
+            look_at_created(file, token, asked, limits, w, out);
+        }
+    }
     for (size_t k = 0; k < asked.names.size() + asked.made_names.size(); k++) {
         bool is_made = k >= asked.names.size();
         uint32_t name = is_made ? asked.made_names[k - asked.names.size()] : asked.names[k];
@@ -734,6 +761,9 @@ void Answer::add(const Answer &part) {
     limited += part.limited;
     signs += part.signs;
     changed += part.changed;
+    unknown_created += part.unknown_created;
+    inside += part.inside;
+    handed += part.handed;
     stopped |= part.stopped;
     crowded |= part.crowded;
 }
@@ -762,6 +792,12 @@ Answer Engine::uses(const std::vector<Target> &targets, const Limits &limits) {
             all.aliases_left |= targets.size() > FEW;
             asked.names.insert(asked.names.end(), more.begin(), more.end());
         }
+        for (const Creator &c : facts->creators) {
+            if (t.is_function && c.calls == t.name && resolver().class_of_scope(t.scope, NONE) != NONE &&
+                std::find(asked.creators.begin(), asked.creators.end(), c.name) == asked.creators.end()) {
+                asked.creators.push_back(c.name);
+            }
+        }
         if (t.is_constructor && t.as_class != NONE) { // FString, whose text says UE_STRING_CLASS
             asked.names.push_back(ix.decls[t.as_class].name);
         }
@@ -776,14 +812,14 @@ Answer Engine::uses(const std::vector<Target> &targets, const Limits &limits) {
     asked.made_names.erase(std::unique(asked.made_names.begin(), asked.made_names.end()), asked.made_names.end());
     std::erase(asked.made_names, targets[0].name);
     std::vector<uint32_t> files;
-    for (const std::vector<uint32_t> *names : {&asked.names, &asked.made_names}) {
+    for (const std::vector<uint32_t> *names : {&asked.names, &asked.made_names, &asked.creators}) {
         for (uint32_t name : *names) {
             Range with = ix.files_with(name);
             const uint32_t *first = std::lower_bound(with.first, with.last, limits.first_file);
             files.insert(files.end(), first, std::lower_bound(first, with.last, limits.end_file));
         }
     }
-    if (asked.names.size() + asked.made_names.size() > 1) {
+    if (asked.names.size() + asked.made_names.size() + asked.creators.size() > 1) {
         std::sort(files.begin(), files.end());
     }
     // Two names that differ only behind NI_MAX_NAME are one: then a file is there twice.
@@ -896,6 +932,9 @@ std::vector<Place> Engine::uses_in(uint32_t function, const Limits &limits) {
         }
         if (!constructs || !limits.calls_only) {
             add(token, use, use.called);
+        }
+        if (use.kind == USE_TYPE) {
+            add(token, r.resolve_created(body, token), true);
         }
     }
     return out;

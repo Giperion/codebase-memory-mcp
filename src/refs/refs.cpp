@@ -1,6 +1,7 @@
 // The C interface: checks the question, asks the engine, and turns numbers into text for the part that is listed.
 #include "refs/refs.h"
 
+#include "refs/refs_data.h"
 #include "refs/refs_engine.h"
 #include "refs/refs_source.h"
 
@@ -77,7 +78,7 @@ class Question {
     Limits limits;
     std::vector<Target> targets;
     uint64_t limited = 0, signs = 0, changed = 0; // places
-    uint64_t unknown_aliases = 0, operators = 0;
+    uint64_t unknown_aliases = 0, unknown_created = 0, operators = 0;
     uint64_t why[WHY_COUNT] = {};
     bool stopped = false, bases_unsure = false, aliases_left = false;
 
@@ -200,7 +201,21 @@ void Question::find_targets() {
         made.made = t.name;
         made.owner = best;
         memory->targets.push_back({*(t.generated ? made_symbol(made) : member(best, t.as_class)), int(t.symbols.size()),
-                                   t.is_virtual, t.as_class != NONE || t.generated, 0, 0});
+                                   t.is_virtual, t.as_class != NONE || t.generated, 0, 0, -1});
+    }
+    for (size_t i = 0; i < targets.size(); i++) {
+        const Target &t = targets[i];
+        if (!t.is_constructor) {
+            continue;
+        }
+        const ni_decl_t &d = ix.decls[t.symbols[0]]; // several classes can have the scope
+        uint32_t cls = d.parent != NONE ? d.parent : engine.resolver().class_of_scope(t.scope, d.file);
+        for (size_t k = 0; k < targets.size() && cls != NONE; k++) {
+            const std::vector<uint32_t> &all = targets[k].symbols;
+            if (!targets[k].is_function && std::find(all.begin(), all.end(), cls) != all.end()) {
+                memory->targets[i].class_target = int(k);
+            }
+        }
     }
 }
 
@@ -270,6 +285,14 @@ void Question::finish() {
     }
     if (unknown_aliases) {
         incomplete(std::to_string(unknown_aliases) + " aliases may be other names of the class: too much work");
+    }
+    if (unknown_created) {
+        std::string macros;
+        for (const cbm_refs_creator_t *c = cbm_refs_creators; c->name; c++) {
+            macros += (macros.empty() ? "" : ", ") + std::string(c->name);
+        }
+        incomplete(about(unknown_created) + " places of " + macros +
+                   " may call it, too: their class could not be worked out");
     }
     if (bases_unsure) {
         incomplete("the base classes of some classes could not be worked out: too much work");
@@ -394,6 +417,7 @@ void Question::count(const Answer &answer) {
     signs += answer.signs;
     changed += answer.changed;
     unknown_aliases = std::max(unknown_aliases, answer.unknown_aliases);
+    unknown_created = std::max(unknown_created, answer.unknown_created);
     aliases_left |= answer.aliases_left;
     stopped |= answer.stopped;
 }
@@ -427,6 +451,7 @@ void Question::uses(bool calls_only) {
         if (is_name && (p.use.kind == USE_CALL || p.use.kind == USE_FUNCTION || p.use.kind == USE_CONSTRUCT)) {
             r.load(p.file, p.token, p.around, body);
             Use exact = r.resolve(body, p.token);
+            exact = exact.kind == USE_TYPE && p.use.kind == USE_CALL ? r.resolve_created(body, p.token) : exact;
             if (exact.decided && exact.kind == p.use.kind && exact.symbol != NONE) {
                 p.use.symbol = exact.symbol;
             }
@@ -435,8 +460,17 @@ void Question::uses(bool calls_only) {
     list(answer.places);
     explain_gaps();
     if (limits.writes_only) {
-        incomplete("writes through a reference, a pointer or a function that changes its argument are not found, nor "
-                   "those of a member of it");
+        std::string hidden;
+        if (answer.handed) {
+            hidden = std::to_string(answer.handed) +
+                     " places hand it to a reference, a pointer or a function that may change it";
+        }
+        if (answer.inside) {
+            hidden += (hidden.empty() ? "" : ", ") + std::to_string(answer.inside) +
+                      " change a member of it or call a function that may";
+        }
+        incomplete((hidden.empty() ? "" : hidden + " (relation=uses lists them among all others); ") +
+                   "not found: a copy of the whole object, and what loads or replicates it");
     }
 }
 

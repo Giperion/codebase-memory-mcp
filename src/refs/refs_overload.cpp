@@ -23,6 +23,14 @@ uint32_t Resolver::next_argument(const View &v, uint32_t i, uint32_t end) const 
     return i + 1;
 }
 
+uint32_t Resolver::argument_at(const View &v, uint32_t open, int index) const {
+    uint32_t i = open + 1;
+    for (uint32_t close = skip_group(v, open); index > 0 && i < close; index--) {
+        i = next_argument(v, i, close);
+    }
+    return i;
+}
+
 std::vector<Type> Resolver::argument_types(const View &v, uint32_t open, const Context &c) {
     std::vector<Type> out;
     uint32_t close = skip_group(v, open);
@@ -317,13 +325,16 @@ const std::vector<Type> &Resolver::parameters(uint32_t symbol, const Type &owner
     for (uint32_t i = f.open + 1; i < f.close && v.at(i) != TK_ELLIPSIS; i = next_argument(v, i, f.close)) {
         uint32_t next;
         Type t = parse_type(v, i, f.close, c, next);
-        if (v.at(next) == '(') { // void (*Name)(int)
+        uint32_t inner = v.at(next) == '(' ? skip_group(v, next) + 1 : 0;
+        if (inner && v.at(inner) == '[') { // const double (&Name)[3]
+            t.pointers = uint8_t(t.pointers + dimensions(v, inner) + (v.at(next + 1) == '*'));
+        } else if (v.at(next) == '(') { // void (*Name)(int)
             Type pointer;
             pointer.kind = T_FUNCTION;
             pointer.args = keep(t);
             t = pointer;
-        } else if (v.is_name(next) && v.at(next + 1) == '[') {
-            t.pointers++;
+        } else if (v.is_name(next)) {
+            t.pointers = uint8_t(t.pointers + dimensions(v, next + 1));
         }
         own.push_back(t);
     }
@@ -371,11 +382,11 @@ bool Resolver::same_value(Type a, Type b) {
 }
 
 Resolver::Candidate Resolver::choose_overload(const Found &f, const View &v, uint32_t open, const Context &c,
-                                              uint16_t *fitting, bool any) {
+                                              uint16_t *fitting, bool any, uint32_t skipped) {
     std::vector<Candidate> list;
     int args = -1;
     if (open != NONE) {
-        args = int(count_arguments(v, open));
+        args = std::max(int(count_arguments(v, open)) - int(skipped), 0);
         for (uint32_t k = open, close = skip_group(v, open); k < close; k++) {
             args = v.t[k] == TK_ELLIPSIS ? -1 : args; // f(Args...)
         }
@@ -416,6 +427,7 @@ Resolver::Candidate Resolver::choose_overload(const Found &f, const View &v, uin
         }
     }
     std::vector<Type> types = args ? argument_types(v, open, c) : std::vector<Type>();
+    types.erase(types.begin(), types.begin() + ptrdiff_t(std::min<size_t>(types.size(), skipped)));
     size_t own = list.size();
     enum { WORST = -1000 * FIT };
     int best_own = WORST;

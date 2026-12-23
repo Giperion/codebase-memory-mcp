@@ -1,5 +1,6 @@
 // Constructors that run where only a type or a field is written: "FType Name(1);", "Field(1)" in front of a
 // constructor's body, "MakeShared<FType>(1)", "new FType", and those that are called by another name of the class.
+// Also the method that a macro calls for the object that it makes: "SNew(SType)".
 #include "refs/refs_shared.h"
 
 #include <algorithm>
@@ -11,15 +12,12 @@ namespace refs {
 uint32_t Resolver::choose_constructor(const Type &cls, const std::vector<Type> &args, bool braces, const Context &c,
                                       bool &likely) {
     enum { LISTS = 1000 * FIT };
-    uint32_t real = real_class(cls.symbol), best = NONE;
+    Type owner = known_here(cls, c.file);
+    uint32_t real = real_class(owner.symbol), best = NONE;
     if (!is_class_kind(ix.decls[real].kind)) {
         return NONE;
     }
-    if (ix.decls[real].flags & CBM_SYMF_FORWARD) {
-        uint32_t better = choose(group(ix.decls[real].scope, ix.decls[real].name), WANT_TYPE, c.file);
-        real = better != NONE && is_class_kind(ix.decls[better].kind) ? better : real;
-    }
-    Type owner = cls;
+    likely |= owner.guessed;
     owner.ref = NO_REF;
     owner.constant = false;
     int best_score = INT_MIN, second_score = INT_MIN;
@@ -101,6 +99,81 @@ Use Resolver::resolve_object(Body &b, uint32_t token) {
     return i == NONE ? Use() : resolve_with(b, [&] { return resolve_object_once(b, i); });
 }
 
+// The macro whose argument, the name of a class, starts at token `start`; its '(' is `open`.
+const Creator *Resolver::creator_around(const View &v, uint32_t start, uint32_t &open) {
+    uint16_t before = start ? v.t[start - 1] : uint16_t(0);
+    uint32_t commas;
+    open = before == '(' || before == ',' ? bracket_around(v, start, commas) : uint32_t(NONE);
+    if (open == NONE || !open || v.t[open] != '(') {
+        return nullptr;
+    }
+    const Creator *creator = shared.creator(v.name(open - 1));
+    return creator && argument_at(v, open, creator->type) == start ? creator : nullptr;
+}
+
+// The name of the class in "SAssignNew(Field, SType)", if the macro stands at `token` of the file.
+uint32_t Resolver::created_type(uint32_t file, uint32_t token) const {
+    View v = file_view(file);
+    const Creator *creator = v.at(token + 1) == '(' ? shared.creator(v.name(token)) : nullptr;
+    Path p;
+    uint32_t i = creator ? argument_at(v, token + 1, creator->type) : 0;
+    i += v.at(i) == K_TYPENAME;
+    return creator && parse_path(v, i, false, p) ? p.parts[p.count - 1].at : uint32_t(NONE);
+}
+
+Use Resolver::resolve_created(Body &b, uint32_t token) {
+    uint32_t i = b.index_of(token);
+    uint16_t before = i == NONE || !i ? uint16_t(0) : b.view.t[i - 1];
+    if (shared.creators.empty() || (before != '(' && before != ',' && before != TK_SCOPE && before != K_TYPENAME) ||
+        b.view.at(i + 1) == TK_SCOPE) {
+        return Use();
+    }
+    return resolve_with(b, [&] { return resolve_created_once(b, i); });
+}
+
+Use Resolver::resolve_created_once(Body &b, uint32_t i) {
+    const View &v = b.view;
+    const Context &c = b.context;
+    Use use;
+    uint32_t start = i, open;
+    while (start > 1 && v.t[start - 1] == TK_SCOPE && v.is_name(start - 2)) {
+        start -= 2;
+    }
+    start -= start && v.t[start - 1] == TK_SCOPE;
+    uint32_t first = start - (start && v.t[start - 1] == K_TYPENAME);
+    const Creator *creator = creator_around(v, first, open);
+    Path p;
+    if (!creator || !parse_path(v, start, false, p) || p.parts[p.count - 1].at != i ||
+        (v.at(p.next) != ',' && v.at(p.next) != ')')) {
+        return use;
+    }
+    use.kind = USE_UNKNOWN;
+    use.called = true;
+    Type cls = type_of_path(v, p, p.count, c);
+    if (!is_object(cls)) {
+        use.why = cls.kind == T_PARAM ? WHY_DEPENDENT : cls.why ? cls.why : WHY_TYPE_UNKNOWN;
+        return use;
+    }
+    Found f;
+    if (!find_member(cls, creator->calls, WANT_FUNCTION, c.file, f)) {
+        use.why = f.why == WHY_NOT_FOUND ? WHY_NO_MEMBER : f.why;
+        return use;
+    }
+    use.kind = USE_CALL;
+    use.decided = use.qualified = true; // the class of the object is known: no virtual dispatch
+    use.likely = cls.likely || f.likely;
+    use.owner = f.owner.symbol;
+    if (f.made) {
+        use.symbol = f.made->symbol;
+        use.made = creator->calls;
+        return use;
+    }
+    Candidate chosen = choose_overload(f, v, open, c, &use.overloads, any_overload, uint32_t(creator->type));
+    use.symbol = chosen.symbol;
+    use.owner = chosen.owner.kind == T_CLASS ? chosen.owner.symbol : use.owner;
+    return use;
+}
+
 Use Resolver::resolve_object_once(Body &b, uint32_t i) {
     const View &v = b.view;
     const Context &c = b.context;
@@ -126,23 +199,14 @@ Use Resolver::resolve_object_once(Body &b, uint32_t i) {
         before == K_OPERATOR) {
         return use;
     }
-    bool is_function = b.symbol != NONE && is_function_kind(ix.decls[b.symbol].kind);
-    if (is_function && (before == ':' || before == ',') && (after == '(' || after == '{')) { // A::A() : Field(1)
-        Function f = function(b.symbol);
-        uint32_t close = f.known ? b.index_of(f.close) : uint32_t(NONE);
-        uint32_t start = ix.decls[b.symbol].body_token == NONE ? NONE : b.index_of(ix.decls[b.symbol].body_token);
-        if (close != NONE && start != NONE && i > close && i < start) {
-            Found field;
-            Type self = c.self;
-            if (self.kind != T_CLASS) {
-                self.kind = T_CLASS;
-                self.symbol = class_of_scope(c.scope, c.file);
-            }
-            if (self.symbol != NONE && find_member(self, v.name(i), WANT_VALUE, c.file, field) && !field.made) {
-                uint32_t s = choose(field.group, WANT_VALUE, c.file);
-                return s == NONE ? use
-                                 : constructs(value_type(s, &field.owner), argument_types(v, i + 1, c), after == '{');
-            }
+    if (initializes(b.file, b.origin[i], b.symbol)) { // A::A() : Field(1)
+        Found field;
+        Type self = own_class(c);
+        if (self.symbol != NONE && find_member(self, v.name(i), WANT_VALUE, c.file, field)) {
+            uint32_t s = field.made ? uint32_t(NONE) : choose(field.group, WANT_VALUE, c.file);
+            Type type = s == NONE ? Type() : value_type(s, &field.owner);
+            // A reference is bound to an object that is there already.
+            return type.ref ? use : constructs(type, argument_types(v, i + 1, c), after == '{');
         }
     }
     if (find_local(v.name(i), i) && name_is(v, i) != IS_TYPE) {
@@ -176,17 +240,8 @@ Use Resolver::resolve_object_once(Body &b, uint32_t i) {
         return use;
     }
     if ((before == '(' || before == ',') && (after == ')' || after == ',')) { // SNew(SType), SAssignNew(Field, SType)
-        uint32_t open = start - 1;
-        for (int count = 0; v.t[open] != '(' && open && count < 40; count++) {
-            open = v.t[open] == ')' || v.t[open] == ']' || v.t[open] == '>' ? open : open - 1;
-            if (v.t[open] == ')' || v.t[open] == ']' || v.t[open] == '>') {
-                return use;
-            }
-        }
-        uint32_t maker = open ? v.name(open - 1) : uint32_t(NONE);
-        bool made =
-            maker != NONE && ((maker == n_make && before == '(') || (maker == n_make_and_assign && before == ','));
-        return made ? constructs(cls, {}, false) : use;
+        uint32_t open;
+        return creator_around(v, start, open) ? constructs(cls, {}, false) : use;
     }
     while (v.at(behind) == K_CONST) {
         behind++;

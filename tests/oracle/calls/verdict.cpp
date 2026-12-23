@@ -32,7 +32,9 @@ enum {
     WRITTEN_OPERATORS,
     QUALIFYING_NAMES,
     ARGUMENTS,
-    EXTRA_OPERATORS
+    EXTRA_OPERATORS,
+    READS,
+    WRITES
 };
 
 struct Tool { // everything it said
@@ -54,7 +56,8 @@ static Checks check(const Report &report, const Scores &scores, bool has_namespa
     Counts named = row_of(report.calls, NAMED_CALLS), declared = row_of(report.calls, DECLARED_OBJECTS),
            operators = row_of(report.calls, OPERATORS), macros = row_of(report.uses, MACROS),
            qualifiers = row_of(report.uses, QUALIFIERS), arguments = row_of(report.uses, IN_ARGUMENTS),
-           called = row_of(report.calls, IN_ARGUMENTS);
+           called = row_of(report.calls, IN_ARGUMENTS), reads = row_of(report.uses, FIELDS_READ),
+           writes = row_of(report.uses, FIELDS_WRITTEN);
     Extra written = row_of(report.extra, OPERATORS);
     Score callers = row_of(scores, "callers"), overrides = row_of(scores, "overrides");
     double any_overload = named.percent(RIGHT) + named.percent(OVERLOAD),
@@ -79,6 +82,8 @@ static Checks check(const Report &report, const Scores &scores, bool has_namespa
         {"names in macro arguments: right", true, 97, arguments.percent(RIGHT) + arguments.percent(OVERLOAD),
          arguments.judged},
         {"operators where there is none", false, 0.5, percent(written.nothing, written.judged), written.judged},
+        {"fields read: right", true, 97, reads.percent(RIGHT), reads.judged},
+        {"fields written: right", true, 97, writes.percent(RIGHT), writes.judged},
     };
 }
 
@@ -358,6 +363,19 @@ int calls_selftest(const Options &options) {
          }},
         {"behind every 40th call an operator that is not there", EXTRA_OPERATORS,
          [](Tool &t) { invent_operators(t, 40); }},
+        {"every 25th read of a field is missing", READS,
+         [](Tool &t) {
+             change_places(t,
+                           [](Row &r) { return !((r.kind == "read" || r.kind == "addr") && every(25, text_of(r))); });
+         }},
+        {"every 25th write is called a read", WRITES,
+         [](Tool &t) {
+             change_places(t, [](Row &r) {
+                 bool changes = (r.kind == "write" || r.kind == "rw") && every(25, text_of(r));
+                 r.kind = changes ? "read" : r.kind;
+                 return true;
+             });
+         }},
         {"no callers for the function with the most", CALLERS, forget_most_called},
         {"for every 30th caller one of another function", CALLERS_RIGHT,
          [](Tool &t) { mix_answers(t, "callers", 30); }},

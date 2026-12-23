@@ -4,7 +4,8 @@
 static const char *const VERDICT_NAMES[] = {"none", "wrong", "relative", "overload", "right"};
 const char *const NAMED_CALLS = "NAMED CALLS", *const DECLARED_OBJECTS = "ctor T x(...)", *const OPERATORS = "operator",
                   *const MACROS = "macro", *const QUALIFIERS = "names before ::",
-                  *const IN_ARGUMENTS = "  in macro arguments";
+                  *const IN_ARGUMENTS = "  in macro arguments", *const FIELDS_READ = "field: read",
+                  *const FIELDS_WRITTEN = "field: written";
 
 double Counts::percent(int verdict) const {
     return judged ? 100.0 * (double)targets[verdict] / (double)judged : 0;
@@ -278,6 +279,11 @@ class FileJudge {
     }
 
     void run() {
+        for (const Use &u : ref_.uses) {
+            if (is_written(u)) {
+                written_.insert({u.line, u.column});
+            }
+        }
         for (const Use &u : ref_.calls) {
             judge_use(u, true);
         }
@@ -298,6 +304,11 @@ class FileJudge {
     ToolFile &tool_;
     bool pairs_;
     Report &report_;
+    std::set<std::pair<int, int>> written_; // the argument of a macro can be read and written at one place
+
+    static bool is_written(const Use &u) {
+        return u.kind == "write" || u.kind == "rw";
+    }
 
     int function_of(const Row &row) const {
         int best = -1, named = -1;
@@ -338,14 +349,29 @@ class FileJudge {
         return out;
     }
 
-    bool is_qualifier(const Use &u) {
+    const std::string &line_of(const Use &u) {
         const Strings &lines = judge_.index.lines(ref_.path);
-        const std::string &text = u.line <= (int)lines.size() ? lines[(size_t)u.line - 1] : u.name;
+        return u.line <= (int)lines.size() ? lines[(size_t)u.line - 1] : u.name;
+    }
+
+    bool is_qualifier(const Use &u) {
+        const std::string &text = line_of(u);
         size_t at = (size_t)u.column - 1 + u.name.size();
         for (int depth = 0; at < text.size() && (depth || text[at] == '<' || text[at] == ' '); at++) {
             depth += (text[at] == '<') - (text[at] == '>');
         }
         return text.compare(std::min(at, text.size()), 2, "::") == 0;
+    }
+
+    // Of a field: does the tool call a read a read?
+    bool is_right_kind(const Use &u, const Row &row) {
+        bool write = row.kind == "write";
+        if (row.kind == u.kind || write == is_written(u)) {
+            return true;
+        }
+        const std::string &text = line_of(u);
+        size_t next = text.find_first_not_of(" \t", std::min((size_t)u.column - 1 + u.name.size(), text.size()));
+        return write && (written_.count({u.line, u.column}) || (next != std::string::npos && text[next] == '['));
     }
 
     static bool any_column(const Use &u) {
@@ -444,7 +470,7 @@ class FileJudge {
         Rows rows = answers(u, call, elsewhere);
         const Symbol *s = symbol(u.symbol);
         bool judged = s && can_be_judged(*s);
-        Verdict best = NONE;
+        Verdict best = NONE, as_field = NONE;
         const Row *chosen = rows.empty() ? nullptr : rows[0];
         for (const Row *row : rows) {
             Verdict v = judged ? judge_.target(ref_, *s, *row, u.kind == "dependent") : NONE;
@@ -452,8 +478,22 @@ class FileJudge {
                 best = v;
                 chosen = row;
             }
+            if (!call && v > WRONG) {
+                as_field = std::max(as_field, is_right_kind(u, *row) ? v : WRONG);
+            }
         }
         Strings names = groups(u, call);
+        const char *shown = VERDICT_NAMES[best];
+        if (names[0] == "field") {
+            Counts &c = report_.uses[is_written(u) ? FIELDS_WRITTEN : FIELDS_READ];
+            c.wanted++;
+            c.found += !rows.empty();
+            c.judged += judged;
+            if (judged && !rows.empty()) {
+                c.targets[best > WRONG ? as_field : best]++;
+            }
+            shown = best > WRONG && as_field == WRONG ? "wrong kind" : shown;
+        }
         for (const std::string &name : names) {
             Counts &c = (call ? report_.calls : report_.uses)[name];
             c.wanted++;
@@ -468,7 +508,7 @@ class FileJudge {
         if (names[0][0] != '~') {
             describe(u, call, s, chosen,
                      rows.empty() ? (elsewhere ? "other caller" : "missing")
-                     : judged     ? VERDICT_NAMES[best]
+                     : judged     ? shown
                                   : "found");
         }
     }

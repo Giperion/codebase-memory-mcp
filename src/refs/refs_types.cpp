@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <tuple>
 
 namespace refs {
 
@@ -491,6 +492,7 @@ const Reach &Resolver::reach_of(uint32_t file) {
         }
     }
     Reach r;
+    r.count = uint32_t(out.size());
     if (out.size() < FEW) {
         std::sort(out.begin(), out.end());
         r.few = std::move(out);
@@ -568,18 +570,18 @@ Resolver::Sight Resolver::visibility(Range g, uint32_t want, uint32_t file) {
     return Sight(c.symbol);
 }
 
-uint32_t Resolver::choose(Range g, uint32_t want, uint32_t file, bool *ambiguous) {
-    if (g.size() < 2) {
-        return choose_uncached(g, want, file, ambiguous);
-    }
-    CachedChoice &c = choice(g, file, want);
-    if (c.first != g.first || c.file != file || c.want != (want | uint32_t(g.size()) << 4)) {
-        bool several = false;
-        uint32_t symbol = choose_uncached(g, want, file, &several);
-        c = {g.first, file, want | uint32_t(g.size()) << 4, symbol, several};
+uint32_t Resolver::choose(Range g, uint32_t want, uint32_t file, bool *ambiguous, bool *guess) {
+    CachedChoice own, &c = g.size() < 2 ? own : choice(g, file, want);
+    if (g.size() < 2 || c.first != g.first || c.file != file || c.want != (want | uint32_t(g.size()) << 4)) {
+        bool several = false, unsure = false;
+        uint32_t symbol = choose_uncached(g, want, file, several, unsure);
+        c = {g.first, file, want | uint32_t(g.size()) << 4, symbol, several, unsure};
     }
     if (ambiguous) {
         *ambiguous = c.ambiguous;
+    }
+    if (guess) {
+        *guess = c.guess;
     }
     return c.symbol;
 }
@@ -593,8 +595,88 @@ bool Resolver::is_self_alias(uint32_t symbol) const {
     return v.name(s.name_token - 1) == s.name && v.t[s.name_token - 2] != TK_SCOPE;
 }
 
+// The file has only "class FName;", or a specialization, and no #include of its own leads to `best`. If all files that
+// include it see one definition, that is the one. Else the definition that the most files see, but that is a guess.
+uint32_t Resolver::choose_unseen(Range g, uint32_t want, uint32_t file, uint32_t best, bool &guess) {
+    std::vector<uint32_t> all, around;
+    uint32_t special = NONE;
+    auto counts = [&](uint32_t s) {
+        const ni_decl_t &d = ix.decls[s];
+        return !(ix.file_marks[d.file] & FILE_OTHER_PLATFORM) && !is_inactive(d.file, d.decl_token);
+    };
+    for (uint32_t s : g) {
+        const ni_decl_t &d = ix.decls[s];
+        if ((d.flags & CBM_SYMF_FORWARD) || !is_type_kind(d.kind) || !wanted(s, want, file) || is_self_alias(s)) {
+            continue;
+        }
+        if (is_class_kind(d.kind) && is_specialization(s)) {
+            special = special == NONE && knows(file, d.file) ? s : special;
+        } else if (s == best || (counts(s) && std::none_of(all.begin(), all.end(), [&](uint32_t other) {
+                                     return ix.decls[other].file == d.file;
+                                 }))) {
+            all.push_back(s);
+        }
+    }
+    if (all.empty()) {
+        return best;
+    }
+    auto is_switched_off = [&](uint32_t s) { return reach_of(ix.decls[s].file).has(file); };
+    // An #include in a branch that does not count is no proof. To look at each of a thousand files takes too long.
+    auto is_seen_around = [&](uint32_t s) {
+        enum { SOME = 8 };
+        uint32_t there = ix.decls[s].file;
+        Range above = shared.included_by(file);
+        above.last = above.first + std::min<size_t>(above.size(), SOME);
+        const Reach &reach = reach_of(there);
+        return !reach.has(file) && is_around(file, there) && std::all_of(above.begin(), above.end(), [&](uint32_t f) {
+            return sees(f, there) || (above.size() == 1 && !reach.has(f)); // a file further up the chain has it
+        });
+    };
+    std::copy_if(all.begin(), all.end(), std::back_inserter(around), is_seen_around);
+    if (around.size() == 1) {
+        return around[0];
+    }
+    if (around.empty() && special != NONE) { // of a class of the standard library, whose header is not in the index
+        guess = true;
+        return special;
+    }
+    const std::vector<uint32_t> &some = around.empty() ? all : around;
+    bool own_library = shared.is_foreign(file);
+    auto rank = [&](uint32_t s) {
+        uint32_t there = ix.decls[s].file;
+        bool foreign = shared.is_foreign(there) && !own_library;
+        bool aside = (ix.file_marks[there] & FILE_ASIDE) && !(ix.file_marks[file] & FILE_ASIDE);
+        return std::tuple(!foreign, !aside, own_library && is_switched_off(s), reach_of(there).count);
+    };
+    uint32_t found = some[0];
+    for (uint32_t s : some) {
+        found = rank(s) > rank(found) ? s : found;
+    }
+    enum { ONE_LIBRARY = 5 };
+    uint32_t there = ix.decls[found].file;
+    guess =
+        some.size() > 1 || (shared.is_foreign(there) && common_folders(ix.path(there), ix.path(file)) < ONE_LIBRARY);
+    return found;
+}
+
+// The same class as the file `file` knows it: who writes "FName *Field;" often sees only "class FName;".
+Type Resolver::known_here(Type t, uint32_t file) {
+    if (t.kind != T_CLASS || file == NONE || !(t.guessed || (ix.decls[t.symbol].flags & CBM_SYMF_FORWARD))) {
+        return t;
+    }
+    const ni_decl_t &d = ix.decls[t.symbol];
+    bool guess = false;
+    uint32_t better = choose(group(d.scope, d.name), WANT_TYPE, file, nullptr, &guess);
+    if (better != NONE && !(ix.decls[better].flags & CBM_SYMF_FORWARD)) {
+        bool special = t.arg_count && is_class_kind(ix.decls[better].kind) && !is_specialization(better);
+        t.symbol = special ? specialization(better, t.args, t.arg_count) : better;
+        t.guessed = guess;
+    }
+    return t;
+}
+
 // The best one of a group: the definition that is nearest to the file.
-uint32_t Resolver::choose_uncached(Range g, uint32_t want, uint32_t file, bool *ambiguous) {
+uint32_t Resolver::choose_uncached(Range g, uint32_t want, uint32_t file, bool &ambiguous, bool &guess) {
     uint32_t best = NONE;
     int best_score = -100000;
     bool tie = false;
@@ -633,8 +715,11 @@ uint32_t Resolver::choose_uncached(Range g, uint32_t want, uint32_t file, bool *
             tie = true;
         }
     }
-    if (ambiguous) {
-        *ambiguous = tie;
+    ambiguous = tie;
+    if (g.size() > 1 && file != NONE && best != NONE && is_type_kind(ix.decls[best].kind) &&
+        !(ix.decls[best].flags & CBM_SYMF_FORWARD) && !knows(file, ix.decls[best].file)) {
+        ambiguous = false;
+        return choose_unseen(g, want, file, best, guess);
     }
     return best;
 }
@@ -683,7 +768,9 @@ bool Resolver::find_member(const Type &cls, uint32_t name, uint32_t want, uint32
     if (!level) {
         size_t start = visited.size();
         visited.push_back(NONE); // the lookups before this one do not count
-        bool found = find_member(cls, name, want, file, out, 1);
+        Type known = known_here(cls, file);
+        bool found = find_member(known, name, want, file, out, 1);
+        out.likely |= found && known.guessed;
         visited.resize(start);
         return found;
     }
@@ -1229,8 +1316,8 @@ bool Resolver::transform(uint32_t name, const Type *args, uint32_t count, Type &
 Type Resolver::type_from(const Found &f, uint32_t name, const Type *args, uint32_t arg_count, const Context &c) {
     Type t;
     t.why = f.why;
-    bool ambiguous = false;
-    uint32_t s = f ? choose(f.group, WANT_TYPE | WANT_NAMESPACE, c.file, &ambiguous) : NONE;
+    bool ambiguous = false, guess = false;
+    uint32_t s = f ? choose(f.group, WANT_TYPE | WANT_NAMESPACE, c.file, &ambiguous, &guess) : NONE;
     if (s == NONE) {
         t.kind = T_NAMED;
         t.name = name;
@@ -1247,16 +1334,24 @@ Type Resolver::type_from(const Found &f, uint32_t name, const Type *args, uint32
     }
     if (sym.kind == CBM_SYM_ALIAS) {
         t = alias_target(s, owner ? owner : f.owner.kind == T_CLASS ? &f.owner : nullptr, args, arg_count);
-        t.likely |= f.likely || ambiguous;
+        t.likely |= f.likely || ambiguous || guess;
         return t;
     }
     t.kind = T_CLASS;
     t.why = WHY_NONE;
     t.symbol = arg_count && (sym.flags & CBM_SYMF_TEMPLATE) ? specialization(s, args, arg_count) : s;
+    if (guess && is_class_kind(sym.kind) && is_specialization(s) && !is_specialized_for(t.symbol, args, arg_count)) {
+        t = Type(); // only a specialization for something else is known: std::atomic
+        t.kind = T_NAMED;
+        t.name = name;
+        t.why = WHY_TYPE_UNKNOWN;
+        return t;
+    }
     t.args = args;
     t.arg_count = uint8_t(arg_count);
     t.outer = owner;
     t.likely = f.likely || ambiguous;
+    t.guessed = guess;
     return t;
 }
 
@@ -1313,6 +1408,16 @@ const std::vector<Type> &Resolver::special_arguments(uint32_t cls, std::vector<T
         }
     }
     return own;
+}
+
+bool Resolver::is_specialized_for(uint32_t cls, const Type *args, uint32_t count) {
+    std::vector<Type> own;
+    const std::vector<Type> &known = special_arguments(cls, own);
+    bool fits = !known.empty() && known.size() <= count;
+    for (size_t i = 0; fits && i < known.size(); i++) {
+        fits = fits_specialization(known[i], args[i]) >= 0;
+    }
+    return fits;
 }
 
 uint32_t Resolver::specialization(uint32_t cls, const Type *args, uint32_t count) {
@@ -1812,21 +1917,19 @@ Type Resolver::value_type(uint32_t symbol, const Type *owner) {
         uint16_t k = v.t[i];
         if (k == '*') {
             t.pointers++;
-        } else if (k == '&') {
-            t.ref = LVALUE_REF;
+        } else if (k == '&' || k == TK_AND) {
+            t.ref = k == '&' ? LVALUE_REF : t.ref == LVALUE_REF ? LVALUE_REF : RVALUE_REF;
         } else if (k == '(') { // void (*Name)(int)
             Type f;
             f.kind = T_FUNCTION;
             f.args = keep(t);
             t = f;
             break;
-        } else if (k != TK_AND && k != K_CONST) {
+        } else if (k != K_CONST) {
             break;
         }
     }
-    if (v.at(s.name_token + 1) == '[') {
-        t.pointers++;
-    }
+    t.pointers = uint8_t(t.pointers + dimensions(v, s.name_token + 1));
     if (t.kind == T_AUTO && v.at(s.name_token + 1) == '=') {
         t = expression(v, s.name_token + 2, s.end_token, c, next);
     }

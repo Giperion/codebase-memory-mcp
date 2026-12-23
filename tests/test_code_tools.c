@@ -183,6 +183,10 @@ TEST(references_callers_are_grouped_and_told_apart) {
     REFS("\"name\":\"FTimer::Tick\",\"relation\":\"callers\"", "[exact]\nUse.cpp\n  5 Run\n");
     REFS("\"name\":\"AActor::Tick\",\"relation\":\"callers\",\"code\":true", "  3 Run | Actor->Tick(1);\n");
     REFS("\"name\":\"AActor::Tick\",\"relation\":\"callers\",\"path\":\"World\"", "below: World\n");
+    /* Who changes the signature has to change the overrides, too, whichever way he asks. */
+    REFS("\"name\":\"UObject::Tick\",\"relation\":\"callers\"", "virtual: \"2 overrides; a call through");
+    REFS("\"name\":\"UObject::Tick\"", "virtual: \"2 overrides; a call through");
+    REFS("\"name\":\"APawn::Tick\"", "!virtual: ");
     close_fixture(&fx);
     PASS();
 }

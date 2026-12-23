@@ -151,6 +151,7 @@ Shared::Shared(const RefIndex &ix)
       class_bases(ix.head->symbols), parameters(ix.head->symbols), special_arguments(ix.head->symbols),
       made_members(ix.head->symbols), imported(ix.head->symbols), macro_values(ix.head->names), usings(ix.head->files),
       needs(ix.head->symbols), member_parameters(ix.head->symbols), text_parameters(ix.head->symbols),
+      written_parameters(ix.head->symbols),
       inactive{Facts<std::vector<Span>>(ix.head->files), Facts<std::vector<Span>>(ix.head->files)},
       includes(ix.head->files), reaches(ix.head->files), strangers(ix.head->files), scope_class(ix.head->scopes),
       n_defined(ix.find_name("defined")), n_va_args(ix.find_name("__VA_ARGS__")), n_va_opt(ix.find_name("__VA_OPT__")),
@@ -197,7 +198,12 @@ Shared::Shared(const RefIndex &ix)
     read_includers();
     read_libraries();
     auto first = [](const std::vector<uint32_t> &found) { return found.empty() ? uint32_t(NONE) : found[0]; };
-    shared_ref_class = first(classes(cbm_refs_names.made));
+    shared_ref_class = first(classes(cbm_refs_names.created));
+    for (const cbm_refs_creator_t *c = cbm_refs_creators; c->name; c++) {
+        if (uint32_t name = ix.find_name(c->name); name != NONE) {
+            creators.push_back({name, ix.find_name(c->calls), c->type, c->assigns});
+        }
+    }
     pair_class = first(classes(cbm_refs_pair_classes));
     uclass = real_class(cbm_refs_names.class_of);
     uscriptstruct = real_class(cbm_refs_names.struct_of);

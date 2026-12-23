@@ -49,7 +49,7 @@ Local *Resolver::find_local(uint32_t name, uint32_t i) {
     }
     for (size_t k = body->locals.size(); k-- > 0;) {
         Local &l = body->locals[k];
-        if (l.name == name && l.at <= i && i < l.end) {
+        if (l.name == name && l.at <= i && i < l.end && (i == l.at || i >= l.hidden)) {
             return &l;
         }
     }
@@ -71,7 +71,7 @@ Type Resolver::local_type(Local &l) {
     limited = false;
     depth++;
     const View &v = body->view;
-    uint32_t next;
+    uint32_t next = l.at;
     Type t;
     t.kind = T_AUTO;
     if (l.type != NONE) {
@@ -134,10 +134,10 @@ Type Resolver::expression(const View &v, uint32_t i, uint32_t end, const Context
     end = std::min(end, v.count);
     Type left = unary(v, i, end, c, next);
     uint32_t first = v.at(i + 1) == '(' ? v.name(i) : uint32_t(NONE);
-    if (first != NONE && (first == n_make || first == n_make_and_assign) && shared.shared_ref_class != NONE) {
+    const Creator *creator = first != NONE ? shared.creator(first) : nullptr;
+    if (creator && shared.shared_ref_class != NONE) {
         uint32_t ignored; // SNew(SType).Text(...): only behind the arguments comes the widget
-        uint32_t type = first == n_make ? i + 2 : next_argument(v, i + 2, skip_group(v, i + 1));
-        Type widget = parse_type(v, type, end, c, ignored);
+        Type widget = parse_type(v, argument_at(v, i + 1, creator->type), end, c, ignored);
         left = Type();
         left.kind = T_CLASS;
         left.symbol = shared.shared_ref_class;
@@ -872,11 +872,13 @@ void Resolver::decide(Use &use, Found f, const View &v, uint32_t i, const Contex
         use.called = call;
         return;
     }
-    uint32_t type = want & WANT_TYPE ? choose(f.group, WANT_TYPE, c.file) : uint32_t(NONE);
+    bool several = false, guess = false;
+    uint32_t type = want & WANT_TYPE ? choose(f.group, WANT_TYPE, c.file, &several, &guess) : uint32_t(NONE);
     if (type != NONE) {
         use.symbol = type;
         use.owner = NONE;
         use.kind = USE_TYPE;
+        use.likely |= several || guess;
         uint32_t first = i;
         while (first > 1 && v.t[first - 1] == TK_SCOPE && v.is_name(first - 2)) {
             first -= 2;
@@ -1071,6 +1073,21 @@ static bool is_attribute(const View &v, uint32_t i) {
     return false;
 }
 
+// A function of an object can only be called: "x.f" without arguments behind it is a value, unless a macro adds them.
+bool Resolver::is_no_function(Body &b, uint32_t i) {
+    const View &v = b.view;
+    if (!i || (v.t[i - 1] != '.' && v.t[i - 1] != TK_ARROW) || call_open(v, i) != NONE) {
+        return false;
+    }
+    if (v.at(i + 1) == '<' || (v.at(i + 1) != ',' && v.at(i + 1) != ')')) {
+        return v.at(i + 1) != '<';
+    }
+    body = &b;
+    uint32_t argument, open, macro = macro_around(b, i, argument, open);
+    body = nullptr;
+    return macro == NONE;
+}
+
 Use Resolver::resolve_once(Body &b, uint32_t i) {
     if (is_attribute(b.view, i)) {
         Use use;
@@ -1081,6 +1098,9 @@ Use Resolver::resolve_once(Body &b, uint32_t i) {
         Use use;
         use.declares = true;
         return use;
+    }
+    if (Use member; resolve_initialized(b, i, member)) {
+        return member;
     }
     if (is_text_argument(b, i)) { // SCOPED_EVENT(FFoo::Run)
         Use use;
@@ -1184,6 +1204,8 @@ bool Resolver::resolve_destructor(Body &b, const View &v, uint32_t i, Use &use) 
         use.why = t.kind == T_PARAM ? WHY_DEPENDENT : t.why ? t.why : WHY_TYPE_UNKNOWN;
         return true;
     }
+    t = known_here(t, b.file);
+    use.likely |= t.guessed;
     const ni_decl_t &cls = ix.decls[real_class(t.symbol)];
     if (v.name(i) != cls.name && v.name(i) != ix.decls[t.symbol].name) {
         use = Use(); // an alias
@@ -1432,9 +1454,10 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
     if (shared.is_macro(name)) { // the preprocessor comes first, if it is a macro here
         bool caps = is_caps(ix.name(name)), sure = f && !f.likely;
         uint32_t macro = macro_definition(name, c.file);
-        bool call =
-            v.at(i + 1) == '(' && macro != NONE && takes_arguments(macro); // check(x), whatever else has the name
-        if ((caps || !sure || call) && macro_here(name, c.file, sure)) {
+        bool arguments = macro != NONE && takes_arguments(macro), behind = v.at(i + 1) == '(';
+        bool call = behind && arguments;           // check(x), whatever else has the name
+        bool alone = arguments && !behind && sure; // "X = 1" is not the macro X(a, b) of some header
+        if ((caps || !sure || call) && !alone && macro_here(name, c.file, sure)) {
             use.kind = USE_MACRO;
             use.decided = true;
             use.called = v.at(i + 1) == '(';

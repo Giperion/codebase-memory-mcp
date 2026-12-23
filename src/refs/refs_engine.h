@@ -105,9 +105,12 @@ struct Answer {
     uint64_t signs = 0;           // the sign of the operator, but operands of unknown type: not in `places`
     uint64_t changed = 0;         // places in files that have changed since they were indexed
     uint64_t unknown_aliases = 0; // that may be other names of the class
-    bool aliases_left = false;    // those of third-party classes were not looked for: too many classes
-    bool stopped = false;         // time is up, or cancelled
-    bool crowded = false;         // stopped because it took too much memory
+    uint64_t unknown_created = 0; // places that call the method for an object of an unknown class: "SNew(T)"
+    // Of the places that do not write the value, if only those that do were asked for: see Access.
+    uint64_t inside = 0, handed = 0;
+    bool aliases_left = false; // those of third-party classes were not looked for: too many classes
+    bool stopped = false;      // time is up, or cancelled
+    bool crowded = false;      // stopped because it took too much memory
     void add(const Answer &part);
     void count(const Place &p); // in `by_certainty`, `likely` and `why`
 };
@@ -151,7 +154,7 @@ class Engine {
     Target near_target(uint32_t symbol, uint32_t from);
 
     // Does the place change the value that is named there? See cbm_ref_hit_t.written.
-    bool is_written(const Place &p) const;
+    bool is_written(const Place &p, int thread = 0);
 
     // Calls run(from, to, thread) for parts of [0, count). Throws what a thread threw.
     void parallel(size_t count, size_t step, const std::function<void(size_t, size_t, int)> &run);
@@ -196,6 +199,8 @@ class Engine {
     enum NameOf { OF_TARGET, OF_WRAPPER /* or of the class */, MADE_OF_TARGET };
     void look_at_name(uint32_t file, uint32_t token, NameOf what, const Asked &asked, const Limits &limits, Worker &w,
                       Answer &out);
+    void look_at_created(uint32_t file, uint32_t token, const Asked &asked, const Limits &limits, Worker &w,
+                         Answer &out);
     bool look_at_object(uint32_t file, uint32_t token, const Asked &asked, Worker &w, Answer &out);
     void look_for_token(const Asked &asked, const Limits &limits, bool any_overload, std::vector<Answer> &parts);
     void look_at_token(uint32_t file, uint32_t token, bool sign, const Asked &asked, const Limits &limits, Worker &w,

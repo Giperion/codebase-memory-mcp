@@ -82,7 +82,7 @@ Engine/Plugins/AI/VersePerception/Source/VersePerception/Private/SightProxyRegis
 | Option | Meaning |
 |---|---|
 | `name` | `UWorld::Tick`, `Tick`, `::Tick` (only at file level) or `World.cpp:8177`: the symbol at this line, else the one around it; of several on the line the one that has the others in it, a namespace only if it is alone there (`same_line` names them). If several symbols have the name, see below. An operator is asked for with its class, `FGuid::operator==`, or with a type of its parameters: `FArchive::operator<<(FName)`. |
-| `relation` | `uses` (default): all places. `writes`: only those that assign the field or variable. `callers`: only calls. `callees`: what a function calls. `overrides`: functions of derived classes that override it, that is, what may run behind a virtual call. `overridden`: those of base classes. |
+| `relation` | `uses` (default): all places. `writes`: only those that assign the field or variable, see below. `callers`: only calls. `callees`: what a function calls. `overrides`: functions of derived classes that override it, that is, what may run behind a virtual call. `overridden`: those of base classes. |
 | `depth` | 1 to 3 levels of `callers` or `callees`. |
 | `kind`, `path` | only symbols of this kind; only places below this folder or in this file |
 | `code` | adds the line of code |
@@ -93,8 +93,10 @@ Engine/Plugins/AI/VersePerception/Source/VersePerception/Private/SightProxyRegis
 
 - `exact`: the place means this symbol.
 - `through_base`: a virtual call that names the function of a base class and may arrive in the one asked for.
-- `likely`: there were several candidates and the nearest was taken, or the header is not seen from there. In the lists of
-  `callees` and of chains such a line starts with `~`.
+- `likely`: there were several candidates and the best was taken, or the header is not seen from there. In the lists of
+  `callees` and of chains such a line starts with `~`. Of a class that a file only declares (`class AActor;`) and that is
+  defined several times in the tree, the definition counts that all files with this header see through their `#include`;
+  if there is none, the one that most files see, and then the place is `likely`.
 - `unresolved`: it may mean the symbol or not; `why_unresolved` says why that is not known.
 
 What is not in `total`: `declarations` of the symbol itself, `only_as_text` (a macro only makes a string of the name), and
@@ -104,6 +106,20 @@ number.
 
 A macro can make several names of one: `SLATE_ATTRIBUTE(FText, Text)` declares `_Text` and `Text_Lambda`, too. The places of
 all of them are places of `Text`; if one of the others was asked for, `asked_for` says so.
+
+**Who writes a value.** `writes` lists `x = 1`, `x += 1`, `x >>= 1`, `++x`, `x[0] = 1`, `{.x = 1}`, the member in front of a
+constructor's body (`: Count(Count)`, also behind `SLATE_BEGIN_ARGS(...)`), and `MACRO(x)` if the text of the macro
+assigns to this argument, as `COMPARE_ASSIGN_AND_MARK_PROPERTY_DIRTY` does; `SAssignNew(x, SType)` counts, too. `*x = 1`
+changes something else. Not in the list, but counted under `incomplete`: places that hand the value to a reference, a
+pointer or a function that may change it (`&x`, `T &r = x`, `Fill(x)`, `Ar << x`), and those that change a member of it or
+call a function of it that is not `const` (`x.y = 1`, `x.Add(1)`). Nothing names the value when the whole object is copied,
+loaded or replicated.
+
+**Widgets.** `SNew(SType)`, `SAssignNew(Field, SType)` and `SArgumentNew(Args, SType)` are calls of `SType::Construct`, also
+for a class that inherits it, and chains go through them in both directions.
+
+**Virtual functions.** A call through a derived class counts for the override there. So `uses` and `callers` say how many
+`overrides` there are: who changes the signature has to ask for them, too.
 
 **Several symbols with one name.** The places of all of them are counted, but only those that are certain decide: a place
 that is `likely` has no vote. If 90 % of them mean one symbol, or half of them the one at file level, and the others have

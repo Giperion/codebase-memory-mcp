@@ -116,7 +116,7 @@ static void print_scores(const Scores &scores) {
 }
 
 int calls_verdict(const Options &options) {
-    References references(options.get("root", "K:/UE6_Git"));
+    References references(options.root());
     Tool tool;
     Strings questions;
     std::vector<Answers> again;
@@ -287,7 +287,7 @@ static void forget_most_called(Tool &tool) {
 }
 
 int calls_selftest(const Options &options) {
-    References references(options.get("root", "K:/UE6_Git"));
+    References references(options.root());
     if (!references.load(options)) {
         fprintf(stderr,
                 "usage: oracle calls selftest --ref <folder> --list <files> --links <file> [--details <file>]\n"

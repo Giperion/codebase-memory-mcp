@@ -40,7 +40,7 @@ static void print_extra(const std::map<std::string, Extra> &rows) {
 }
 
 int calls_compare(const Options &options) {
-    References references(options.get("root", "K:/UE6_Git"));
+    References references(options.root());
     ToolFiles tool;
     bool ok = options.has("tsv") && references.load(options);
     for (const std::string &file : options.all("tsv")) {

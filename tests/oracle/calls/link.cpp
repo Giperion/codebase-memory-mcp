@@ -291,7 +291,7 @@ std::vector<Place> SymbolIndex::definitions(const Symbol &symbol, std::string &h
 // ---- command
 
 int calls_link(const Options &options) {
-    SymbolIndex index(options.get("root", "K:/UE6_Git"));
+    SymbolIndex index(options.root());
     std::string folder = options.get("ref"), out_file = options.get("out");
     if (folder.empty() || out_file.empty() || !options.has("list") || !index.scan_tree()) {
         fprintf(stderr, "usage: oracle calls link --ref <folder> --list <files> --out <file> "

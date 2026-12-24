@@ -19,7 +19,7 @@ int calls_show(const Options &options) {
     for (auto &[line, message] : r.messages) {
         printf("  error at %d: %s\n", line, message.c_str());
     }
-    read_file(options.get("root", "K:/UE6_Git") + "/" + path, text);
+    read_file(options.root() + "/" + path, text);
     Strings lines = split(text, '\n');
     int from = atoi(options.get("from", "1").c_str()), to = atoi(options.get("to", "1000000").c_str());
     for (int n = from; n <= std::min(to, (int)lines.size()); n++) {

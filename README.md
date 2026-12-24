@@ -30,13 +30,13 @@ their output. `git` must be on `PATH`.
 Index a project once, then ask:
 
 ```bat
-codebase-memory-mcp cli index_repository --repo-path K:/UE6_Git --name ue6
-codebase-memory-mcp find_symbol TaskGr --project ue6
-codebase-memory-mcp cli find_references --project ue6 --name UWorld::GetTimerManager --relation callers
+codebase-memory-mcp cli index_repository --repo-path D:/UnrealEngine --name ue
+codebase-memory-mcp find_symbol TaskGr --project ue
+codebase-memory-mcp cli find_references --project ue --name UWorld::GetTimerManager --relation callers
 ```
 
 To connect an agent, register the exe as a stdio MCP server without
-arguments, for example `claude mcp add codebase-memory -- K:\path\to\codebase-memory-mcp.exe`.
+arguments, for example `claude mcp add codebase-memory -- C:\path\to\codebase-memory-mcp.exe`.
 
 | Tool | C, C++ | C#, Rust | Purpose |
 |---|---|---|---|

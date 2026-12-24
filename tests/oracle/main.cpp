@@ -1,7 +1,7 @@
 // The oracle: what the compiler knows about C/C++ files, and the comparison of other tools with it. Two references:
 // the symbols of a file from clangd, and its calls, uses and overrides from libclang (folder calls).
 //
-//   oracle scan    --root K:/UE6_Git --units units.tsv
+//   oracle scan    --root D:/UnrealEngine --units units.tsv
 //   oracle sample  --units units.tsv --out ref --headers Engine/Source/Runtime/Core/ --pick 100:c:Engine/Plugins/
 //   oracle collect --units units.tsv --ref ref --list ref/all.list
 //   oracle compare --ref ref --list ref/dev.list --tsv symbols.tsv --missing missing.txt --extra extra.txt
@@ -13,7 +13,8 @@
 //                          --questions questions.tsv --answers answers.tsv
 //
 // The formats: places.tsv in calls/judge.h, questions.tsv and answers.tsv in calls/questions.h.
-// It needs a tree that UnrealBuildTool has built, and never writes into it.
+// It needs a tree that UnrealBuildTool has built, and never writes into it. Without --root the folder of that tree is
+// taken from the environment variable ORACLE_ROOT.
 #include "commands.h"
 #include <cstdio>
 

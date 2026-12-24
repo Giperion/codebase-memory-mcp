@@ -48,6 +48,7 @@ struct Options {
         return values.count(name) != 0;
     }
     std::string get(const std::string &name, const std::string &fallback = "") const;
+    std::string root() const; // --root, else the environment variable ORACLE_ROOT; without both the program ends
     const Strings &all(const std::string &name) const;
 };
 

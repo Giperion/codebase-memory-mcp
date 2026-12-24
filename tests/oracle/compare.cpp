@@ -440,7 +440,7 @@ static bool below(const Options &options, const char *name, double value) {
 int compare_command(const Options &options) {
     std::string folder = options.get("ref");
     bool ok = false;
-    auto tool = read_tool(options.get("tsv"), options.get("root", "K:/UE6_Git"), ok);
+    auto tool = read_tool(options.get("tsv"), options.root(), ok);
     if (folder.empty() || !options.has("list") || !ok) {
         fputs(USAGE, stderr);
         return 2;
@@ -458,7 +458,7 @@ int compare_command(const Options &options) {
             report.unreliable++;
             continue;
         }
-        clean_up(ref, options.get("root", "K:/UE6_Git"));
+        clean_up(ref, options.root());
         report.clean += ref.trust() == Trust::CLEAN;
         ToolFile &t = tool[lower(path)];
         report.silent += t.symbols.empty();

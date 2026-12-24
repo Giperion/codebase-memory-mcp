@@ -132,7 +132,7 @@ int calls_selfcheck(const Options &options) {
         CallFile r;
         std::string text;
         if (!load_calls(options.get("ref"), path, r) || r.errors || !r.failure.empty() ||
-            !read_file(options.get("root", "K:/UE6_Git") + "/" + path, text)) {
+            !read_file(options.root() + "/" + path, text)) {
             continue;
         }
         std::set<std::pair<int, int>> places;
@@ -163,7 +163,7 @@ int calls_selfcheck(const Options &options) {
 }
 
 int calls_lines(const Options &options) {
-    std::string root = options.get("root", "K:/UE6_Git"), list;
+    std::string root = options.root(), list;
     ToolFiles tool;
     bool ok = options.has("ref") && options.has("list") && options.has("tsv");
     for (const std::string &file : options.all("tsv")) {

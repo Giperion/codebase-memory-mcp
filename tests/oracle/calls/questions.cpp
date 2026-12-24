@@ -546,7 +546,7 @@ std::map<std::string, Score> QuestionBook::judge(const Strings &questions, const
 // ---- commands
 
 int calls_questions(const Options &options) {
-    References references(options.get("root", "K:/UE6_Git"));
+    References references(options.root());
     std::string out_file = options.get("out");
     if (out_file.empty() || !references.load(options)) {
         fprintf(stderr, "usage: oracle calls questions --ref <folder> --list <files> --links <file> --out <file>\n"
@@ -574,7 +574,7 @@ int calls_questions(const Options &options) {
 }
 
 int calls_answers(const Options &options) {
-    References references(options.get("root", "K:/UE6_Git"));
+    References references(options.root());
     Strings questions;
     bool ok = (options.has("tsv") || options.has("answers")) && options.has("answers") == options.has("questions") &&
               references.load(options) &&

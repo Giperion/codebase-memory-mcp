@@ -221,6 +221,16 @@ std::string Options::get(const std::string &name, const std::string &fallback) c
     return it == values.end() ? fallback : it->second.back();
 }
 
+std::string Options::root() const {
+    const char *set = std::getenv("ORACLE_ROOT");
+    std::string folder = get("root", set ? set : "");
+    if (folder.empty()) {
+        std::fprintf(stderr, "which tree? Give --root <folder> or set ORACLE_ROOT\n");
+        std::exit(2);
+    }
+    return folder;
+}
+
 const Strings &Options::all(const std::string &name) const {
     static const Strings none;
     auto it = values.find(name);

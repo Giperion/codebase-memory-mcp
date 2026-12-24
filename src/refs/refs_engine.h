@@ -106,7 +106,9 @@ struct Answer {
     uint64_t changed = 0;         // places in files that have changed since they were indexed
     uint64_t unknown_aliases = 0; // that may be other names of the class
     uint64_t unknown_created = 0; // places that call the method for an object of an unknown class: "SNew(T)"
-    uint64_t unknown_lists = 0;   // braced lists of unknown type, which may give the field its value by position
+    uint64_t handed_classes = 0;  // places that give the class to an unknown function template: "x.Add<FType>()"
+    uint64_t of_class = 0; // a constructor was asked for, and these make an object of the class with an unknown one
+    uint64_t unknown_lists = 0; // braced lists of unknown type, which may give the field its value by position
     // Of the places that do not write the value, if only those that do were asked for: see Access.
     uint64_t inside = 0, handed = 0;
     bool aliases_left = false; // those of third-party classes were not looked for: too many classes
@@ -161,8 +163,9 @@ class Engine {
     // `from` does not include (NONE: any may be meant).
     Target near_target(uint32_t symbol, uint32_t from);
 
-    // Can the target get its value by position, as in "T{1, 2}"? `values`: a list needs so many for that.
-    bool fills_by_position(const Target &t, uint32_t &values);
+    // Can the target get its value by position, as in "T{1, 2}"? `values`: a list needs so many for that. `unknown`: it
+    // is a field of such a class, but its place among the others could not be worked out.
+    bool fills_by_position(const Target &t, uint32_t &values, bool *unknown = nullptr);
 
     // Does the place change the value that is named there? See cbm_ref_hit_t.written.
     bool is_written(const Place &p, int thread = 0);
@@ -222,6 +225,7 @@ class Engine {
     void look_at_lists(const Asked &asked, const Limits &limits, bool any_overload, std::vector<Answer> &parts);
     void look_at_lists_of(uint32_t file, const std::vector<uint32_t> &classes, const std::vector<uint32_t> &names,
                           uint32_t least, const Asked &asked, const Limits &limits, Worker &w, Answer &out);
+    bool knows_another(uint32_t file, const std::vector<uint32_t> &classes, Resolver &r) const;
     // Does the file name one of these classes or an alias of it, or include it? Else it is unlikely that it uses one.
     bool knows(uint32_t file, const std::vector<uint32_t> &classes, const std::vector<uint32_t> &names, Resolver &r);
     void add_generated(const std::vector<Target> &targets, const Limits &limits, Answer &all) const;

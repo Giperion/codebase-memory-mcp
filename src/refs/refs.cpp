@@ -79,6 +79,7 @@ class Question {
     std::vector<Target> targets;
     uint64_t limited = 0, signs = 0, changed = 0; // places
     uint64_t unknown_aliases = 0, unknown_created = 0, operators = 0;
+    uint64_t handed_classes = 0, of_class = 0;
     uint64_t why[WHY_COUNT] = {};
     bool stopped = false, bases_unsure = false, aliases_left = false;
 
@@ -260,7 +261,9 @@ void Question::explain_gaps() {
         incomplete(
             "constructors that run where neither the type nor the member is named (implicit conversions, copies, "
             "members and bases missing in the list of a constructor), or where only an alias within a template names "
-            "the type, are not found");
+            "the type, or where a function template makes one other than by its name, as from T::StaticClass(), are "
+            "not "
+            "found");
     }
     if (destructors) {
         incomplete("destructors run mostly without being named, such places are not found");
@@ -293,6 +296,14 @@ void Question::finish() {
         }
         incomplete(about(unknown_created) + " places of " + macros +
                    " may call it, too: their class could not be worked out");
+    }
+    if (of_class) {
+        incomplete(about(of_class) + (of_class == 1 ? " more place makes" : " more places make") +
+                   " an object of the class, and which constructor runs there is not known: ask for the class");
+    }
+    if (handed_classes) {
+        incomplete(about(handed_classes) + " places hand the class to a function template that may make an object of "
+                                           "it, as x.Add<T>(), and which function that is could not be worked out");
     }
     if (bases_unsure) {
         incomplete("the base classes of some classes could not be worked out: too much work");
@@ -418,6 +429,8 @@ void Question::count(const Answer &answer) {
     changed += answer.changed;
     unknown_aliases = std::max(unknown_aliases, answer.unknown_aliases);
     unknown_created = std::max(unknown_created, answer.unknown_created);
+    handed_classes += answer.handed_classes;
+    of_class += answer.of_class;
     aliases_left |= answer.aliases_left;
     stopped |= answer.stopped;
 }
@@ -460,10 +473,17 @@ void Question::uses(bool calls_only) {
     list(answer.places);
     explain_gaps();
     uint32_t values;
-    bool by_position = !calls_only && std::any_of(targets.begin(), targets.end(),
-                                                  [&](const Target &t) { return engine.fills_by_position(t, values); });
+    bool by_position = false, unknown_place = false;
+    for (const Target &t : calls_only ? std::vector<Target>() : targets) {
+        by_position |= engine.fills_by_position(t, values, &unknown_place);
+    }
     if (by_position && !limits.writes_only) {
         incomplete("values that a list gives it by its position, as in T{1, 2}, are only found by relation=writes");
+    }
+    if (unknown_place) {
+        incomplete(
+            "a list as {1, 2} may give it its value: its place among the fields of the class could not be worked "
+            "out, as it stands in a branch of the preprocessor that is switched off, or a macro makes the class");
     }
     if (limits.writes_only) {
         std::string hidden;

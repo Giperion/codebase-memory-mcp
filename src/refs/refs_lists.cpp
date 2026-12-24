@@ -6,11 +6,32 @@
 namespace refs {
 
 namespace {
+// The token in front of token i, which becomes its number; 0 if there is none. Lines of the preprocessor do not count:
+// "#endif" can stand in front of a row of a table.
+uint16_t step_back(const uint16_t *t, uint32_t &i) {
+    auto starts_line = [](uint16_t c) {
+        return c >= TK_DEFINE && c <= TK_ELIF && c != TK_MACRO_PARAMETERS && c != TK_PASTE;
+    };
+    while (i) {
+        uint16_t before = t[--i];
+        if (before == TK_LINE_END) {
+            while (i && !starts_line(t[i])) {
+                i--;
+            }
+        } else if (before != TK_ELSE_IF && before != TK_ENDIF) {
+            return before;
+        }
+    }
+    return 0;
+}
+
 // Can a list of values follow behind token i - 1? Bodies of functions and classes do not.
 bool begins_values(const uint16_t *t, uint32_t i, uint32_t last_open) {
-    uint16_t before = i ? t[i - 1] : uint16_t(0);
+    uint16_t before = step_back(t, i);
     if (before >= CBM_FIRST_NAME) {
-        uint16_t second = i > 1 ? t[i - 2] : uint16_t(0), fourth = i > 3 ? t[i - 4] : uint16_t(0);
+        uint16_t second = step_back(t, i);
+        step_back(t, i);
+        uint16_t fourth = step_back(t, i);
         bool type = (second >= K_CLASS && second <= K_ENUM) || second == K_NAMESPACE ||
                     (second == ':' && fourth >= K_CLASS && fourth <= K_ENUM); // enum class A : uint8 {
         return !type;
@@ -116,7 +137,12 @@ static uint32_t values_before(const Layout &all, uint32_t field, bool &found) {
     return 0;
 }
 
-bool Engine::fills_by_position(const Target &t, uint32_t &values) {
+static bool stands_in(const std::vector<Part> &parts, uint32_t field) {
+    return std::any_of(parts.begin(), parts.end(),
+                       [&](const Part &p) { return p.field == field || stands_in(p.parts, field); });
+}
+
+bool Engine::fills_by_position(const Target &t, uint32_t &values, bool *unknown) {
     Resolver &r = resolver();
     values = 0;
     for (uint32_t s : t.is_macro || t.generated ? std::vector<uint32_t>() : t.symbols) {
@@ -124,11 +150,16 @@ bool Engine::fills_by_position(const Target &t, uint32_t &values) {
         if (d.kind != CBM_SYM_FIELD || d.parent == NONE || (d.flags & CBM_SYMF_STATIC)) {
             continue;
         }
-        r.try_hard([&] {
+        bool plain = false, known = r.try_hard([&] {
             bool found = false;
-            uint32_t least = values_before(r.layout(d.parent), s, found);
+            const Layout &all = r.layout(d.parent);
+            uint32_t least = values_before(all, s, found);
             values = found ? least : values;
+            plain = all.unread || (all.plain && !stands_in(all.parts, s)); // in a branch that is switched off
         });
+        if (unknown) {
+            *unknown |= plain || !known;
+        }
     }
     return values != 0;
 }
@@ -173,22 +204,35 @@ void Engine::look_at_lists(const Asked &asked, const Limits &limits, bool any_ov
     });
 }
 
+// Does the file know a class with the name of one of these? Then it means that.
+bool Engine::knows_another(uint32_t file, const std::vector<uint32_t> &classes, Resolver &r) const {
+    return std::any_of(classes.begin(), classes.end(), [&](uint32_t cls) {
+        Range all = ix.symbols_named(ix.decls[cls].name);
+        return std::any_of(all.begin(), all.end(), [&](uint32_t s) {
+            const ni_decl_t &d = ix.decls[s];
+            return is_type_kind(d.kind) && !(d.flags & CBM_SYMF_FORWARD) && r.knows(file, d.file);
+        });
+    });
+}
+
 void Engine::look_at_lists_of(uint32_t file, const std::vector<uint32_t> &classes, const std::vector<uint32_t> &names,
                               uint32_t least, const Asked &asked, const Limits &limits, Worker &w, Answer &out) {
     Resolver &r = *w.resolver;
     const ni_file_t &f = ix.files[file];
     const uint32_t *own = ix.local_names + f.names;
-    if (std::none_of(classes.begin(), classes.end(),
-                     [&](uint32_t cls) { return r.may_know(file, ix.decls[cls].file); })) {
-        return;
-    }
-    std::vector<bool> known; // by the number of the name in the file
+    // "Foo.inl" and the parts of a unity file see the class only where somebody includes them: likely at best.
+    bool sees_class =
+        std::any_of(classes.begin(), classes.end(), [&](uint32_t cls) { return r.may_know(file, ix.decls[cls].file); });
+    std::vector<bool> known; // by the number of the name in the file; empty: it names none of them
     for (uint32_t name : names) {
         Range with = ix.files_with(name);
         if (std::binary_search(with.first, with.last, file)) {
             known.resize(f.name_count + 1);
             known[size_t(std::find(own, own + f.name_count, name) - own)] = true;
         }
+    }
+    if (!sees_class && (known.empty() || knows_another(file, classes, r))) {
+        return;
     }
     w.tokens.clear();
     find_lists(ix.tokens + f.tokens, f.token_count, least, known, w.tokens);
@@ -201,14 +245,14 @@ void Engine::look_at_lists_of(uint32_t file, const std::vector<uint32_t> &classe
         r.load(file, token, around, w.body);
         Use list = r.filled_fields(w.body, token, filled);
         if (list.kind == USE_UNKNOWN) { // a type with another name, which the index does not have, is not this one
-            out.unknown_lists += list.made == NONE || std::binary_search(names.begin(), names.end(), list.made);
+            out.unknown_lists += !known.empty() || list.made == NONE;
             continue;
         }
         for (const Filled &one : filled) {
             Use use;
             use.kind = USE_VALUE;
             use.decided = use.by_position = true;
-            use.likely = one.likely;
+            use.likely = one.likely || !sees_class;
             use.symbol = one.field;
             use.owner = one.owner;
             int target = asked.with_symbol(use, r);

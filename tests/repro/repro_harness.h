@@ -17,6 +17,7 @@
 #include <store/store.h>
 #include <pipeline/pipeline.h> /* cbm_project_name_from_path */
 
+#include <errno.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -43,14 +44,24 @@ static inline void rh_to_fwd_slashes(char *p) {
 
 /* Index lp->tmpdir (already populated) via the production index_repository flow
  * and open the resulting graph DB (NULL on failure). */
+/* Says why there is no graph store before the first call of the server, or without one. */
+static inline void rh_failed(const char *what, const char *path) {
+    int code = errno;
+    const char *temp = getenv("TEMP");
+    printf("  cannot %s: %s: %s (errno %d); TEMP is %s and %s\n", what, path, strerror(code), code,
+           temp ? temp : "not set", temp && cbm_file_exists(temp) ? "exists" : "does not exist");
+}
+
 static inline cbm_store_t *rh_open_indexed(RProj *lp) {
     lp->project = cbm_project_name_from_path(lp->tmpdir);
     if (!lp->project)
         return NULL;
     if (!lp->cachedir[0]) {
         snprintf(lp->cachedir, sizeof(lp->cachedir), "/tmp/cbm_repro_cache_XXXXXX");
-        if (!cbm_mkdtemp(lp->cachedir))
+        if (!cbm_mkdtemp(lp->cachedir)) {
+            rh_failed("make a directory for the cache", lp->cachedir);
             return NULL;
+        }
         rh_to_fwd_slashes(lp->cachedir);
     }
     snprintf(lp->dbpath, sizeof(lp->dbpath), "%s/%s.db", lp->cachedir, lp->project);
@@ -62,6 +73,9 @@ static inline cbm_store_t *rh_open_indexed(RProj *lp) {
 
     cbm_store_t *store = NULL;
     lp->srv = cbm_mcp_server_new(NULL);
+    if (!lp->srv) {
+        rh_failed("start a server for", lp->dbpath);
+    }
     if (lp->srv) {
         char args[700];
         snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", lp->tmpdir);
@@ -92,8 +106,10 @@ static inline void rh_cleanup(RProj *lp, cbm_store_t *store);
 static inline cbm_store_t *rh_index_files(RProj *lp, const RFile *files, int nfiles) {
     memset(lp, 0, sizeof(*lp));
     snprintf(lp->tmpdir, sizeof(lp->tmpdir), "/tmp/cbm_repro_XXXXXX");
-    if (!cbm_mkdtemp(lp->tmpdir))
+    if (!cbm_mkdtemp(lp->tmpdir)) {
+        rh_failed("make a directory for the files", lp->tmpdir);
         return NULL;
+    }
     rh_to_fwd_slashes(lp->tmpdir);
     for (int i = 0; i < nfiles; i++) {
         char path[700];
@@ -106,6 +122,7 @@ static inline cbm_store_t *rh_index_files(RProj *lp, const RFile *files, int nfi
         }
         FILE *f = cbm_fopen(path, "wb"); /* binary: keep "\n" exact */
         if (!f) {
+            rh_failed("write", path);
             rh_cleanup(lp, NULL);
             return NULL;
         }

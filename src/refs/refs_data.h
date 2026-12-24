@@ -59,9 +59,24 @@ extern const char cbm_refs_standard_scope[];
 extern const char cbm_refs_pointer_classes[]; /* "->" gives their first argument */
 extern const char cbm_refs_array_classes[];   /* elements are of their first argument */
 extern const char cbm_refs_map_classes[];     /* "[]" gives their second argument, a loop pairs of both */
-extern const char cbm_refs_makers[];          /* function templates that make an object of their first argument */
+extern const char cbm_refs_fixed_classes[]; /* of these: an array in a struct, so braces can stand twice: "{{1, 2}}" */
+extern const char cbm_refs_adders[]; /* methods that take an element last, of such classes that are not in the index */
 extern const char cbm_refs_pair_classes[];
+extern const char cbm_refs_standard_pairs[]; /* the same in the standard library: no index has their fields */
 extern const char cbm_refs_pair_first[], cbm_refs_pair_second[]; /* their fields */
+
+/* Function templates that make an object of a class that is their argument: "MakeShared<FType>(1)". */
+typedef enum {
+    CBM_REFS_FIRST,  /* of the first one, and hand their arguments on to its constructor */
+    CBM_REFS_OBJECT, /* of the last one, and give its constructor nothing or a `cbm_refs_object_argument` */
+    CBM_REFS_TAG     /* no function, but a value that says what the function around it makes with the values behind */
+} cbm_refs_made_t;
+typedef struct {
+    const char *names;
+    cbm_refs_made_t what;
+} cbm_refs_maker_t;
+extern const cbm_refs_maker_t cbm_refs_makers[]; /* ends with names == NULL */
+extern const char cbm_refs_object_argument[];
 
 /* Base classes of what the macros DECLARE_..._DELEGATE declare. */
 typedef struct {

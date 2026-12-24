@@ -130,6 +130,7 @@ struct Body {
     uint32_t file = NONE, first = NONE, last = 0, symbol = NONE;
     uint32_t round = 0; // of the memory that its types are in
     bool off = false;   // in a branch that does not count
+    bool whole = false; // all of a function or variable
     std::vector<uint16_t> tokens;
     std::vector<uint32_t> origin, match; // place in the file
     std::vector<Local> locals;
@@ -182,6 +183,7 @@ struct Use {
     uint32_t owner = NONE;    // the class that declares it
     uint16_t overloads = 0;   // that fit the number of arguments
     uint32_t made = NONE;     // the name, if a macro in the class `owner` declares it
+    bool handed = false;      // no use: a function template that may make an object of the class gets it as an argument
 };
 
 enum Access : uint8_t { // what a place does to the value that it names
@@ -202,6 +204,7 @@ struct Part { // of a class: what one value of a braced list fills
 
 struct Layout {
     bool plain = false;  // no constructor of its own, nothing private: a list gives the values in their order
+    bool unread = false; // a macro makes the class: nobody knows
     bool one_of = false; // only the first one gets a value: a union
     std::vector<Part> parts;
 };
@@ -727,6 +730,7 @@ class Resolver {
     Sign written_sign(Body &b, uint32_t i, Reason &why);
     Use resolve_sign_once(Body &b, uint32_t i, uint32_t wanted);
     SourceText source, number_source;
+    std::unordered_map<uint64_t, std::string> number_texts; // by file and token
 
     // constructors
     // braced lists and types without a name
@@ -748,6 +752,14 @@ class Resolver {
     // values by position
     struct List;
     bool makes_constructor(uint32_t cls, uint32_t open);
+    // What stands in the braces of a type: "TArray<FType> A = {{1, 2}, {3, 4}}".
+    enum Holds : uint8_t { HOLDS_OTHER, HOLDS_ELEMENTS, HOLDS_PAIRS, IS_PAIR };
+    Holds held_by(const Type &t) const;
+    Type held_in_base(const View &v, uint32_t open, const Type &t, uint32_t at, uint32_t index, const Context &c);
+    bool has_extra_braces(const View &v, uint32_t open, const Type &element, uint32_t at);
+    bool are_elements(const View &v, uint32_t open, const Type &element, const Context &c);
+    Type one_or_several(const Found &f, const Type &owner, const View &v, uint32_t open, uint32_t index,
+                        const Type &chosen, const Context &c);
     Layout read_layout(uint32_t cls);
     void take_value(List &l);
     int array_size(uint32_t field, uint32_t level);
@@ -761,6 +773,17 @@ class Resolver {
     uint32_t choose_constructor(const Type &cls, const std::vector<Type> &args, bool braces, const Context &c,
                                 bool &likely);
     Type named_class(const View &v, uint32_t i, const Context &c, uint32_t &behind);
+    // The constructor of an object that somebody else makes, see CBM_REFS_OBJECT; the class if none fits.
+    uint32_t object_constructor(const Type &cls, const Context &c);
+    // The function template with an argument that lies between `start` and `behind`: "F<A, FType>(". Else NONE.
+    struct TemplateCall {
+        uint32_t name = NONE, index = 0, open = 0; // token, number of the argument, '('
+        bool last = false;                         // there is no other argument behind it
+    };
+    TemplateCall template_call(const View &v, uint32_t start, uint32_t behind) const;
+    uint32_t made_by_body(uint32_t function, int level);
+    uint32_t templates_made(uint32_t scope, uint32_t name);
+    Use resolve_made(Body &b, uint32_t start, uint32_t behind, const Type &cls);
     bool declares_object(const View &v, uint32_t &name) const;
     Use resolve_object_once(Body &b, uint32_t i);
     bool only_names_type(const View &v, uint32_t start, uint32_t open);
@@ -804,8 +827,10 @@ class Resolver {
     int macro_value(uint32_t name, int level, bool rough);
     bool is_default(uint32_t macro) const;
     const std::vector<std::pair<uint32_t, uint32_t>> &inactive_ranges(uint32_t file, bool rough = false);
-    bool is_inactive(uint32_t file, uint32_t token, bool rough = false);
-    bool is_unclear(uint32_t file, uint32_t token); // in a branch whose condition nobody knows
+    // `within`: branches that this token is in, too, do not count: code that is switched off means its own class.
+    bool is_inactive(uint32_t file, uint32_t token, bool rough = false, uint32_t within = NONE);
+    // In a branch whose condition nobody knows.
+    bool is_unclear(uint32_t file, uint32_t token, uint32_t within = NONE);
     bool takes_arguments(uint32_t macro) const;
     // Parameters of the macro that stand behind "." "->" or "::" in what it becomes: "this->Assert.param". One bit
     // each.
@@ -851,6 +876,8 @@ class Resolver {
     enum DeclarationIn { IN_STATEMENT, IN_PARAMETERS, IN_CONDITION, IN_CATCH, IN_MACRO };
     void read_declaration(Body &b, uint32_t i, uint32_t scope_end, DeclarationIn in);
     uint32_t header_end(const View &v, uint32_t i) const;
+    uint32_t class_name(const View &v, uint32_t i) const;
+    uint32_t list_start(const View &v, uint32_t i) const;
     uint8_t dimensions(const View &v, uint32_t i) const;
     bool is_operand(Body &b, uint32_t i, const Path &p);
     void read_parameters(Body &b, uint32_t open, uint32_t scope_end);

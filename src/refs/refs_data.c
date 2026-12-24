@@ -84,15 +84,29 @@ const char cbm_refs_array_classes[] =
     "TArray TArrayView TConstArrayView TSet TStaticArray TSparseArray TChunkedArray TIndirectArray "
     "TInlineComponentArray TArrayView64 TConstArrayView64 TArray64 TRingBuffer TDeque TBitArrayRange TSortedSet "
     "TRDGArray TSparseSet TMultiMapValues TStridedView TConstStridedView TResourceArray TPagedArray TInlineArray "
-    "TFixedArray TNonNullArray TStaticSpan TCompactSet vector initializer_list span array list deque set";
+    "TFixedArray TNonNullArray TStaticSpan TCompactSet vector initializer_list span array list deque set "
+    "unordered_set multiset queue stack";
 const char cbm_refs_map_classes[] =
-    "TMap TMultiMap TSortedMap TCompactMap TSparseMap TRobinHoodHashMap TStaticMap map unordered_map";
-const char cbm_refs_makers[] = "MakeShared MakeUnique NewObject CreateDefaultSubobject CreateOptionalDefaultSubobject "
-                               "CreateEditorOnlyDefaultSubobject "
-                               "SpawnActor SpawnActorDeferred CreateWidget make_shared make_unique";
+    "TMap TMultiMap TSortedMap TCompactMap TSparseMap TRobinHoodHashMap TStaticMap map unordered_map "
+    "multimap unordered_multimap";
+const char cbm_refs_fixed_classes[] = "TStaticArray TFixedArray array";
+const char cbm_refs_adders[] = "push_back push_front push insert Add Push Insert";
 const char cbm_refs_pair_classes[] = "TPair TTuple";
+const char cbm_refs_standard_pairs[] = "pair tuple";
 const char cbm_refs_pair_first[] = "Key";
 const char cbm_refs_pair_second[] = "Value";
+
+const cbm_refs_maker_t cbm_refs_makers[] = {
+    {"MakeShared MakeUnique MakeRefCount MakePimpl Emplace InitializeAs make_shared make_unique emplace "
+     "make_optional make_any",
+     CBM_REFS_FIRST},
+    {"NewObject CreateDefaultSubobject CreateOptionalDefaultSubobject CreateEditorOnlyDefaultSubobject "
+     "CreateAbstractDefaultSubobject SpawnActor SpawnActorDeferred SpawnActorAbsolute CreateWidget",
+     CBM_REFS_OBJECT},
+    {"TInPlaceType in_place_type in_place_type_t", CBM_REFS_TAG},
+    {NULL, CBM_REFS_FIRST},
+};
+const char cbm_refs_object_argument[] = "FObjectInitializer";
 
 const cbm_refs_delegate_t cbm_refs_delegates[4] = {
     {"TDelegate TDelegateRegistration TDelegateBase", "TDelegate", false, false},

@@ -242,6 +242,28 @@ uint8_t Resolver::dimensions(const View &v, uint32_t i) const {
     return count;
 }
 
+// The name of the class behind "struct", at token i: "struct MY_API alignas(8) FName {". 0 if there is none.
+uint32_t Resolver::class_name(const View &v, uint32_t i) const {
+    for (;;) {
+        uint32_t behind = i + 1;
+        if (v.at(i) == '[' && v.at(i + 1) == '[') {
+            behind = skip_group(v, i) + 1;
+        } else if (v.at(i) == K_ALIGNAS && v.at(i + 1) == '(') {
+            behind = skip_group(v, i + 1) + 1;
+        } else if (!v.is_name(i)) {
+            return 0;
+        } else if (!is_annotation(v.name(i))) {
+            return i;
+        } else if (v.at(i + 1) == '(') {
+            behind = skip_group(v, i + 1) + 1;
+        }
+        if (!v.is_name(behind) && v.at(behind) != '[' && v.at(behind) != K_ALIGNAS) {
+            return v.is_name(i) ? i : 0;
+        }
+        i = behind;
+    }
+}
+
 // If a declaration starts at i, notes the names it declares. Mostly the syntax is enough: "A * B;" declares B.
 void Resolver::read_declaration(Body &b, uint32_t i, uint32_t scope_end, DeclarationIn in) {
     const View &v = b.view;
@@ -266,6 +288,14 @@ void Resolver::read_declaration(Body &b, uint32_t i, uint32_t scope_end, Declara
         j = skip_group(v, j + 1) + 1;
     } else {
         Path p;
+        if (j > i && v.t[j - 1] >= K_CLASS && v.t[j - 1] <= K_UNION) { // struct MY_API FName {: no variable
+            uint32_t name = class_name(v, j);
+            uint16_t after = name ? v.at(name + 1) : uint16_t(0);
+            if (name > j && (after == '{' || after == ':' || after == K_FINAL)) {
+                return;
+            }
+            j = std::max(j, name);
+        }
         if (!parse_path(v, j, false, p)) {
             return;
         }
@@ -467,16 +497,17 @@ void Resolver::find_locals(Body &b) {
     for (uint32_t i = start; i < v.count; i++) {
         uint16_t t = v.t[i];
         begins |= i == begins_at;
+        uint32_t name = (t == K_STRUCT || t == K_CLASS || t == K_UNION) && i > start ? class_name(v, i + 1) : i;
         bool names_type =
-            v.at(i + 2) == '>' || v.at(i + 2) == ')' || v.at(i + 2) == ','; // for (TPtr<class A> P : All) {
-        if ((t == K_STRUCT || t == K_CLASS || t == K_UNION) && v.is_name(i + 1) && i > start && !names_type) {
-            uint32_t k = i + 1;
+            v.at(name + 1) == '>' || v.at(name + 1) == ')' || v.at(name + 1) == ','; // for (TPtr<class A> P : All) {
+        if (name > i && !names_type) {
+            uint32_t k = name;
             while (k < v.count && v.t[k] != '{' && v.t[k] != ';' && v.t[k] != '(' && v.t[k] != '=' && v.t[k] != '*' &&
                    v.t[k] != '&') {
                 k++;
             }
             if (v.at(k) == '{') {
-                b.locals.push_back({v.name(i + 1), i + 1, braces.back().end, i, k, 0, 0, LOCAL_CLASS, 2, {}});
+                b.locals.push_back({v.name(name), name, braces.back().end, i, k, 0, 0, LOCAL_CLASS, 2, {}});
                 blocks.push_back(k);
             }
         }
@@ -673,10 +704,36 @@ uint32_t Resolver::find_scope(uint32_t scope, uint32_t file) {
     return cls == NONE ? scope : ix.decls[cls].inner;
 }
 
+// Where the text begins that says what the braces at token i initialize: in front of all lists around them.
+uint32_t Resolver::list_start(const View &v, uint32_t i) const {
+    enum { REACH = 3000 };
+    uint32_t start = i, closed = 0;
+    for (uint32_t stop = i > REACH ? i - REACH : 0; i > stop; i--) {
+        uint16_t t = v.t[i - 1], before = i > 1 ? v.t[i - 2] : uint16_t(0);
+        if (t == '}') {
+            closed++;
+        } else if (t == '{') {
+            bool opens_scope = !before || before == TK_STRING || before == ')' || before == ';' || before == '}' ||
+                               before == K_NAMESPACE || (i > 2 && v.t[i - 3] == K_NAMESPACE);
+            if (!closed && opens_scope) {
+                break;
+            }
+            closed -= closed != 0;
+        } else if (!closed && (t == ';' || t == TK_LINE_END)) {
+            break;
+        }
+        start = closed ? start : i - 1;
+    }
+    return start;
+}
+
 void Resolver::load(uint32_t file, uint32_t token, uint32_t symbol, Body &b) {
     last_bracket = {};
     if (b.file == file && b.symbol == symbol && token >= b.first && token < b.last && b.round == scratch_round) {
-        return;
+        uint32_t i = b.whole ? uint32_t(NONE) : b.index_of(token);
+        if (i == NONE || b.tokens[i] != '{' || b.match[i] != NONE) { // else only the start of a list was loaded
+            return;
+        }
     }
     begin();
     b.round = scratch_round;
@@ -693,6 +750,7 @@ void Resolver::load(uint32_t file, uint32_t token, uint32_t symbol, Body &b) {
     b.off = is_inactive(file, symbol == NONE ? token : ix.decls[symbol].decl_token);
     const ni_decl_t *s = symbol == NONE ? nullptr : &ix.decls[symbol];
     bool whole = s && !(ix.is_class(*s) || s->kind == CBM_SYM_ENUM || s->kind == CBM_SYM_NAMESPACE);
+    b.whole = whole;
     if (whole) {
         const uint16_t *t = ix.tokens + ix.files[file].tokens;
         b.first = s->decl_token;
@@ -730,6 +788,10 @@ void Resolver::load(uint32_t file, uint32_t token, uint32_t symbol, Body &b) {
             b.last++;
         }
         b.last = std::max(b.last, token + 1);
+        if (v.at(token) == '{') { // a list in a macro call at file level: "TEST_VALUES(FItem{1, {2, 3}})"
+            b.first = std::min(b.first, list_start(v, token));
+            b.last = std::max(b.last, std::min(skip_group(v, token) + 1, v.count));
+        }
         b.context.scope = s ? s->inner : 0;
         b.context.declaration = symbol;
     }

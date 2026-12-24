@@ -76,6 +76,7 @@ struct Shared {
     Facts<std::vector<Type>> class_bases, parameters, special_arguments; // the last of specializations
     Facts<std::unordered_map<uint32_t, Made>> made_members;              // by name
     Facts<Layout> layouts;
+    Facts<uint32_t> templates_made;               // of function templates, see Resolver::templates_made
     Facts<std::unordered_set<uint32_t>> imported; // names of using-declarations
     Facts<int8_t> macro_values;                   // by name
     std::mutex reach_locks[256];
@@ -98,7 +99,9 @@ struct Shared {
     std::unordered_set<uint32_t> predefined;    // macros
     uint32_t n_standard;
     std::unordered_map<uint32_t, Transform> transforms;
-    std::unordered_set<uint32_t> pointer_classes, array_classes, map_classes, text_macros, makers, function_specifiers;
+    std::unordered_set<uint32_t> pointer_classes, array_classes, map_classes, text_macros, function_specifiers;
+    std::unordered_set<uint32_t> fixed_classes, adders, standard_pairs;
+    std::unordered_map<uint32_t, cbm_refs_made_t> makers;
     std::vector<uint32_t> specifier_macros;
     std::vector<uint32_t> delegates[2][2];                          // base classes: dynamic, several
     std::unordered_map<uint32_t, std::vector<uint32_t>> more_bases; // see cbm_refs_delegate_t.specialized
@@ -112,6 +115,7 @@ struct Shared {
     };
     std::unordered_map<uint32_t, Operators> operators; // by name; empty until the engine has filled it
     uint32_t pair_class = NONE, uclass = NONE, uscriptstruct = NONE, shared_ref_class = NONE;
+    uint32_t object_argument = NONE; // see cbm_refs_object_argument
     std::vector<Creator> creators;
     const Creator *creator(uint32_t name) const {
         for (const Creator &c : creators) {

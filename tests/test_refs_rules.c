@@ -2508,6 +2508,294 @@ TEST(rules_templates_that_take_everything) {
     PASS();
 }
 
+/* ---- objects that somebody else makes ---- */
+
+/* Like uses(), with '~' for what is only likely: "12~>1" */
+static const char *makers(const tree_t *t, const char *name) {
+    static char text[CBM_SZ_4K];
+    cbm_ref_query_t query = {.name = name, .limit = 100};
+    cbm_ref_result_t r;
+    size_t len = 0;
+    text[0] = '\0';
+    if (!cbm_refs_callers(t->refs, &query, &r)) {
+        return "failed";
+    }
+    for (int i = 0; i < r.count; i++) {
+        const cbm_ref_hit_t *h = &r.hits[i];
+        len += (size_t)snprintf(text + len, sizeof(text) - len, "%s%u%s>%u", i ? ", " : "", h->line,
+                                h->reason   ? "?"
+                                : h->likely ? "~"
+                                            : "",
+                                h->to ? h->to->line : 0);
+    }
+    cbm_ref_result_free(&r);
+    return text;
+}
+
+TEST(rules_makers_with_more_template_arguments) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "enum class ESPMode { NotThreadSafe, ThreadSafe }; struct FFree {}; struct FPlain {};\n"
+                                "struct FThing { FThing(int); FThing(int, bool); };\n"
+                                "template <class T, ESPMode M> T *MakeShared(int a);\n"
+                                "template <class T> struct TInPlaceType {}; template <class... T> struct TVariant {};\n"
+                                "struct FHost { TVariant<int, FThing> Value;\n"
+                                "    void Run(TVariant<FThing> V) {\n"
+                                "        MakeShared<FThing, ESPMode::ThreadSafe>(1);\n"
+                                "        MakeUnique<FThing, FFree>(1, true);\n"
+                                "        MakeRefCount<const FThing>(1);\n"
+                                "        Value.Emplace<FThing>(1, false);\n"
+                                "        TVariant<int, FThing> Other(TInPlaceType<FThing>(), 1, true);\n"
+                                "        std::variant<int, FThing> Third(std::in_place_type<FThing>, 1);\n"
+                                "        MakeShared<FPlain, ESPMode::ThreadSafe>();\n"
+                                "        std::make_unique<class FThing>(1);\n"
+                                "        Cast<FThing>(1); TPair<FThing, int>(1, 2); TFunction<FThing(int)> F;\n"
+                                "        MakeUnique<FFree, FThing>(1);\n"
+                                "    }\n"
+                                "};\n"));
+    ASSERT_STR_EQ(makers(&t, "FThing"), "7>2, 8>2, 9>2, 10>2, 11>2, 12>2, 14>2");
+    ASSERT_STR_EQ(callers(&t, "FThing::FThing"),
+                  "construct 7>2, construct 8>2, construct 9>2, construct 10>2, construct 11>2, construct 12>2, "
+                  "construct 14>2");
+    ASSERT_STR_EQ(makers(&t, "FPlain"), "13~>1");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_objects_with_a_list_behind_an_equals_sign) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FPlain { int A; int B; }; FPlain Make();\n"
+                                "struct FThing { FThing(int); FThing(int, bool); };\n"
+                                "const FPlain Global = {1, 2};\n"
+                                "void Run(int V) {\n"
+                                "    FPlain One = {V, 2};\n"
+                                "    const FPlain Two = {};\n"
+                                "    FThing Three = {1, true};\n"
+                                "    FThing Four = {V};\n"
+                                "    FPlain Five = Make();\n"
+                                "    int Six = {1};\n"
+                                "    One = {3, 4};\n"
+                                "}\n"));
+    ASSERT_STR_EQ(makers(&t, "FPlain"), "3>1, 5>1, 6>1");
+    ASSERT_STR_EQ(makers(&t, "FThing"), "7>2, 8>2");
+    ASSERT_STR_EQ(callers(&t, "FThing::FThing"), "construct 7>2, construct 8>2");
+    close_tree(&t);
+    PASS();
+}
+
+/* What a function template does is in its body. */
+TEST(rules_function_templates_that_make_an_object) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FNode { FNode(int); }; struct FOther { FOther(int); };\n"
+                                "template <class T, class... A> T *Build(A &&...Args) {\n"
+                                "    return new (Alloc()) T(Forward<A>(Args)...);\n"
+                                "}\n"
+                                "struct FGraph {\n"
+                                "    template <class T> T *AddNode(int A) { return Keep(Build<T>(A)); }\n"
+                                "    template <class A, typename T> T *AddPair(int V) { return MakeShared<T>(V); }\n"
+                                "    template <class T> T *Find(int A) { return static_cast<T *>(nullptr); }\n"
+                                "};\n"
+                                "struct FFinder { template <class T> T *AddNode(int A) { return nullptr; } };\n"
+                                "void Run(FGraph &G, FFinder &F, FStrange &S) {\n"
+                                "    G.AddNode<FNode>(1);\n"
+                                "    G.AddPair<FOther, FNode>(1);\n"
+                                "    G.Find<FNode>(1);\n"
+                                "    F.AddNode<FNode>(1);\n"
+                                "    S.AddNode<FNode>(1);\n"
+                                "}\n"));
+    ASSERT_STR_EQ(makers(&t, "FNode"), "12~>1, 13~>1");
+    ASSERT_NOT_NULL(strstr(gaps(&t, cbm_refs_callers, (cbm_ref_query_t){.name = "FNode"}),
+                           "1 places hand the class to a function template"));
+    ASSERT_STR_EQ(makers(&t, "FOther"), "");
+    close_tree(&t);
+    PASS();
+}
+
+/* Unreal's objects are made without arguments for their constructor. */
+TEST(rules_the_constructor_of_an_object) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FObjectInitializer { int A; }; struct FVTableHelper { int A; };\n"
+                                "class UPlain { public: UPlain(); UPlain(FVTableHelper &H); };\n"
+                                "class UInit { public: UInit(const FObjectInitializer &I); };\n"
+                                "class AOdd { public: AOdd(int A); };\n"
+                                "class UNone { public: int A; };\n"
+                                "void Run(UObject *Outer, UWorld *World) {\n"
+                                "    NewObject<UPlain>(Outer);\n"
+                                "    CreateDefaultSubobject<class UInit>(TEXT(\"A\"));\n"
+                                "    CreateDefaultSubobject<UPlain, UInit>(TEXT(\"B\"));\n"
+                                "    World->SpawnActor<AOdd>(1);\n"
+                                "    NewObject<UNone>(Outer, FName(\"A\"));\n"
+                                "}\n"));
+    ASSERT_STR_EQ(makers(&t, "UPlain::UPlain"), "7~>2");
+    ASSERT_STR_EQ(makers(&t, "UPlain"), "7~>2");
+    ASSERT_STR_EQ(makers(&t, "UInit::UInit"), "8~>3, 9~>3");
+    ASSERT_STR_EQ(makers(&t, "AOdd::AOdd"), "");
+    ASSERT_NOT_NULL(strstr(gaps(&t, cbm_refs_callers, (cbm_ref_query_t){.name = "AOdd::AOdd"}),
+                           "1 more place makes an object of the class"));
+    ASSERT_STR_EQ(makers(&t, "AOdd"), "10~>4");
+    ASSERT_STR_EQ(makers(&t, "UNone"), "11~>5");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_a_class_in_a_function_with_a_macro_in_front) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "#define MY_ENABLE\n#define MY_ALIGN(n)\n"
+                                "void Run(int A) {\n"
+                                "    struct MY_ENABLE FProxy { FProxy(int); int X; };\n"
+                                "    class MY_ALIGN(8) MY_ENABLE FSecond : public FProxy { public: FSecond(int); };\n"
+                                "    struct MY_ENABLE FProxy Old(1);\n"
+                                "    FProxy One(A);\n"
+                                "    FSecond Two(A);\n"
+                                "    struct FThird *Three = 0;\n"
+                                "}\n"));
+    ASSERT_STR_EQ(callers(&t, "FProxy::FProxy"), "construct 6>4, construct 7>4");
+    ASSERT_STR_EQ(callers(&t, "FSecond"), "construct 8>5");
+    ASSERT_STR_EQ(uses(&t, "FProxy"), "type 5>4, type 6>4, type 7>4");
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- more values by position ---- */
+
+/* The class and the lists are switched off together; a field that is switched off alone has no known place. */
+TEST(rules_lists_for_a_class_that_is_switched_off) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "#if PLATFORM_MAC\n"
+                                "struct FSym { const char *Name; int Value;\n"
+                                "    union { int I; float F; };\n"
+                                "#if PLATFORM_LINUX\n"
+                                "    int Late;\n"
+                                "#endif\n"
+                                "    int Last;\n"
+                                "};\n"
+                                "const FSym Syms[] = {{\"a\", 1, {2}, 3}};\n"
+                                "#endif\n"
+                                "#if WHO_KNOWS\n"
+                                "struct FMaybe { int A; int B; };\n"
+                                "FMaybe Make() { return {1, 2}; }\n"
+                                "#endif\n"));
+    ASSERT_STR_EQ(filled(&t, "FSym::Value"), "9:28");
+    ASSERT_STR_EQ(filled(&t, "FSym::I"), "9:32");
+    ASSERT_STR_EQ(filled(&t, "FSym::Last"), "9:36");
+    ASSERT_STR_EQ(filled(&t, "FMaybe::B"), "13:28");
+    cbm_ref_query_t query = {.name = "FSym::Late", .writes = true};
+    ASSERT_NOT_NULL(strstr(gaps(&t, cbm_refs_uses, query), "its place among the fields"));
+    query.name = "FSym::F";
+    ASSERT_NULL(strstr(gaps(&t, cbm_refs_uses, query), "its place among the fields"));
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_rows_behind_lines_of_the_preprocessor) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "struct FRow { int Id; bool bOk; };\n"
+                                "const FRow Rows[] = {\n"
+                                "#if WITH_EDITOR\n"
+                                "    {1, true},\n"
+                                "#elif WHO_KNOWS\n"
+                                "    {2, true},\n"
+                                "#else\n"
+                                "    {3, true},\n"
+                                "#endif\n"
+                                "    {4, true},\n"
+                                "#define NOTHING(a) {a}\n"
+                                "#include \"More.inl\"\n"
+                                "    {5, true},\n"
+                                "};\n"
+                                "enum class EKind\n"
+                                "#if WITH_EDITOR\n"
+                                "    : int\n"
+                                "#endif\n"
+                                "{ A, B };\n"));
+    ASSERT_STR_EQ(filled(&t, "FRow::bOk"), "4:9, 6:9, 8:9, 10:9, 13:9");
+    close_tree(&t);
+    PASS();
+}
+
+/* No symbol of the index is around them. */
+TEST(rules_lists_in_macro_calls_at_file_level) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "#define VALUES(...)\n"
+                                "struct FIn { int A; int B; }; struct FItem { int Id; FIn In; };\n"
+                                "namespace Tests {\n"
+                                "VALUES(One, Make(\n"
+                                "    FItem{1, {2, 3}},\n"
+                                "    FItem{4, {5, 6}}))\n"
+                                "struct FMore : public FItem { VALUES(1) };\n"
+                                "VALUES(Two, TArray<FItem>{{7, {8, 9}}, {10, {11, 12}}});\n"
+                                "}\n"));
+    ASSERT_STR_EQ(filled(&t, "FItem::In"), "5:14, 6:14, 8:31, 8:45");
+    ASSERT_STR_EQ(filled(&t, "FIn::B"), "5:18, 6:18, 8:35, 8:50");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_lists_in_containers) {
+    tree_t t;
+    ASSERT_TRUE(open_source(
+        &t, "struct FItem { int Id; bool bOk; }; struct FName { FName(const char *); };\n"
+            "struct FEntry { FName Name; FItem Item; };\n"
+            "template <class T, class A> struct TArray { TArray(std::initializer_list<T>); void Add(T &&);\n"
+            "    void Insert(std::initializer_list<T> L, int I); void Insert(const TArray<T> &L, int I);\n"
+            "    void Insert(const T &V, int I); };\n"
+            "template <class T> struct FAlloc {}; template <class K, class V> struct TPair {};\n"
+            "template <class T> using Vector = std::vector<T, FAlloc<T>>;\n"
+            "template <class T> using TMine = TArray<T, FAlloc<T>>;\n"
+            "template <class T> struct Matrix { T Cells[2]; int Rank; };\n"
+            "struct FItems : TArray<FItem> { using TArray::TArray; };\n"
+            "struct FHost { static const TMine<FItem> Table; static Vector<Matrix<FItem>> Deep; };\n"
+            "const TMine<FItem> FHost::Table = {{1, true}, {2, false}};\n"
+            "Vector<Matrix<FItem>> FHost::Deep = {{{{3, true}, {4, true}}, 9}};\n"
+            "void Run(int A, FItem &Known, FStrange &S) {\n"
+            "    std::vector<FItem> V({{5, true}});\n"
+            "    V.push_back({6, true});\n"
+            "    V.insert(V.begin(), {7, true});\n"
+            "    V.insert(V.begin(), {{8, true}, Known});\n"
+            "    V[0] = {9, true};\n"
+            "    TArray<FItem> T;\n"
+            "    T.Insert({10, true}, 0);\n"
+            "    T.Insert({{11, true}, {12, true}}, 0);\n"
+            "    std::array<FItem, 2> R = {{{13, true}, {14, true}}};\n"
+            "    std::array<FItem, 1> Q = {{15, true}};\n"
+            "    std::map<int, FItem> M = {{1, {16, true}}};\n"
+            "    FItems I = {{17, true}};\n"
+            "    TArray<FEntry> E; E.Insert({\"a\", {18, true}}, 0);\n"
+            "    Use(std::vector<FItem>{{19, true}}, TArray<FItem>({{20, true}}));\n"
+            "    S.Go({21, true});\n"
+            "}\n"));
+    ASSERT_STR_EQ(filled(&t, "FItem::bOk"),
+                  "12:40, 12:51, 13:44, 13:55, 15:31, 16:21, 17:29, 18:30, 19:16, 21:19, 22:20, 22:32, 23:37, 23:49, "
+                  "24:36, 25:40, ~26:22, 27:43, 28:33, 28:61");
+    ASSERT_STR_EQ(filled(&t, "Matrix::Rank"), "13:63");
+    ASSERT_STR_EQ(filled(&t, "FEntry::Item"), "27:38");
+    ASSERT_NOT_NULL(strstr(gaps(&t, cbm_refs_uses, (cbm_ref_query_t){.name = "FItem::bOk", .writes = true}),
+                           "1 lists as {1, 2} may"));
+    close_tree(&t);
+    PASS();
+}
+
+/* A part of a unity file sees the class only where it is included. */
+TEST(rules_lists_in_files_that_do_not_see_the_class) {
+    static const source_t sources[] = {
+        {"Main.cpp", "#include \"Item.h\"\n#include \"Part.inl\"\n"},
+        {"Item.h", "struct FItem { int Id; bool bOk; };\n"},
+        {"Part.inl", "FItem Make() { return FItem{1, true}; }\nvoid Go() { Strange.Go({2, true}); }\n"},
+        {"Alone.c", "struct FItem Second = {3, true};\n"},
+        {"Far.cpp", "struct FItem { bool bOk; int Id; };\nFItem Mine{true, 4};\nvoid Go() { Strange.Go({1, 2}); }\n"},
+    };
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 5));
+    cbm_ref_query_t query = {.name = "FItem::bOk", .declared_in = "Item.h", .limit = 10, .writes = true};
+    ASSERT_STR_EQ(ask_with(&t, cbm_refs_uses, query), "value Alone.c:1>Item.h:1, value Part.inl:1>Item.h:1");
+    ASSERT_NOT_NULL(strstr(gaps(&t, cbm_refs_uses, query), "1 lists as {1, 2} may"));
+    cbm_ref_result_t r;
+    ASSERT_TRUE(cbm_refs_uses(t.refs, &query, &r));
+    ASSERT_EQ(r.likely, 2);
+    cbm_ref_result_free(&r);
+    close_tree(&t);
+    PASS();
+}
+
 SUITE(refs_rules) {
     RUN_TEST(rules_every_line_with_the_name_is_in_the_answer);
     RUN_TEST(rules_what_is_declared_still_counts);
@@ -2599,4 +2887,14 @@ SUITE(refs_rules) {
     RUN_TEST(rules_a_static_member_is_built_where_it_is_defined);
     RUN_TEST(rules_unresolved_places_that_write_nothing);
     RUN_TEST(rules_overrides_behind_an_unknown_base);
+    RUN_TEST(rules_makers_with_more_template_arguments);
+    RUN_TEST(rules_objects_with_a_list_behind_an_equals_sign);
+    RUN_TEST(rules_function_templates_that_make_an_object);
+    RUN_TEST(rules_the_constructor_of_an_object);
+    RUN_TEST(rules_a_class_in_a_function_with_a_macro_in_front);
+    RUN_TEST(rules_lists_for_a_class_that_is_switched_off);
+    RUN_TEST(rules_rows_behind_lines_of_the_preprocessor);
+    RUN_TEST(rules_lists_in_macro_calls_at_file_level);
+    RUN_TEST(rules_lists_in_containers);
+    RUN_TEST(rules_lists_in_files_that_do_not_see_the_class);
 }

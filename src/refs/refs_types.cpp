@@ -1386,14 +1386,20 @@ std::string_view Resolver::number_text(const Type &n) {
     if (n.symbol == NONE) {
         return n.name ? "1" : "0";
     }
-    if (!number_source.load(ix, n.symbol)) {
-        return {};
+    // Two numbers to compare are mostly from two files: without this each comparison would read both of them.
+    auto [known, is_new] = number_texts.try_emplace(uint64_t(n.symbol) << 32 | n.name);
+    if (is_new) {
+        if (!number_source.load(ix, n.symbol)) {
+            number_texts.erase(known);
+            return {};
+        }
+        const char *at = number_source.at(n.name), *end = at;
+        while (isalnum(static_cast<unsigned char>(*end))) {
+            end++;
+        }
+        known->second.assign(at, end);
     }
-    const char *at = number_source.at(n.name), *end = at;
-    while (isalnum(static_cast<unsigned char>(*end))) {
-        end++;
-    }
-    return {at, size_t(end - at)};
+    return known->second;
 }
 
 // -1: no; else how special it is.
@@ -1402,7 +1408,7 @@ int Resolver::fits_specialization(const Type &wanted, const Type &given) {
         return 0;
     }
     if (wanted.kind == T_NUMBER && given.kind == T_NUMBER) {
-        std::string text(number_text(wanted));
+        std::string_view text = number_text(wanted);
         return !text.empty() && text == number_text(given) ? 2 : -1;
     }
     bool known = given.kind == T_CLASS || given.kind == T_BUILTIN || given.kind == T_FUNCTION;
@@ -2354,31 +2360,23 @@ Type Resolver::element(const Type &t) {
         r.dimensions -= r.dimensions != 0;
         return r;
     }
-    if (r.kind == T_CLASS && r.arg_count) {
-        uint32_t name = ix.decls[r.symbol].name;
-        bool map = shared.map_classes.count(name) && r.arg_count > 1;
-        if (map || shared.array_classes.count(name)) {
-            return element_of(t, map);
-        }
+    if (Holds held = held_by(r); held == HOLDS_ELEMENTS || held == HOLDS_PAIRS) {
+        return element_of(t, held == HOLDS_PAIRS);
     }
     return call_operator(t, n_square);
 }
 
 Type Resolver::range_element(const Type &t) {
-    if (t.kind == T_CLASS && t.arg_count) {
-        uint32_t name = ix.decls[t.symbol].name;
-        if (shared.array_classes.count(name)) {
-            return element_of(t, 0);
-        }
-        if (shared.map_classes.count(name) && t.arg_count > 1 && shared.pair_class != NONE) {
-            Type r;
-            r.kind = T_CLASS;
-            r.symbol = shared.pair_class;
-            r.args = t.args;
-            r.arg_count = 2;
-            r.likely = t.likely;
-            return r;
-        }
+    if (Holds held = held_by(t); held == HOLDS_ELEMENTS) {
+        return element_of(t, 0);
+    } else if (held == HOLDS_PAIRS && shared.pair_class != NONE) {
+        Type r;
+        r.kind = T_CLASS;
+        r.symbol = shared.pair_class;
+        r.args = t.args;
+        r.arg_count = 2;
+        r.likely = t.likely;
+        return r;
     }
     if (t.pointers == 1 && t.kind != T_CLASS) {
         Type r = t; // an array

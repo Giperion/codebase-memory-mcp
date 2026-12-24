@@ -223,20 +223,20 @@ const std::vector<std::pair<uint32_t, uint32_t>> &Resolver::inactive_ranges(uint
     return *shared.inactive[rough].store(file, std::move(out));
 }
 
-bool Resolver::is_inactive(uint32_t file, uint32_t token, bool rough) {
-    for (auto &r : inactive_ranges(file, rough)) {
-        if (r.first <= token && token < r.second) {
-            return true;
-        }
-    }
-    return false;
+static bool is_in_branch(const std::vector<std::pair<uint32_t, uint32_t>> &all, uint32_t token, uint32_t within) {
+    return std::any_of(all.begin(), all.end(), [&](const auto &r) {
+        return r.first <= token && token < r.second && !(r.first <= within && within < r.second);
+    });
 }
 
-bool Resolver::is_unclear(uint32_t file, uint32_t token) {
+bool Resolver::is_inactive(uint32_t file, uint32_t token, bool rough, uint32_t within) {
+    return is_in_branch(inactive_ranges(file, rough), token, within);
+}
+
+bool Resolver::is_unclear(uint32_t file, uint32_t token, uint32_t within) {
     inactive_ranges(file);
     const auto *all = shared.unclear.find(file);
-    return all &&
-           std::any_of(all->begin(), all->end(), [&](const auto &r) { return r.first <= token && token < r.second; });
+    return all && is_in_branch(*all, token, within);
 }
 
 // "FORCEINLINE" and others like it are one token, as if they were keywords.

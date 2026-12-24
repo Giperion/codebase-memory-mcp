@@ -44,7 +44,9 @@ Layout Resolver::read_layout(uint32_t cls) {
     const ni_decl_t &c = ix.decls[cls];
     const ni_file_t &f = ix.files[c.file];
     if (!is_class_kind(c.kind) || c.body_token == NONE || (c.flags & (CBM_SYMF_VIA_MACRO | CBM_SYMF_MIRROR))) {
-        return Layout();
+        Layout none;
+        none.unread = is_class_kind(c.kind) && (c.flags & CBM_SYMF_VIA_MACRO);
+        return none;
     }
     for (uint32_t s : group(c.inner, c.name)) {
         if (is_function_kind(ix.decls[s].kind) && (ix.decls[s].parent == NONE || ix.decls[s].parent == cls)) {
@@ -60,7 +62,8 @@ Layout Resolver::read_layout(uint32_t cls) {
         if (is_function_kind(d.kind) && (d.flags & CBM_SYMF_VIRTUAL)) {
             return Layout();
         }
-        if (d.kind == CBM_SYM_FIELD && !(d.flags & CBM_SYMF_STATIC) && !is_inactive(c.file, d.name_token)) {
+        if (d.kind == CBM_SYM_FIELD && !(d.flags & CBM_SYMF_STATIC) &&
+            !is_inactive(c.file, d.name_token, false, c.body_token)) {
             fields.push_back(s);
         }
     }
@@ -94,7 +97,7 @@ Layout Resolver::read_layout(uint32_t cls) {
             if (is_private) {
                 return Layout();
             }
-            unclear |= is_unclear(c.file, d.name_token) || (d.flags & CBM_SYMF_VIA_MACRO);
+            unclear |= is_unclear(c.file, d.name_token, c.body_token) || (d.flags & CBM_SYMF_VIA_MACRO);
             bool of_unnamed = !parts.empty() && parts.back().field == NONE && !parts.back().parts.empty() &&
                               parts.back().open > d.decl_token; // struct { int X; } Name;
             if (!of_unnamed) {
@@ -117,7 +120,7 @@ Layout Resolver::read_layout(uint32_t cls) {
             }
         } else if (t == '{') {
             uint16_t type = unnamed_type(v, i);
-            if (type && !is_inactive(c.file, i)) {
+            if (type && !is_inactive(c.file, i, false, c.body_token)) {
                 Level inner;
                 inner.open = i;
                 inner.inner.one_of = type == K_UNION;
@@ -162,6 +165,55 @@ const Layout &Resolver::layout(uint32_t cls) {
 }
 
 // ---- the values of a list ----
+
+// The braces in "Items.Insert({...}, 0)": do elements stand in them, or the values of one?
+bool Resolver::are_elements(const View &v, uint32_t open, const Type &element, const Context &c) {
+    uint32_t close = skip_group(v, open), next, braces = 0, others = 0;
+    for (uint32_t i = open + 1; i < close && !too_much(); i = next_argument(v, i, close)) {
+        if (v.t[i] == '{') {
+            braces++;
+            continue;
+        }
+        Type t = expression(v, i, close, c, next);
+        bool same = is_object(t) && (same_class(t.symbol, element.symbol) || derives_from(t.symbol, element.symbol));
+        if (same) {
+            return true;
+        }
+        others += !converts(t, element);
+    }
+    return !others && (braces || !layout(real_class(element.symbol)).plain);
+}
+
+// Of two functions with one name the one takes an element at this place and the other one a list of them.
+Type Resolver::one_or_several(const Found &f, const Type &owner, const View &v, uint32_t open, uint32_t index,
+                              const Type &chosen, const Context &c) {
+    uint32_t at = argument_at(v, open, int(index)), args = count_arguments(v, open);
+    if (v.at(at) != '{' || f.group.size() < 2) {
+        return chosen;
+    }
+    Type one, several;
+    for (uint32_t s : f.group) {
+        Function fn = is_function_kind(ix.decls[s].kind) && !is_repeated(s) ? function(s) : Function();
+        if (!fn.known || args < fn.min_args || args > fn.max_args) {
+            continue;
+        }
+        std::vector<Type> own;
+        const std::vector<Type> &all = parameters(s, owner, own);
+        if (index >= all.size()) {
+            continue;
+        }
+        if (held_by(all[index]) == HOLDS_ELEMENTS) {
+            several = several.kind == T_UNKNOWN ? all[index] : several;
+        } else if (is_object(all[index])) {
+            one = one.kind == T_UNKNOWN ? all[index] : one;
+        }
+    }
+    if (!is_object(one) || held_by(several) != HOLDS_ELEMENTS || !is_object(several.args[0]) ||
+        !same_class(one.symbol, several.args[0].symbol)) {
+        return chosen;
+    }
+    return are_elements(v, at, one, c) ? several : one;
+}
 
 static bool is_open(const Type &t) { // nobody knows what it is
     return t.kind == T_UNKNOWN || t.kind == T_NAMED || t.kind == T_PARAM;
@@ -308,6 +360,58 @@ void Resolver::fill_array(List &l, const Type &t) {
     }
 }
 
+Resolver::Holds Resolver::held_by(const Type &t) const {
+    uint32_t name = t.pointers || !t.arg_count ? uint32_t(NONE)
+                    : t.kind == T_CLASS        ? ix.decls[t.symbol].name
+                    : t.kind == T_NAMED        ? t.name // std::vector: its header is not in the index
+                                               : uint32_t(NONE);
+    if (name == NONE) {
+        return HOLDS_OTHER;
+    }
+    bool pair = t.kind == T_CLASS ? t.symbol == shared.pair_class : shared.standard_pairs.count(name) != 0;
+    return shared.array_classes.count(name)                    ? HOLDS_ELEMENTS
+           : t.arg_count > 1 && shared.map_classes.count(name) ? HOLDS_PAIRS
+           : pair                                              ? IS_PAIR
+                                                               : HOLDS_OTHER;
+}
+
+// "struct FItems : TArray<FItem> { using TArray::TArray; };"
+Type Resolver::held_in_base(const View &v, uint32_t open, const Type &t, uint32_t at, uint32_t index,
+                            const Context &c) {
+    uint32_t cls = real_class(t.symbol);
+    for (Type base : t.arg_count || t.outer ? read_bases_in(cls, context_of(cls, &t)) : bases(cls)) {
+        if (held_by(base) == HOLDS_ELEMENTS || held_by(base) == HOLDS_PAIRS) {
+            base.likely = true;
+            return type_in_list(v, open, base, at, index, c);
+        }
+    }
+    Type none;
+    none.why = WHY_NO_RESULT;
+    return none;
+}
+
+// "std::array<FType, 2> A = {{{1, 2}, {3, 4}}}": the second brace is that of the array in the struct. It can be left
+// out, so it is one only if it does not fit an element.
+bool Resolver::has_extra_braces(const View &v, uint32_t open, const Type &element, uint32_t at) {
+    if (at != open + 1 || v.t[at] != '{' || v.at(at + 1) != '{' ||
+        next_argument(v, at, skip_group(v, open)) < skip_group(v, open)) {
+        return false;
+    }
+    if (!is_object(element) || held_by(element) != HOLDS_OTHER) {
+        return false;
+    }
+    const Layout &all = layout(real_class(element.symbol));
+    if (!all.plain || all.parts.empty()) {
+        return !all.plain;
+    }
+    const Part &first = all.parts[0];
+    if (first.field == NONE) {
+        return false;
+    }
+    Type t = value_type(first.field, &element);
+    return t.kind == T_BUILTIN && !t.dimensions;
+}
+
 // Of the value at `at` in the braces of a type.
 Type Resolver::type_in_list(const View &v, uint32_t open, const Type &t, uint32_t at, uint32_t index,
                             const Context &c) {
@@ -319,24 +423,18 @@ Type Resolver::type_in_list(const View &v, uint32_t open, const Type &t, uint32_
     if (t.pointers) {
         return t.dimensions ? element(t) : nothing(WHY_EXPRESSION);
     }
-    if (t.kind == T_NAMED && t.arg_count == 1 && t.name == n_initializer_list) {
-        return t.args[0];
+    if (Holds held = held_by(t); held == HOLDS_ELEMENTS) {
+        Type inner = element(t);
+        uint32_t name = t.kind == T_CLASS ? ix.decls[t.symbol].name : t.name;
+        inner.likely |= t.likely;
+        return shared.fixed_classes.count(name) && has_extra_braces(v, open, inner, at) ? t : inner;
+    } else if (held == HOLDS_PAIRS) {
+        return range_element(t);
+    } else if (held == IS_PAIR) {
+        return index < t.arg_count ? t.args[index] : nothing(WHY_NO_MEMBER);
     }
     if (t.kind != T_CLASS) {
         return is_open(t) ? t : nothing(WHY_EXPRESSION);
-    }
-    uint32_t name = ix.decls[t.symbol].name;
-    if (t.arg_count && shared.array_classes.count(name)) {
-        return element(t);
-    }
-    if (t.arg_count > 1 && shared.map_classes.count(name)) {
-        return range_element(t);
-    }
-    if (t.symbol == shared.pair_class) {
-        return index < t.arg_count ? t.args[index] : nothing(WHY_NO_MEMBER);
-    }
-    if (t.arg_count == 1 && name == n_initializer_list) {
-        return t.args[0];
     }
     uint32_t cls = real_class(t.symbol);
     if (const Layout &all = layout(cls); all.plain) {
@@ -349,7 +447,7 @@ Type Resolver::type_in_list(const View &v, uint32_t open, const Type &t, uint32_
     bool likely = false;
     uint32_t s = choose_constructor(t, argument_types(v, open, c), true, c, likely);
     if (s == NONE || !is_function_kind(ix.decls[s].kind) || !function(s).known) {
-        return nothing(WHY_NO_RESULT);
+        return held_in_base(v, open, t, at, index, c);
     }
     std::vector<Type> own;
     const std::vector<Type> &all = parameters(s, t, own);
@@ -393,6 +491,9 @@ Type Resolver::built_type(Body &b, uint32_t open) {
 Use Resolver::filled_fields(Body &b, uint32_t token, std::vector<Filled> &out) {
     uint32_t open = b.index_of(token);
     out.clear();
+    if (b.symbol != NONE && ix.decls[b.symbol].body_token == token) { // struct FType : FBase {
+        return Use();
+    }
     if (open == NONE) {
         Use use;
         use.kind = USE_UNKNOWN;
@@ -429,6 +530,9 @@ Use Resolver::read_list(Body &b, uint32_t open, std::vector<Filled> &out) {
         }
     }
     t = known_here(t, b.file);
+    if (held_by(t) != HOLDS_OTHER) { // each value in it is a list of its own
+        return use;
+    }
     if (is_open(t)) {
         use.kind = USE_UNKNOWN;
         use.why = t.why ? t.why : WHY_TYPE_UNKNOWN;

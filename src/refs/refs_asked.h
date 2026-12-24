@@ -21,6 +21,7 @@ struct Engine::Asked {
     std::unordered_map<uint32_t, int> above;          // scope of a base class -> target
     std::unordered_map<uint32_t, int> made;           // class -> target
     std::unordered_map<uint32_t, int> generated;      // the same for StaticClass()
+    std::unordered_set<uint32_t> classes;             // of the constructors that were asked for
     std::unordered_set<uint64_t> declared;            // file and token of the names of all `targets`
     Asked(const RefIndex &ix, const std::vector<Target> &targets, const Limits &limits, const Resolver &r, Engine &e)
         : ix(ix), targets(targets), names{targets[0].name} {
@@ -67,6 +68,9 @@ struct Engine::Asked {
                     made.emplace(s, i);
                     made.emplace(r.real_class(s), i);
                 }
+            }
+            if (t.is_constructor && ix.decls[t.symbols[0]].parent != NONE) {
+                classes.insert(ix.decls[t.symbols[0]].parent);
             }
             by_scope.emplace(sort_key(t.scope, t.sort), i);
             for (uint32_t scope : t.above) {

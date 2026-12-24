@@ -120,10 +120,21 @@ the others.
 A list gives the fields of a class their values by position, without a name: `T{a, b}`, `Add({a, b})`, `return {a, b}`,
 `const T Table[] = {{a, b}}`, `T Name(a, b)`. `writes` finds these places, too, for a class without a constructor, private
 fields and virtual functions: base classes first, then the fields in their order, also if inner braces are left out. The
-line is that of the value. Where a condition of the preprocessor that nobody knows, or a value of unknown type, stands in
-front of the field, the place is `likely`; how many lists have a type that could not be worked out stands under
-`incomplete`. Values that a template hands on (`Emplace(a, b)`) are not found. `uses` does not have these places, because
-it lists names, and says so.
+line is that of the value. Lists in containers count, also nested ones and those behind an alias, `Insert({a, b}, i)` and
+`push_back({a, b})`. Where a condition of the preprocessor that nobody knows, or a value of unknown type, stands in front
+of the field, or the file does not see the header (`.inl`, `.c` files that another file includes), the place is `likely`;
+how many lists have a type that could not be worked out stands under `incomplete`. A class in a switched-off `#if` gets
+its fields from the same branch. Values that a template hands on (`Emplace(a, b)`) are not found. `uses` does not have
+these places, because it lists names, and says so.
+
+**Who creates an object.** `callers` of a class lists the places that create one: `T Name(1)`, `T{1}`, `new T`,
+`T Name = {1}`, `MakeShared<T, ESPMode::ThreadSafe>()`, `MakeRefCount<T>()`, `Variant.Emplace<T>()`, `TInPlaceType<T>()`, `NewObject<T>()`,
+`CreateDefaultSubobject<T>()`, `SpawnActor<T>()`. A function template of the project counts, too, as `likely`, if its text
+has `new T` or one of those with its own argument, itself or through others of its file (`Scheduler.AddTask<T>()`). If it is
+not known which function is called, `incomplete` has the number of such places. `callers` of the constructor has the same places;
+those where the class is known but not which of its constructors runs are counted under `incomplete`. For `NewObject<T>()`
+and the like the one with an `FObjectInitializer`, or without parameters, is `likely`. An object made from
+`T::StaticClass()` in a template is not found.
 
 **Widgets.** `SNew(SType)`, `SAssignNew(Field, SType)` and `SArgumentNew(Args, SType)` are calls of `SType::Construct`, also
 for a class that inherits it, and chains go through them in both directions.

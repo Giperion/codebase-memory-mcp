@@ -99,6 +99,188 @@ Use Resolver::resolve_object(Body &b, uint32_t token) {
     return i == NONE ? Use() : resolve_with(b, [&] { return resolve_object_once(b, i); });
 }
 
+// ---- objects that a function template makes ----
+
+uint32_t Resolver::object_constructor(const Type &cls, const Context &c) {
+    std::vector<Type> args;
+    for (int i = 0; i < 2; i++) {
+        bool misfit = false;
+        uint32_t s = choose_constructor(cls, args, false, c, misfit);
+        if (s == NONE) {
+            return s;
+        }
+        std::vector<Type> own;
+        const std::vector<Type> none, &wanted = function(s).known ? parameters(s, cls, own) : none;
+        if (!misfit && is_function_kind(ix.decls[s].kind) &&
+            (!i || (!wanted.empty() && is_object(wanted[0]) && same_class(wanted[0].symbol, args[0].symbol)))) {
+            return s;
+        }
+        if (shared.object_argument == NONE) {
+            break;
+        }
+        Type argument;
+        argument.kind = T_CLASS;
+        argument.symbol = shared.object_argument;
+        argument.ref = LVALUE_REF;
+        argument.constant = true;
+        args.push_back(argument);
+    }
+    return real_class(known_here(cls, c.file).symbol);
+}
+
+Resolver::TemplateCall Resolver::template_call(const View &v, uint32_t start, uint32_t behind) const {
+    enum { REACH = 200 };
+    TemplateCall none, found;
+    auto is_prefix = [](uint16_t t) { return t == K_CONST || t == K_TYPENAME || (t >= K_CLASS && t <= K_ENUM); };
+    while (start && is_prefix(v.t[start - 1])) {
+        start--;
+    }
+    while (v.at(behind) == K_CONST) {
+        behind++;
+    }
+    uint16_t before = start ? v.t[start - 1] : uint16_t(0), after = v.at(behind);
+    if ((before != '<' && before != ',') || (after != '>' && after != ',')) {
+        return none;
+    }
+    found.last = after == '>';
+    uint32_t i = start - 1;
+    for (uint32_t stop = start > REACH ? start - REACH : 0; v.t[i] != '<'; i--) {
+        uint16_t t = v.t[i];
+        found.index += t == ',';
+        if (t == '>') {
+            i = angles_start(v, i);
+        } else if (t == ')' || t == ']' || t == '}') {
+            i = v.match && v.match[i] != NONE ? v.match[i] : 0;
+        } else if (t == '(' || t == '[' || t == '{' || t == ';' || t == '=') {
+            return none;
+        }
+        if (i <= stop + 1) {
+            return none;
+        }
+    }
+    found.open = i && v.is_name(i - 1) ? skip_angles(v, i) : 0;
+    found.name = i ? i - 1 : 0;
+    return found.open > start ? found : none;
+}
+
+// Which of its template arguments a function template makes an object of, one bit each: its body says "new T(",
+// "MakeShared<T>(", or hands T on to another template that does. `level`: over so many others.
+uint32_t Resolver::made_by_body(uint32_t function, int level) {
+    enum { MOST = 32 };
+    const ni_decl_t &d = ix.decls[function];
+    if (!is_function_kind(d.kind) || !(d.flags & CBM_SYMF_TEMPLATE) || d.body_token == NONE) {
+        return 0;
+    }
+    View v = file_view(d.file);
+    std::vector<Parameter> parameters = template_parameters(function);
+    uint32_t made = 0;
+    auto add = [&](uint32_t i) {
+        i += v.at(i) == K_TYPENAME;
+        for (size_t k = 0; k < parameters.size() && k < MOST; k++) {
+            if (parameters[k].is_type && parameters[k].name == v.name(i) && v.is_name(i) && v.at(i + 1) != TK_SCOPE) {
+                made |= 1u << k;
+            }
+        }
+    };
+    for (uint32_t i = d.body_token + 1; i < d.end_token && i < v.count; i++) {
+        if (v.t[i] == K_NEW) { // new (Memory) T(1)
+            add(v.at(i + 1) == '(' ? skip_group(v, i + 1) + 1 : i + 1);
+        } else if (v.is_name(i) && v.at(i + 1) == '<') {
+            uint32_t behind = skip_angles(v, i + 1), index = 0;
+            if (!behind || v.at(behind) != '(') {
+                continue;
+            }
+            auto maker = shared.makers.find(v.name(i));
+            uint32_t inner = 0; // a function of the same file; others of this name may have nothing to do with it
+            for (uint32_t s : maker == shared.makers.end() && level ? ix.symbols_named(v.name(i)) : Range()) {
+                inner |= ix.decls[s].file == d.file ? made_by_body(s, level - 1) : 0;
+            }
+            for (uint32_t k = i + 2; k < behind - 1; k = next_argument(v, k, behind - 1), index++) {
+                bool fits = maker == shared.makers.end()       ? index < MOST && (inner >> index & 1)
+                            : maker->second == CBM_REFS_OBJECT ? next_argument(v, k, behind - 1) >= behind - 1
+                                                               : !index;
+                if (fits) {
+                    add(k);
+                }
+            }
+        }
+    }
+    return made;
+}
+
+// The same for all functions of a name in a scope, or of the name; NONE: whatever the scope.
+uint32_t Resolver::templates_made(uint32_t scope, uint32_t name) {
+    enum { MOST = 200, LEVELS = 2 };
+    uint32_t made = 0, count = 0;
+    for (uint32_t s : scope == NONE ? ix.symbols_named(name) : group(scope, name)) {
+        const uint32_t *known = shared.templates_made.find(s);
+        made |= known ? *known : *shared.templates_made.store(s, made_by_body(s, LEVELS));
+        if (++count == MOST) {
+            break;
+        }
+    }
+    return made;
+}
+
+// "MakeShared<FType>(1)", "NewObject<FType>(this)", "Graph.AddNode<FType>(1)". The name of the class starts at `start`
+// and ends at `behind`.
+Use Resolver::resolve_made(Body &b, uint32_t start, uint32_t behind, const Type &cls) {
+    const View &v = b.view;
+    const Context &c = b.context;
+    Use use;
+    TemplateCall call = template_call(v, start, behind);
+    if (call.name == NONE) {
+        return use;
+    }
+    uint32_t name = v.name(call.name), s = NONE;
+    auto maker = shared.makers.find(name);
+    bool likely = cls.likely;
+    if (maker == shared.makers.end()) {
+        if (v.at(call.open) != '(' || call.index >= 32 || !(templates_made(NONE, name) >> call.index & 1)) {
+            return use;
+        }
+        Use function = resolve_in(b, v, call.name);
+        if (!function.decided || function.symbol == NONE) {
+            use.handed = true;
+            return use;
+        }
+        const ni_decl_t &f = ix.decls[function.symbol];
+        if (!is_function_kind(f.kind) || !(templates_made(f.scope, f.name) >> call.index & 1)) {
+            return use;
+        }
+        s = choose_constructor(cls, argument_types(v, call.open, c), false, c, likely);
+        likely = true;                          // it may only do so on some condition
+    } else if (maker->second == CBM_REFS_TAG) { // TVariant<FType, int> Value(TInPlaceType<FType>(), 1)
+        uint32_t commas, open = bracket_around(v, call.name, commas);
+        uint16_t after = v.at(call.open);
+        if (open == NONE || call.index || (after != '(' && after != '{' && after != ',' && after != ')')) {
+            return use;
+        }
+        std::vector<Type> args = argument_types(v, open, c);
+        args.erase(args.begin(), args.begin() + ptrdiff_t(std::min<size_t>(args.size(), commas + 1)));
+        s = choose_constructor(cls, args, false, c, likely);
+    } else if (v.at(call.open) != '(') {
+        return use;
+    } else if (maker->second == CBM_REFS_OBJECT) {
+        if (!call.last) { // CreateDefaultSubobject<FBase, FType>()
+            return use;
+        }
+        s = object_constructor(cls, c);
+        likely = true;        // an argument can name another class
+    } else if (!call.index) { // MakeShared<FType, ESPMode::ThreadSafe>(1)
+        s = choose_constructor(cls, argument_types(v, call.open, c), false, c, likely);
+        likely |= s != NONE && !is_function_kind(ix.decls[s].kind);
+    }
+    if (s != NONE) {
+        use.kind = USE_CONSTRUCT;
+        use.symbol = s;
+        use.owner = is_function_kind(ix.decls[s].kind) ? cls.symbol : uint32_t(NONE);
+        use.decided = use.called = true;
+        use.likely = likely;
+    }
+    return use;
+}
+
 // The macro whose argument, the name of a class, starts at token `start`; its '(' is `open`.
 const Creator *Resolver::creator_around(const View &v, uint32_t start, uint32_t &open) {
     uint16_t before = start ? v.t[start - 1] : uint16_t(0);
@@ -305,11 +487,8 @@ Use Resolver::resolve_object_once(Body &b, uint32_t i) {
         (before == ')' && v.match[start - 1] != NONE && v.match[start - 1] && v.t[v.match[start - 1] - 1] == K_NEW)) {
         return after == '[' || after == '*' ? use : constructs(cls, {}, false);
     }
-    if (before == '<' && after == '>' && start > 1 && v.at(behind + 1) == '(' &&
-        shared.makers.count(v.name(start - 2))) {
-        constructs(cls, argument_types(v, behind + 1, c), false);
-        use.likely = use.owner == NONE;
-        return use;
+    if (Use made = resolve_made(b, start, behind, cls); made.kind != USE_NONE || made.handed) {
+        return made;
     }
     if ((before == '(' || before == ',') && (after == ')' || after == ',')) { // SNew(SType), SAssignNew(Field, SType)
         uint32_t open;
@@ -342,6 +521,9 @@ Use Resolver::resolve_object_once(Body &b, uint32_t i) {
     if (after == '(' || after == '{') {
         bool function = after == '(' && v.at(behind + 2) == ')'; // FType Name();
         return function ? use : constructs(cls, argument_types(v, behind + 1, c), after == '{');
+    }
+    if (after == '=' && v.at(behind + 2) == '{') { // FType Name = {1, 2};
+        return constructs(cls, argument_types(v, behind + 2, c), true);
     }
     if (after == '=') {
         Type value = expression(v, behind + 2, v.count, c, next);

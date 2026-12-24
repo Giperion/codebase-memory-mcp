@@ -231,6 +231,7 @@ void Engine::look_at_name(uint32_t file, uint32_t token, NameOf what, const Aske
         }
     } else if ((target = asked.find(use, r, certainty)) < 0) {
         out.other.all++;
+        out.of_class += use.kind == USE_CONSTRUCT && asked.classes.count(use.symbol);
         out.other.made += use.symbol == NONE && use.made != NONE;
         return;
     }
@@ -309,9 +310,11 @@ bool Engine::look_at_object(uint32_t file, uint32_t token, const Asked &asked, W
     r.load(file, token, around, w.body);
     Use use = r.resolve_object(w.body, token);
     out.limited += use.limited;
+    out.handed_classes += use.handed;
     cbm_ref_certainty_t certainty;
     int target = use.kind == USE_CONSTRUCT ? asked.find(use, r, certainty) : -1;
     if (target < 0) {
+        out.of_class += use.kind == USE_CONSTRUCT && asked.classes.count(use.symbol);
         return false;
     }
     out.places.push_back({file, token, around, target, CBM_REF_EXACT, use});
@@ -439,6 +442,7 @@ void Engine::look_for_token(const Asked &asked, const Limits &limits, bool any_o
     std::vector<std::vector<uint32_t>> later(workers.size());
     std::vector<std::vector<Part>> large(workers.size());
     auto look_at = [&](uint32_t file, const std::vector<uint32_t> &tokens, int thread) {
+        resolver(thread).any_overload = any_overload; // a thread may only come in when looking again
         for (uint32_t token : tokens) {
             if (is_over(limits, workers[size_t(thread)], parts[size_t(thread)])) {
                 return;
@@ -495,7 +499,6 @@ void Engine::look_for_token(const Asked &asked, const Limits &limits, bool any_o
     }
     parallel(pieces.size(), 1, [&](size_t from, size_t to, int thread) {
         for (size_t i = from; i < to; i++) {
-            resolver(thread).any_overload = any_overload;
             look_at(pieces[i].file, pieces[i].tokens, thread);
         }
     });
@@ -625,6 +628,8 @@ void Answer::add(const Answer &part) {
     changed += part.changed;
     unknown_created += part.unknown_created;
     unknown_lists += part.unknown_lists;
+    handed_classes += part.handed_classes;
+    of_class += part.of_class;
     inside += part.inside;
     handed += part.handed;
     stopped |= part.stopped;

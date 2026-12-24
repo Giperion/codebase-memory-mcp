@@ -116,6 +116,13 @@ Type Resolver::parameter_type(const View &v, uint32_t open, uint32_t index, cons
         Type t = type_before(v, name - 1, c, nullptr);
         t = before == TK_ARROW ? pointee(t) : t;
         t.pointers = 0;
+        if (Holds held = t.kind == T_NAMED && shared.adders.count(v.name(name)) ? held_by(t) : HOLDS_OTHER;
+            held == HOLDS_ELEMENTS || held == HOLDS_PAIRS) { // std::vector
+            Type inner = range_element(t);
+            uint32_t at = argument_at(v, open, int(index));
+            bool list = index && is_object(inner) && v.at(at) == '{' && are_elements(v, at, inner, c);
+            return index + 1 == count_arguments(v, open) ? (list ? t : inner) : nothing(WHY_NO_RESULT);
+        }
         if (t.kind != T_CLASS) {
             return nothing(t.kind == T_PARAM ? WHY_DEPENDENT : t.why ? t.why : WHY_TYPE_UNKNOWN);
         }
@@ -131,6 +138,8 @@ Type Resolver::parameter_type(const View &v, uint32_t open, uint32_t index, cons
             return function_parameter(value, index);
         }
         cls = value; // "FType Name({...})", "Field({...})"
+    } else if (held_by(value) != HOLDS_OTHER && next == name + 1 && !index && is_declared_here(v, name)) {
+        return value; // std::vector<FType> Name({{1, 2}})
     } else {
         Use use = resolve_in(*body, v, name);
         if (use.decided && use.symbol != NONE) {
@@ -142,7 +151,15 @@ Type Resolver::parameter_type(const View &v, uint32_t open, uint32_t index, cons
         }
         if (use.kind == USE_TYPE || use.kind == USE_CONSTRUCT) { // T<int>({...}): with its arguments
             cls = named_class(v, name, c, next);
+        } else if (use.kind == USE_UNKNOWN && v.t[open - 1] == '>' && !index) { // std::vector<FType>({{1, 2}})
+            Type held = named_class(v, name, c, next);
+            if (held_by(held) == HOLDS_ELEMENTS || held_by(held) == HOLDS_PAIRS) {
+                return held;
+            }
         }
+    }
+    if (!index && v.at(open + 1) == '{' && (held_by(cls) == HOLDS_ELEMENTS || held_by(cls) == HOLDS_PAIRS)) {
+        return cls;
     }
     if (is_object(cls)) {
         bool likely = false;
@@ -157,7 +174,8 @@ Type Resolver::parameter_type(const View &v, uint32_t open, uint32_t index, cons
     }
     std::vector<Type> own;
     const std::vector<Type> &all = parameters(chosen.symbol, chosen.owner, own);
-    return index < all.size() ? all[index] : nothing(WHY_NO_RESULT);
+    Type t = index < all.size() ? all[index] : nothing(WHY_NO_RESULT);
+    return f ? one_or_several(f, chosen.owner, v, open, index, t, c) : t;
 }
 
 // The '{' or '(' around a statement.
@@ -267,7 +285,7 @@ Type Resolver::braced_type_uncached(const View &v, uint32_t open, const Context 
     if (!assigned && end == open) { // FType{.X = 1}, FType<int>{.X = 1}
         uint32_t angles = v.t[i] == '>' ? angles_start(v, i) : i + 1;
         if (Type t = angles && v.is_name(angles - 1) ? named_class(v, angles - 1, c, next) : Type();
-            t.kind == T_CLASS && next == open) {
+            (t.kind == T_CLASS || held_by(t) != HOLDS_OTHER) && next == open) {
             return t;
         }
     }

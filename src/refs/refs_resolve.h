@@ -155,6 +155,17 @@ struct Body {
     uint32_t index_of(uint32_t token) const; // NONE: in a branch that was dropped
 };
 
+// A declaration in a text that the index does not have, or the statement around a place outside of functions.
+struct Written {
+    View text;                         // all tokens, with names of the index
+    uint32_t first = 0, last = 0;      // [first, last) of `text`
+    uint32_t name = NONE, body = NONE; // tokens: its name and '{'
+    uint8_t kind = 0;                  // cbm_sym_kind_t
+    bool whole = false;                // see Body
+    uint32_t old = NONE;               // the same symbol in the index, or the class around the statement
+    uint32_t scope = 0, self = NONE;   // without `old`: where names are looked up, and the class
+};
+
 enum UseKind : uint8_t {
     USE_NONE, // a local name, a label, the declaration itself
     USE_CALL,
@@ -267,6 +278,16 @@ class Resolver {
     // One body at a time: types found for the last one are gone.
     void load(uint32_t file, uint32_t token, uint32_t enclosing, Body &body);
     Use resolve(Body &body, uint32_t token); // `token`: number in the file
+    // The same for a text of the file that is not in the index. `at`: the token of each one in the body.
+    void load(uint32_t file, const Written &w, Body &body, std::vector<uint32_t> &at);
+    Use resolve_at(Body &body, uint32_t i);          // number in the body
+    Use resolve_macro(uint32_t file, uint32_t name); // where only macros count
+    // Where the local name at token i of the body stands, its declaration first if that has a place. Empty: it is none.
+    std::vector<uint32_t> local_places(Body &body, uint32_t i);
+    bool is_local_changed(Body &body, uint32_t i); // at such a place
+    Type local_value(Body &body, uint32_t i);      // the type of the local name there
+    // Of a field, a variable or an enum member; of a function what it returns.
+    Type symbol_value(uint32_t symbol);
     // The same for a token that can be an operator. USE_NONE: it calls no function. `wanted`: name of the only operator
     // of interest, which saves looking into the source.
     Use resolve_sign(Body &body, uint32_t token, uint32_t wanted = NONE);
@@ -290,6 +311,7 @@ class Resolver {
 
     const std::vector<Type> &bases(uint32_t cls);
     bool derives_from(uint32_t cls, uint32_t base);
+    bool same_class(uint32_t a, uint32_t b) const;
     void add_bases(std::vector<Type> &above, size_t i, uint32_t file);
     Function function(uint32_t symbol);
     uint32_t class_of_scope(uint32_t scope, uint32_t file);
@@ -681,7 +703,6 @@ class Resolver {
     static int judge_reference(const Type &p, const Type &a);
     int judge_arguments(uint32_t function, const std::vector<Type> &parameters, const Type *args, size_t count);
     int judge_object(uint32_t method, const Type &object) const;
-    bool same_class(uint32_t a, uint32_t b) const;
     std::vector<Type> argument_types(const View &v, uint32_t open, const Context &c);
     // The function that a call means; `open` NONE: named without a call. Owner: the class that declares it.
     // `any`: one that fits the number of arguments is enough. `skipped`: so many arguments are not for the function.
@@ -866,9 +887,9 @@ class Resolver {
     uint32_t renamed(uint32_t name, uint32_t file);     // what a macro stands for that names a class
 
     // the body
-    void copy_tokens(uint32_t file, uint32_t first, uint32_t last, Body &b);
+    static void copy_tokens(const View &v, uint32_t first, uint32_t last, Body &b);
     static std::vector<uint32_t> match_brackets(const std::vector<uint16_t> &tokens);
-    void find_locals(Body &b);
+    void find_locals(Body &b, uint8_t kind, uint32_t name_at, uint32_t body_at);
     void read_made_parameters(Body &b);
     uint32_t class_of_method(uint32_t function); // see cbm_refs_method
     Type method_parameter(uint32_t cls);

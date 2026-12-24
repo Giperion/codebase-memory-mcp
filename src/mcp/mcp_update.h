@@ -13,6 +13,7 @@
 
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <yyjson/yyjson.h>
 
 typedef struct cbm_index_updates cbm_index_updates_t;
@@ -27,6 +28,12 @@ const char *cbm_index_update(cbm_index_updates_t *updates, const char *project, 
                              struct cbm_name_cache *cache);
 /* Starts it, so that the first question need not wait. */
 void cbm_index_update_begin(cbm_index_updates_t *updates, const char *project);
+
+/* The same in the background, for a question that must not wait: true while an update runs, since so many milliseconds;
+ * until then the index is as it was. *notice: as above. */
+bool cbm_index_update_later(cbm_index_updates_t *updates, const char *project, const char **notice, uint64_t *since_ms);
+/* True once if files that are in no index may have come or gone, see cbm_editor_lists(). */
+bool cbm_index_files_changed(cbm_index_updates_t *updates, const char *project);
 
 /* Around an index_repository of this process: what it reads need not be read again. `missing`: CBM_CHANGED_*, what it
  * did not bring up to date after all. */

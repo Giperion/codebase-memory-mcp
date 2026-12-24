@@ -729,6 +729,12 @@ Answer Engine::uses(const std::vector<Target> &targets, const Limits &limits) {
         all.likely -= uint64_t(std::count_if(end, all.places.end(), [](const Place &p) { return p.use.likely; }));
         all.places.erase(end, all.places.end());
     }
+    if (limits.likely_last) {
+        std::stable_partition(all.places.begin(), all.places.end(),
+                              [](const Place &p) { return !p.use.likely && p.certainty != CBM_REF_UNRESOLVED; });
+        std::stable_partition(all.places.begin(), all.places.end(),
+                              [](const Place &p) { return p.certainty != CBM_REF_UNRESOLVED; });
+    }
     return all;
 }
 

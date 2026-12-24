@@ -1,7 +1,9 @@
 #include "mcp/folder_watch.h"
 
 #include "discover/discover.h"
+#include "foundation/constants.h"
 #include "foundation/win_utf8.h"
+#include "mcp/editor_files.h"
 #include "names/name_source.h"
 
 #include <stdbool.h>
@@ -55,21 +57,37 @@ static bool has_extension(const cbm_folder_watch_t *w, const char *name) {
     return false;
 }
 
+/* Is it in a folder that is full of what programs write? No list of files has it. */
+static bool is_generated(const char *path) {
+    static const char *const folders[] = {"Intermediate", "Saved", "Binaries", "DerivedDataCache"};
+    for (const char *p = path, *end; (end = strchr(p, '/')) != NULL; p = end + 1) {
+        size_t len = (size_t)(end - p);
+        for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+            if (*p == '.' || (strlen(folders[i]) == len && _strnicmp(p, folders[i], len) == 0)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static unsigned look_at(cbm_folder_watch_t *w, const FILE_NOTIFY_EXTENDED_INFORMATION *change) {
     if (change->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         /* A folder that comes or goes takes its files with it; that something changed in it, they say themselves. */
         return change->Action == FILE_ACTION_MODIFIED ? 0 : CBM_CHANGED_ALL;
     }
-    const wchar_t *name = change->FileName, *end = name + change->FileNameLength / sizeof(wchar_t);
-    for (const wchar_t *p = name; p < end; p++) {
-        name = *p == L'\\' ? p + 1 : name;
-    }
-    char text[4 * 260];
-    int len = WideCharToMultiByte(CP_UTF8, 0, name, (int)(end - name), text, sizeof(text) - 1, NULL, NULL);
+    char path[CBM_SZ_8K];
+    int len = WideCharToMultiByte(CP_UTF8, 0, change->FileName, (int)(change->FileNameLength / sizeof(wchar_t)), path,
+                                  sizeof(path) - 1, NULL, NULL);
     if (len <= 0) {
         return CBM_CHANGED_ALL;
     }
-    text[len] = '\0';
+    path[len] = '\0';
+    const char *text = path;
+    for (char *p = path; *p; p++) {
+        *p = *p == '\\' ? '/' : *p;
+        text = *p == '/' ? p + 1 : text;
+    }
     if (is_setting(text)) {
         w->config_changed |= _stricmp(text, ".codebase-memory.json") == 0;
         return CBM_CHANGED_ALL;
@@ -79,6 +97,9 @@ static unsigned look_at(cbm_folder_watch_t *w, const FILE_NOTIFY_EXTENDED_INFORM
     CBMLanguage lang = cbm_language_for_filename(text);
     cbm_set_user_lang_config(previous);
     unsigned changed = lang == CBM_LANG_CSHARP || lang == CBM_LANG_RUST ? CBM_CHANGED_GRAPH : 0;
+    if (change->Action != FILE_ACTION_MODIFIED && cbm_editor_lists(text) && !is_generated(path)) {
+        changed |= CBM_CHANGED_FILES;
+    }
     return changed | (!w->extensions || has_extension(w, text) ? CBM_CHANGED_SYMBOLS : 0);
 }
 
@@ -106,9 +127,8 @@ static bool start(cbm_folder_watch_t *w) {
 }
 
 static HANDLE open_folder(const wchar_t *path, FILE_ID_INFO *id) {
-    HANDLE folder =
-        CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    HANDLE folder = CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
     if (folder != INVALID_HANDLE_VALUE && !GetFileInformationByHandleEx(folder, FileIdInfo, id, sizeof(*id))) {
         *id = (FILE_ID_INFO){0}; /* a file system without them: then all folders are the same */
     }
@@ -151,8 +171,8 @@ cbm_folder_watch_t *cbm_folder_watch_open(const char *root) {
 static bool follow_root(cbm_folder_watch_t *w) {
     FILE_ID_INFO id;
     HANDLE folder = open_folder(w->path, &id);
-    bool same = w->folder != INVALID_HANDLE_VALUE && folder != INVALID_HANDLE_VALUE &&
-                memcmp(&id, &w->id, sizeof(id)) == 0;
+    bool same =
+        w->folder != INVALID_HANDLE_VALUE && folder != INVALID_HANDLE_VALUE && memcmp(&id, &w->id, sizeof(id)) == 0;
     if (same) {
         CloseHandle(folder);
         return false;

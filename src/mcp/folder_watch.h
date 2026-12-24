@@ -8,7 +8,8 @@ typedef struct cbm_folder_watch cbm_folder_watch_t;
 enum {
     CBM_CHANGED_SYMBOLS = 1, /* what the index of C and C++ depends on */
     CBM_CHANGED_GRAPH = 2,   /* the same for the graph of C# and Rust */
-    CBM_CHANGED_ALL = 3
+    CBM_CHANGED_FILES = 4,   /* a file that cbm_editor_lists() came or went */
+    CBM_CHANGED_ALL = 7
 };
 
 /* NULL if the file system does not tell. The thread that opens or polls must not end before the next poll. */

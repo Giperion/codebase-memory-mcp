@@ -222,6 +222,13 @@ only reachable through one is not indexed, and `warnings` counts them.
 
 Settings: [docs/CONFIGURATION.md](docs/CONFIGURATION.md). Excluding files: [docs/cbmignore.md](docs/cbmignore.md).
 
+### Visual Studio
+
+`build.bat vsix` makes `build\vs\CodeBase.vsix`, an extension for Visual Studio 2022 and 2026 with the server inside: find a
+symbol or a file while typing, methods of the file, header and source, references, go to definition, with the keys of
+Visual Assist. If that is enabled the extension stays away. Keys, windows and tests: [vs/README.md](vs/README.md). What it asks the
+server, for other editors, too: [docs/EDITOR.md](docs/EDITOR.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Third-party code: [THIRD_PARTY.md](THIRD_PARTY.md).

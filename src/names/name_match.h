@@ -51,6 +51,15 @@ uint8_t cbm_name_match(const cbm_name_pattern_t *pattern, const char *name, uint
  * patterns outside of ASCII, and to test the fast one. */
 uint8_t cbm_name_match_slow(const cbm_name_pattern_t *pattern, const char *name, uint32_t len);
 
+/* What people type in the lists of an editor: ".tick" for the start of a name, "tick." for its end. */
+typedef struct {
+    bool at_start, at_end;
+} cbm_name_anchor_t;
+/* Leaves the dots out of *text and *len. */
+cbm_name_anchor_t cbm_name_take_anchor(const char **text, size_t *len);
+/* Does the pattern stand in the name letter by letter, and where the anchor wants it? Case is ignored. */
+bool cbm_name_has_part(const cbm_name_pattern_t *pattern, cbm_name_anchor_t anchor, const char *name, uint32_t len);
+
 /* 1 if the name starts with an Unreal prefix letter (FName, bIsSet), else 0. */
 uint32_t cbm_name_prefix_len(const char *name, uint32_t len);
 

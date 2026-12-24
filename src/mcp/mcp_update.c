@@ -34,6 +34,7 @@ typedef struct {
     /* the update that cbm_index_update_begin() started */
     cbm_thread_t thread;
     bool running;
+    ULONGLONG begun;
     char *result;
     char started[CBM_SZ_32];
     atomic_int done, stop;
@@ -247,6 +248,14 @@ static void look(watched_t *w) {
     }
 }
 
+/* Something that no notification tells: another process, or a file that can be read again. */
+static void look_for_others(watched_t *w) {
+    if (w->file != file_version(w) || w->description != cbm_name_project_file_version(w->project) ||
+        is_readable_again(w)) {
+        w->pending |= CBM_CHANGED_SYMBOLS;
+    }
+}
+
 static void *update_thread(void *item) {
     watched_t *w = item;
     run_update(w, &w->stop, NULL);
@@ -295,6 +304,13 @@ static const char *tell_unread(watched_t *w) {
     return w->told;
 }
 
+/* Why the index may be behind, or NULL. */
+static const char *tell(watched_t *w) {
+    free(w->told);
+    w->told = NULL;
+    return w->problem ? tell_problem(w) : w->unread_count ? tell_unread(w) : NULL;
+}
+
 const char *cbm_index_update(cbm_index_updates_t *u, const char *project, const atomic_int *cancelled,
                              struct cbm_name_cache *cache) {
     watched_t *w = watch(u, project, NULL);
@@ -303,18 +319,17 @@ const char *cbm_index_update(cbm_index_updates_t *u, const char *project, const 
     }
     join(w, cancelled);
     look(w);
-    if (w->file != file_version(w) || w->description != cbm_name_project_file_version(project) ||
-        is_readable_again(w)) {
-        w->pending |= CBM_CHANGED_SYMBOLS;
-    }
+    look_for_others(w);
     if (w->pending & CBM_CHANGED_SYMBOLS) {
         w->pending &= ~(unsigned)CBM_CHANGED_SYMBOLS; /* a change from now on counts for the next time */
         run_update(w, cancelled, cache);
         take_result(w);
     }
-    free(w->told);
-    w->told = NULL;
-    return w->problem ? tell_problem(w) : w->unread_count ? tell_unread(w) : NULL;
+    if (w->problem && cancelled && atomic_load(cancelled)) { /* nothing is wrong: the next question goes on */
+        free(w->problem);
+        w->problem = NULL;
+    }
+    return tell(w);
 }
 
 void cbm_index_update_begin(cbm_index_updates_t *u, const char *project) {
@@ -323,9 +338,42 @@ void cbm_index_update_begin(cbm_index_updates_t *u, const char *project) {
         w->pending &= ~(unsigned)CBM_CHANGED_SYMBOLS;
         atomic_store(&w->stop, 0);
         atomic_store(&w->done, 0);
+        w->begun = GetTickCount64();
         w->running = cbm_thread_create(&w->thread, 0, update_thread, w) == 0;
         w->pending |= w->running ? 0 : CBM_CHANGED_SYMBOLS;
     }
+}
+
+bool cbm_index_update_later(cbm_index_updates_t *u, const char *project, const char **notice, uint64_t *since_ms) {
+    watched_t *w = watch(u, project, NULL);
+    *notice = NULL;
+    if (!w) {
+        return false;
+    }
+    if (w->running && atomic_load(&w->done)) {
+        join(w, NULL);
+    }
+    if (!w->running) { /* else only that thread may look at the changes */
+        look(w);
+        look_for_others(w);
+        if (!w->problem || GetTickCount64() - w->checked > RECHECK_MS) { /* what fails is not tried all the time */
+            cbm_index_update_begin(u, project);
+        }
+        *notice = tell(w);
+    }
+    *since_ms = w->running ? GetTickCount64() - w->begun : 0;
+    return w->running;
+}
+
+bool cbm_index_files_changed(cbm_index_updates_t *u, const char *project) {
+    watched_t *w = find(u, project);
+    if (!w || w->running) {
+        return false;
+    }
+    look(w);
+    bool changed = (w->pending & CBM_CHANGED_FILES) != 0;
+    w->pending &= ~(unsigned)CBM_CHANGED_FILES;
+    return changed;
 }
 
 void cbm_index_update_before(cbm_index_updates_t *u, const char *project, const char *root) {
@@ -333,7 +381,7 @@ void cbm_index_update_before(cbm_index_updates_t *u, const char *project, const 
     if (w) {
         join(w, NULL);
         look(w);
-        w->pending = 0;
+        w->pending &= CBM_CHANGED_FILES;
     }
 }
 

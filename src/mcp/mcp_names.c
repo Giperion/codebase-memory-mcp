@@ -181,7 +181,9 @@ static bool run_stage(cbm_names_run_t *run, const cbm_name_project_t *last, stag
     cbm_set_user_lang_config(config);
     bool done = cbm_name_stage_run(&opts, &run->report);
     cbm_set_user_lang_config(previous);
-    cbm_userconfig_free(config);
+    /* Another thread may just look something up in it: the last one stays until the next. */
+    static cbm_userconfig_t *volatile last_config;
+    cbm_userconfig_free(InterlockedExchangePointer((void *volatile *)&last_config, config));
     if (!done && opts.uproject && !run->report.uproject) {
         run->refusal = format_text("uproject cannot be read: %s", opts.uproject);
     } else if (!done && opts.uproject && run->report.files == 0 && run->report.warnings && !run->report.cancelled) {
@@ -479,6 +481,10 @@ const cbm_name_index_t *cbm_name_cache_index(cbm_name_cache_t *cache, const char
 
 const cbm_name_project_t *cbm_name_cache_project(const cbm_name_cache_t *cache) {
     return cache && cache->index ? &cache->project : NULL;
+}
+
+uint64_t cbm_name_cache_version(const cbm_name_cache_t *cache) {
+    return cache && cache->index ? cache->version : 0;
 }
 
 cbm_refs_t *cbm_name_cache_refs(cbm_name_cache_t *cache, const char *project, const char **why) {

@@ -21,6 +21,20 @@ typedef enum {
 
 enum { CBM_FILEF_THIRD_PARTY = 1u << 0, CBM_FILEF_PLUGIN = 1u << 1, CBM_FILEF_PROJECT = 1u << 2 /* game project */ };
 
+/* The one of these that people mean; a bit each, for masks. */
+typedef enum {
+    CBM_ORIGIN_PROJECT = 1,
+    CBM_ORIGIN_ENGINE = 2,
+    CBM_ORIGIN_PLUGIN = 4,
+    CBM_ORIGIN_THIRD_PARTY = 8
+} cbm_origin_t;
+static inline cbm_origin_t cbm_origin_of(uint32_t file_flags) {
+    return file_flags & CBM_FILEF_PROJECT       ? CBM_ORIGIN_PROJECT
+           : file_flags & CBM_FILEF_THIRD_PARTY ? CBM_ORIGIN_THIRD_PARTY
+           : file_flags & CBM_FILEF_PLUGIN      ? CBM_ORIGIN_PLUGIN
+                                                : CBM_ORIGIN_ENGINE;
+}
+
 typedef struct {
     const char *path; /* relative to root, forward slashes, UTF-8 */
     uint64_t size;

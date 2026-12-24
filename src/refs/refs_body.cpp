@@ -77,14 +77,13 @@ uint32_t Body::index_of(uint32_t token) const {
 }
 
 // Of a conditional all branches are taken if each has balanced brackets, else only the first.
-void Resolver::copy_tokens(uint32_t file, uint32_t first, uint32_t last, Body &b) {
+void Resolver::copy_tokens(const View &v, uint32_t first, uint32_t last, Body &b) {
     struct Frame {
         size_t out;
         int braces, parens;
         bool only_first;
     };
     std::vector<Frame> frames;
-    View v = file_view(file);
     int braces = 0, parens = 0;
     b.tokens.clear();
     b.origin.clear();
@@ -142,7 +141,7 @@ void Resolver::copy_tokens(uint32_t file, uint32_t first, uint32_t last, Body &b
         b.origin.push_back(i);
     }
     b.tokens.push_back(TK_END);
-    b.view = {b.tokens.data(), uint32_t(b.tokens.size() - 1), ix.local_names + ix.files[file].names, nullptr};
+    b.view = {b.tokens.data(), uint32_t(b.tokens.size() - 1), v.names, nullptr};
 }
 
 std::vector<uint32_t> Resolver::match_brackets(const std::vector<uint16_t> &tokens) {
@@ -461,16 +460,12 @@ void Resolver::read_made_parameters(Body &b) {
     }
 }
 
-void Resolver::find_locals(Body &b) {
+// Of the declaration that the body holds: `name_at` and `body_at` are its tokens there, NONE if it has none.
+void Resolver::find_locals(Body &b, uint8_t kind, uint32_t name_at, uint32_t body_at) {
     const View &v = b.view;
-    b.locals.clear();
-    const ni_decl_t &s = ix.decls[b.symbol];
     uint32_t start = 0;
-    if (s.kind != CBM_SYM_MACRO) {
-        if ((s.flags & CBM_SYMF_VIA_MACRO) && is_function_kind(s.kind)) {
-            read_made_parameters(b);
-        }
-        uint32_t i = b.index_of(s.name_token);
+    if (kind != CBM_SYM_MACRO) {
+        uint32_t i = name_at;
         i = i == NONE ? 0 : i;
         if (v.at(i) == K_OPERATOR && v.at(i + 1) == '(') {
             i += 3;
@@ -478,11 +473,10 @@ void Resolver::find_locals(Body &b) {
         while (i < v.count && v.t[i] != '(' && v.t[i] != '{') {
             i++;
         }
-        if (v.at(i) == '(' && is_function_kind(s.kind)) {
+        if (v.at(i) == '(' && is_function_kind(kind)) {
             read_parameters(b, i, v.count);
         }
-        uint32_t body_start = s.body_token == NONE ? NONE : b.index_of(s.body_token);
-        start = body_start == NONE ? i : body_start;
+        start = body_at == NONE ? i : body_at;
     }
     struct Brace {
         uint32_t end;
@@ -795,17 +789,123 @@ void Resolver::load(uint32_t file, uint32_t token, uint32_t symbol, Body &b) {
         b.context.scope = s ? s->inner : 0;
         b.context.declaration = symbol;
     }
-    copy_tokens(file, b.first, b.last, b);
+    copy_tokens(file_view(file), b.first, b.last, b);
     b.match = match_brackets(b.tokens);
     b.view.match = b.match.data();
     if (whole) {
-        find_locals(b);
+        if ((s->flags & CBM_SYMF_VIA_MACRO) && is_function_kind(s->kind)) {
+            read_made_parameters(b);
+        }
+        find_locals(b, s->kind, b.index_of(s->name_token), s->body_token == NONE ? NONE : b.index_of(s->body_token));
     }
     if (uint32_t cls = whole ? class_of_method(symbol) : uint32_t(NONE); cls != NONE) {
         uint32_t name = ix.find_name(cbm_refs_method.parameter);
         b.locals.insert(b.locals.begin(),
                         Local{name, 0, b.view.count, NONE, NONE, 0, 0, LOCAL_PLAIN, 2, method_parameter(cls), true});
     }
+}
+
+void Resolver::load(uint32_t file, const Written &w, Body &b, std::vector<uint32_t> &at) {
+    uint32_t count = ix.files[file].token_count;
+    load(file, w.old == NONE ? 0 : ix.decls[w.old].decl_token, w.old, b); // for the context
+    if (w.old == NONE) {
+        b.context.scope = find_scope(w.scope, file);
+        if (w.self != NONE) {
+            b.context.self.kind = T_CLASS;
+            b.context.self.symbol = w.self;
+        }
+    }
+    last_bracket = {};
+    b.locals.clear();
+    b.known.clear();
+    b.lists.clear();
+    b.operands.clear();
+    b.results.clear();
+    b.formulas.clear();
+    b.whole = w.whole;
+    copy_tokens(w.text, w.first, w.last, b);
+    b.match = match_brackets(b.tokens);
+    b.view.match = b.match.data();
+    if (w.whole) {
+        find_locals(b, w.kind, w.name == NONE ? NONE : b.index_of(w.name), w.body == NONE ? NONE : b.index_of(w.body));
+    }
+    // Some rules look at the tokens around a place in the file: what is the same at the start and
+    // the end gets its place there, the rest that of the first difference.
+    at = b.origin;
+    uint32_t from = w.old == NONE || !w.whole ? 0 : ix.decls[w.old].decl_token, same = 0, tail = 0;
+    uint32_t to = w.old == NONE || !w.whole ? 0 : std::min(ix.decls[w.old].end_token, count);
+    View old = file_view(file);
+    auto equal = [&](uint32_t a, uint32_t b) {
+        return old.is_name(a) ? w.text.is_name(b) && old.name(a) == w.text.name(b) : old.t[a] == w.text.t[b];
+    };
+    while (from + same < to && w.first + same < w.last && equal(from + same, w.first + same)) {
+        same++;
+    }
+    while (from + same + tail < to && w.first + same + tail < w.last && equal(to - 1 - tail, w.last - 1 - tail)) {
+        tail++;
+    }
+    for (uint32_t &origin : b.origin) {
+        origin = origin < w.first + same   ? origin - w.first + from
+                 : origin >= w.last - tail ? to - (w.last - origin)
+                                           : std::min(from + same, count ? count - 1 : 0);
+    }
+}
+
+Use Resolver::resolve_at(Body &b, uint32_t i) {
+    return resolve_with(b, [&] { return resolve_once(b, i); });
+}
+
+Use Resolver::resolve_macro(uint32_t file, uint32_t name) {
+    Use use;
+    use.symbol = name != NONE && shared.is_macro(name) ? macro_definition(name, file) : uint32_t(NONE);
+    use.decided = use.symbol != NONE;
+    use.kind = use.decided ? USE_MACRO : USE_UNKNOWN;
+    use.why = use.decided ? WHY_NONE : WHY_BRANCH;
+    use.likely = use.decided && !knows_macro(use.symbol, file);
+    return use;
+}
+
+std::vector<uint32_t> Resolver::local_places(Body &b, uint32_t i) {
+    std::vector<uint32_t> out;
+    body = &b;
+    uint32_t name = b.view.name(i);
+    const Local *local = find_local(name, i);
+    for (uint32_t k = 0; local && k < b.view.count; k++) {
+        uint16_t before = k ? b.view.t[k - 1] : uint16_t(0);
+        if (b.view.name(k) != name || find_local(name, k) != local ||
+            (k != local->at && (before == '.' || before == TK_ARROW || before == TK_SCOPE)) ||
+            initializes(b.file, b.origin[k], b.symbol)) {
+            continue;
+        }
+        k == local->at ? void(out.insert(out.begin(), k)) : out.push_back(k);
+    }
+    body = nullptr;
+    return out;
+}
+
+bool Resolver::is_local_changed(Body &b, uint32_t i) {
+    body = &b;
+    start_place();
+    bool changed = is_assigned(b.view, i) || is_written_argument(b, i);
+    body = nullptr;
+    return changed;
+}
+
+Type Resolver::local_value(Body &b, uint32_t i) {
+    Type t;
+    resolve_with(b, [&] {
+        Local *local = find_local(b.view.name(i), i);
+        t = local ? local_type(*local) : Type();
+        return Use();
+    });
+    return t;
+}
+
+Type Resolver::symbol_value(uint32_t symbol) {
+    Type t;
+    bool function = is_function_kind(ix.decls[symbol].kind);
+    try_hard([&] { t = function ? result_type(symbol, nullptr) : value_type(symbol, nullptr); });
+    return t;
 }
 
 } // namespace refs

@@ -3,7 +3,12 @@
 
 #include "refs/refs_data.h"
 #include "refs/refs_engine.h"
+#include "refs/refs_place.h"
 #include "refs/refs_source.h"
+
+extern "C" {
+#include "names/name_text.h"
+}
 
 #include <algorithm>
 #include <deque>
@@ -66,6 +71,7 @@ class Question {
     void uses(bool calls_only);
     void callees();
     void overrides(bool up);
+    void derived();
     void chain(int levels, bool down);
     void finish();
 
@@ -175,7 +181,11 @@ void Question::find_targets() {
         first = query->declared_in ? ix.find_file(query->declared_in) : uint32_t(NONE);
         end = first == NONE ? first : first + 1;
     }
-    targets = engine.find(query->name ? query->name : "", {query->kinds, first, end, query->declared_at});
+    if (query->symbol) {
+        targets = engine.targets_of(*query->symbol);
+    } else {
+        targets = engine.find(query->name ? query->name : "", {query->kinds, first, end, query->declared_at});
+    }
     if (engine.classes_without && !targets.empty()) {
         incomplete("another class of this name has no such operator in the sources: a macro may write it");
     }
@@ -362,23 +372,24 @@ void Question::list(const std::vector<Place> &places) {
     }
 }
 
-std::string line_text(const char *line, const char *end) {
-    enum { LONGEST = 400 };
-    const char *stop = static_cast<const char *>(memchr(line, '\n', size_t(end - line)));
-    std::string_view text(line, size_t((stop ? stop : end) - line));
-    size_t first = text.find_first_not_of(" \t\r"), last = text.find_last_not_of(" \t\r");
-    text = first == text.npos ? std::string_view() : text.substr(first, last - first + 1);
-    size_t cut = std::min(text.size(), size_t(LONGEST));
-    while (cut < text.size() && cut && (text[cut] & 0xC0) == 0x80) { // not within a character
-        cut--;
-    }
-    return std::string(text.substr(0, cut));
-}
-
 void Question::read_sources(const std::vector<Place> &places) {
     struct Found {
-        uint32_t column = 0;
+        uint32_t column = 0, units = 0, length = 0, indent = 0;
         std::string text;
+    };
+    auto read_place = [](const SourceText &source, uint32_t token) {
+        const char *at = source.at(token), *line = at, *end = at;
+        while (line > source.begin() && line[-1] != '\n') {
+            line--;
+        }
+        while (end < source.end() && cbm_text_is_word(*end)) {
+            end++;
+        }
+        size_t indent, length;
+        const char *text = cbm_text_trimmed_line(source.begin(), size_t(source.end() - source.begin()),
+                                                 size_t(at - source.begin()), &indent, &length);
+        return Found{uint32_t(at - line) + 1, cbm_text_units(line, size_t(at - line)) + 1,
+                     std::max(cbm_text_units(at, size_t(end - at)), 1u), uint32_t(indent), std::string(text, length)};
     };
     std::map<uint32_t, std::vector<size_t>> by_file;
     for (size_t i = 0; i < places.size(); i++) {
@@ -393,16 +404,15 @@ void Question::read_sources(const std::vector<Place> &places) {
                 continue;
             }
             for (size_t place : files[i].second) {
-                const char *at = source.at(places[place].token), *line = at;
-                while (line > source.begin() && line[-1] != '\n') {
-                    line--;
-                }
-                found[place] = {uint32_t(at - line) + 1, line_text(line, source.end())};
+                found[place] = read_place(source, places[place].token);
             }
         }
     });
     for (size_t i = 0; i < places.size(); i++) {
         memory->hits[i].column = found[i].column;
+        memory->hits[i].column_utf16 = found[i].units;
+        memory->hits[i].length_utf16 = found[i].length;
+        memory->hits[i].indent = found[i].indent;
         memory->hits[i].text = found[i].column ? keep(std::move(found[i].text)) : nullptr;
     }
 }
@@ -441,6 +451,7 @@ void Question::uses(bool calls_only) {
     limits.calls_only = calls_only;
     limits.signs = true;
     limits.writes_only = query->writes && !calls_only;
+    limits.likely_last = query->likely_last;
     Answer answer = engine.uses(targets, limits);
     count(answer);
     for (uint64_t n : answer.by_certainty) {
@@ -550,7 +561,58 @@ void Question::callees() {
     incomplete("destructors, and constructors that run where neither the type nor the member is named, are not listed");
 }
 
+// The classes that name one of the targets in the list of their bases: those are among its uses.
+void Question::derived() {
+    Limits types = limits;
+    types.uses = 1u << CBM_REF_TYPE;
+    types.keep_unresolved = false;
+    Answer answer = engine.uses(targets, types);
+    stopped |= answer.stopped;
+    changed += answer.changed;
+    limited += answer.limited;
+    Resolver &r = engine.resolver();
+    std::vector<Place> places;
+    std::unordered_set<uint32_t> seen;
+    for (const Place &p : answer.places) {
+        if (p.around == NONE || p.target < 0 || !ix.is_class(ix.decls[p.around]) || p.around == p.use.symbol) {
+            continue;
+        }
+        const ni_decl_t &d = ix.decls[p.around];
+        if (p.token <= d.name_token || (d.body_token != NONE && p.token >= d.body_token)) {
+            continue;
+        }
+        bool is_base = false; // not only an argument, as in "TBase<A>"
+        r.try_hard([&] {
+            const std::vector<Type> &all = r.bases(p.around);
+            is_base = std::any_of(all.begin(), all.end(), [&](const Type &t) {
+                return t.kind == T_CLASS && r.same_class(t.symbol, targets[size_t(p.target)].symbols[0]);
+            });
+        });
+        if (is_base && seen.insert(p.around).second) {
+            Place found = {d.file, d.name_token, p.around, p.target, CBM_REF_EXACT, {}};
+            found.use.symbol = p.around;
+            found.use.likely = p.use.likely;
+            places.push_back(found);
+            out->likely += p.use.likely;
+        }
+    }
+    std::stable_sort(places.begin(), places.end(), [](const Place &a, const Place &b) {
+        return a.file != b.file ? a.file < b.file : a.token < b.token;
+    });
+    out->total = out->by_certainty[CBM_REF_EXACT] = places.size();
+    list(places);
+    for (cbm_ref_hit_t &hit : memory->hits) {
+        hit.use = CBM_REF_OVERRIDE;
+    }
+    incomplete("classes that name the base class by an alias are not found");
+}
+
 void Question::overrides(bool up) {
+    if (!up && !targets.empty() && !targets[0].is_function && !targets[0].is_macro && !targets[0].generated &&
+        ix.is_class(ix.decls[targets[0].symbols[0]])) {
+        derived();
+        return;
+    }
     std::vector<Place> places;
     bool complete = true;
     std::vector<uint32_t> unknown; // classes
@@ -721,51 +783,55 @@ struct Call {
     int levels;
 };
 
-bool answer(const Call &c) {
+void answer(const Call &c) {
+    Question q(c.refs, c.query, c.out);
+    switch (c.what) {
+    case USES:
+    case CALLERS:
+        q.uses(c.what == CALLERS);
+        break;
+    case CALLEES:
+        q.callees();
+        break;
+    case OVERRIDERS:
+    case OVERRIDDEN:
+        q.overrides(c.what == OVERRIDDEN);
+        break;
+    case CHAIN_UP:
+    case CHAIN_DOWN:
+        q.chain(c.levels, c.what == CHAIN_DOWN);
+        break;
+    default:
+        break;
+    }
+    q.finish();
+}
+
+bool run_caught(cbm_refs_t *refs, const std::function<void()> &run) {
     try {
-        Question q(c.refs, c.query, c.out);
-        switch (c.what) {
-        case USES:
-        case CALLERS:
-            q.uses(c.what == CALLERS);
-            break;
-        case CALLEES:
-            q.callees();
-            break;
-        case OVERRIDERS:
-        case OVERRIDDEN:
-            q.overrides(c.what == OVERRIDDEN);
-            break;
-        case CHAIN_UP:
-        case CHAIN_DOWN:
-            q.chain(c.levels, c.what == CHAIN_DOWN);
-            break;
-        default:
-            break;
-        }
-        q.finish();
+        run();
         return true;
     } catch (const std::bad_alloc &) {
         return false;
     } catch (...) {
-        c.refs->broken = true;
+        refs->broken = true;
         return false;
     }
 }
 
 // Source text can have any shape: if one breaks the resolver, the program must live on.
-bool answer_guarded(const Call *c) {
+bool run_guarded(cbm_refs_t *refs, const std::function<void()> &run, void **memory) {
     unsigned long code = 0;
     __try {
-        return answer(*c);
+        return run_caught(refs, run);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         code = GetExceptionCode();
     }
     if (code == EXCEPTION_STACK_OVERFLOW) {
         _resetstkoflw();
     }
-    c->refs->broken = true;
-    c->out->memory = nullptr; // it may be damaged: leaked on purpose
+    refs->broken = true;
+    *memory = nullptr; // it may be damaged: leaked on purpose
     return false;
 }
 
@@ -776,7 +842,7 @@ bool ask(cbm_refs_t *refs, const cbm_ref_query_t *query, cbm_ref_result_t *out, 
     }
     Call c = {refs, query, out, what, levels};
     AcquireSRWLockExclusive(&refs->lock);
-    bool done = !refs->broken && answer_guarded(&c);
+    bool done = !refs->broken && run_guarded(refs, [&] { answer(c); }, &out->memory);
     ReleaseSRWLockExclusive(&refs->lock);
     if (!done) {
         cbm_ref_result_free(out);
@@ -832,6 +898,28 @@ bool cbm_refs_overridden(cbm_refs_t *refs, const cbm_ref_query_t *query, cbm_ref
 }
 bool cbm_refs_chain(cbm_refs_t *refs, const cbm_ref_query_t *query, int levels, bool down, cbm_ref_result_t *out) {
     return ask(refs, query, out, down ? CHAIN_DOWN : CHAIN_UP, levels);
+}
+
+bool cbm_refs_meaning(cbm_refs_t *refs, const cbm_ref_place_t *place, cbm_ref_meaning_t *out, const char **why) {
+    *out = cbm_ref_meaning_t();
+    *why = nullptr;
+    if (!refs || !place) {
+        return false;
+    }
+    bool found = false;
+    AcquireSRWLockExclusive(&refs->lock);
+    bool done = !refs->broken &&
+                run_guarded(refs, [&] { found = find_meaning(*refs->engine, *place, *out, why); }, &out->memory);
+    ReleaseSRWLockExclusive(&refs->lock);
+    if (!done || !found) {
+        *out = cbm_ref_meaning_t();
+    }
+    return done && found;
+}
+
+void cbm_ref_meaning_free(cbm_ref_meaning_t *meaning) {
+    free_meaning(meaning->memory);
+    *meaning = cbm_ref_meaning_t();
 }
 
 void cbm_ref_result_free(cbm_ref_result_t *result) {

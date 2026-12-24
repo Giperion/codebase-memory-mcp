@@ -423,3 +423,53 @@ uint8_t cbm_name_match_slow(const cbm_name_pattern_t *p, const char *name, uint3
     }
     return penalty;
 }
+
+static bool stands_at(const cbm_name_pattern_t *p, const char *name, uint32_t at) {
+    for (uint32_t i = 0; i < p->len; i++) {
+        if (cbm_name_lower(name[at + i]) != p->lower[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cbm_name_has_part(const cbm_name_pattern_t *p, cbm_name_anchor_t anchor, const char *name, uint32_t len) {
+    if (p->len > len) {
+        return false;
+    }
+    if (p->wide) {
+        char *folded = malloc(len);
+        cbm_name_pattern_t plain = *p;
+        plain.wide = false;
+        if (folded) {
+            fold_wide(name, len, folded);
+        }
+        bool found = folded && cbm_name_has_part(&plain, anchor, folded, len);
+        free(folded);
+        return found;
+    }
+    uint32_t last = len - p->len;
+    if (anchor.at_start || anchor.at_end) {
+        return (!anchor.at_start || stands_at(p, name, 0)) && (!anchor.at_end || stands_at(p, name, last));
+    }
+    for (uint32_t i = 0; i <= last; i++) {
+        if (stands_at(p, name, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+cbm_name_anchor_t cbm_name_take_anchor(const char **text, size_t *len) {
+    cbm_name_anchor_t anchor = {false, false};
+    if (*len > 1 && (*text)[0] == '.' && (*text)[1] != '.') {
+        anchor.at_start = true;
+        ++*text;
+        --*len;
+    }
+    if (*len > 1 && (*text)[*len - 1] == '.' && (*text)[*len - 2] != '.') {
+        anchor.at_end = true;
+        --*len;
+    }
+    return anchor;
+}

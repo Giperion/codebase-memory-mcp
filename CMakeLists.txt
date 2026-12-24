@@ -48,7 +48,7 @@ add_core(core)
 
 add_executable(codebase-memory-mcp src/main.c)
 target_link_libraries(codebase-memory-mcp PRIVATE mimalloc core)
-target_link_options(codebase-memory-mcp PRIVATE LINKER:/STACK:8388608)
+target_link_options(codebase-memory-mcp PRIVATE LINKER:/STACK:8388608 LINKER:/PDBALTPATH:%_PDB%) # no path of this machine in the exe
 
 # --- tests: "build.bat test" ---------------------------------------------------
 # They need a second copy of our code, compiled with the test hooks.

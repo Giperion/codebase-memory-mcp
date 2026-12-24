@@ -69,6 +69,11 @@ typedef struct {
     bool third_party_last;   /* rank third-party files below everything else of the same quality */
     bool include_forward;    /* also forward declarations of types */
     int limit;
+    /* For the lists of an editor. `filters`: "-slate" leaves out what has it in the name or scope, ".tick" and "tick."
+     * have to stand at the start and at the end. `no_abbreviations`: only names that have the text as it is typed.
+     * `origins`: cbm_origin_t of the files, 0 = all. */
+    bool filters, no_abbreviations;
+    uint32_t origins;
 } cbm_name_query_t;
 
 typedef struct {

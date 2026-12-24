@@ -833,6 +833,55 @@ TEST(exe_async_index_job) {
     PASS();
 }
 
+/* One request of an editor; true if the answer has `expected`. */
+static bool session_ask(mcp_session_t *session, const char *method, const char *params, const char *expected) {
+    char request[CBM_SZ_4K];
+    int id = session->next_id++;
+    snprintf(request, sizeof(request), "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\",\"params\":%s}\n", id,
+             method, params);
+    yyjson_doc *doc = session_send(session, request) ? session_read_answer(session, id) : NULL;
+    char *text = yyjson_write(doc, 0, NULL);
+    bool found = text && strstr(text, expected);
+    free(text);
+    yyjson_doc_free(doc);
+    return found;
+}
+
+/* An editor lets a new project be indexed and asks meanwhile */
+TEST(exe_editor_indexes_in_the_background) {
+    exe_fixture_t fx;
+    ASSERT_TRUE(exe_fixture_open(&fx));
+    ASSERT_TRUE(exe_fixture_grow(&fx, 200));
+    mcp_session_t session;
+    ASSERT_TRUE(session_start(&session, NULL));
+    yyjson_doc_free(session_initialize(&session));
+    char params[CBM_SZ_2K];
+    snprintf(params, sizeof(params), "{\"path\":\"%s/a.sln\"}", fx.project);
+    ASSERT_TRUE(session_ask(&session, "editor/open", params, "\"state\":\"missing\""));
+    ASSERT_TRUE(session_ask(&session, "editor/symbols", "{\"query\":\"chain\"}", "-32001"));
+    ASSERT_TRUE(session_ask(&session, "editor/index", "{}", "-32602"));
+    snprintf(params, sizeof(params), "{\"root\":\"%s\"}", fx.project);
+    for (int round = 0; round < 2; round++) { /* a new one, and again */
+        ASSERT_TRUE(session_ask(&session, "editor/index", round ? "{\"rescan\":true}" : params,
+                                "\"state\":\"indexing\""));
+        if (round) { /* the old index answers until then */
+            ASSERT_TRUE(session_ask(&session, "editor/symbols", "{\"query\":\"chain199\"}", "many/f199.cpp"));
+        }
+        ULONGLONG deadline = GetTickCount64() + EXE_CALL_TIMEOUT_MS;
+        while (!session_ask(&session, "editor/state", "{}", "\"state\":\"ready\"")) {
+            ASSERT_TRUE(GetTickCount64() < deadline);
+            Sleep(20);
+        }
+        ASSERT_TRUE(session_ask(&session, "editor/symbols", "{\"query\":\"chain199\"}", "many/f199.cpp"));
+        ASSERT_FALSE(session_ask(&session, "editor/state", "{}", "problem"));
+    }
+    bool clean = false;
+    ASSERT_EQ(session_end(&session, &clean), 0);
+    ASSERT_TRUE(clean);
+    exe_fixture_close(&fx);
+    PASS();
+}
+
 /* A request that takes long: the client can cancel it and those that wait behind it, a ping is answered meanwhile, and
  * the end of the input ends the work. */
 TEST(exe_cancels_what_nobody_waits_for) {
@@ -992,6 +1041,7 @@ SUITE(exe) {
     RUN_TEST(exe_two_processes_index_one_project);
     RUN_TEST(exe_indexing_leaves_project_unchanged);
     RUN_TEST(exe_async_index_job);
+    RUN_TEST(exe_editor_indexes_in_the_background);
     RUN_TEST(exe_cancels_what_nobody_waits_for);
     RUN_TEST(exe_large_change_after_a_small_one);
     RUN_TEST(exe_config_turns_auto_watch_on);

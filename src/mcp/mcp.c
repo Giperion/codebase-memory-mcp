@@ -34,6 +34,7 @@ enum {
 #define SLEN(s) (sizeof(s) - 1)
 #include "mcp/mcp.h"
 #include "mcp/mcp_internal.h"
+#include "mcp/editor.h"
 #include "mcp/mcp_code.h"
 #include "mcp/mcp_same_name.h"
 #include "mcp/mcp_names.h"
@@ -1272,6 +1273,7 @@ typedef struct {
     char *root_path;
     char *args_json;
     bool automatic; /* nobody asked for it: makes room for a job that somebody wants */
+    uint64_t started_ms;
     char started_at[CBM_SZ_32];
     char finished_at[CBM_SZ_32];
     char error[CBM_SZ_512];
@@ -1303,6 +1305,7 @@ struct cbm_mcp_server {
     index_job_t index_job;
     cbm_name_cache_t *names;    /* the index of C and C++ that was asked last */
     cbm_refs_choices_t choices; /* of find_references */
+    cbm_editor_t *editor;       /* NULL until an editor asks */
     bool leave_memory;          /* see cbm_mcp_server_leave_memory() */
     cbm_index_updates_t
         *updates; /* keeps it as new as the files; NULL: config auto_update is off */
@@ -1406,6 +1409,7 @@ void cbm_mcp_server_free(cbm_mcp_server_t *srv) {
         cbm_name_cache_free(srv->names);
     }
     cbm_refs_choices_free(&srv->choices);
+    cbm_editor_free(srv->editor);
     free(srv->current_project);
     free(srv->active_request_id_str);
     cbm_mutex_destroy(&srv->request_scope_mutex);
@@ -9110,6 +9114,7 @@ static bool index_job_launch(cbm_mcp_server_t *srv, const char *project, const c
     job->args_json = heap_strdup(args_json);
     job->watcher = srv->watcher;
     index_job_utc_now(job->started_at);
+    job->started_ms = GetTickCount64();
     atomic_store_explicit(&job->state, INDEX_JOB_RUNNING, memory_order_release);
     if (!job->project || !job->root_path || !job->args_json ||
         cbm_thread_create(&job->thread, 0, index_job_thread, job) != 0) {
@@ -12037,6 +12042,53 @@ static void warm_up(cbm_mcp_server_t *srv) {
     free(project);
 }
 
+/* ── Methods for editors: mcp/editor.h ───────────────────────── */
+
+static char *editor_index(void *server, const char *args) {
+    return handle_index_repository(server, args);
+}
+
+static cbm_editor_job_t editor_job(void *server, const char *project, uint64_t *since_ms,
+                                   const char **error) {
+    const cbm_mcp_server_t *srv = server;
+    const index_job_t *job = &srv->index_job;
+    int state = atomic_load_explicit(&job->state, memory_order_acquire);
+    if (state == INDEX_JOB_NONE || job->automatic || !job->project ||
+        strcmp(job->project, project) != 0) {
+        return CBM_EDITOR_JOB_NONE;
+    }
+    *since_ms = GetTickCount64() - job->started_ms;
+    *error = job->error;
+    return state == INDEX_JOB_RUNNING     ? CBM_EDITOR_JOB_RUNNING
+           : state == INDEX_JOB_SUCCEEDED ? CBM_EDITOR_JOB_DONE
+                                          : CBM_EDITOR_JOB_FAILED;
+}
+
+/* The result, or NULL and *error_json; both NULL if there is no such method. */
+static char *handle_editor(cbm_mcp_server_t *srv, const cbm_jsonrpc_request_t *req,
+                           char **error_json) {
+    srv->editor = srv->editor ? srv->editor : cbm_editor_new();
+    cbm_editor_host_t host = {.names = srv->names,
+                              .updates = srv->updates,
+                              .cancelled = &srv->pipeline_cancel_requested,
+                              .server = srv,
+                              .index = editor_index,
+                              .job = editor_job};
+    cbm_editor_error_t error;
+    char *result = cbm_editor_answer(srv->editor, &host, req->method, req->params_raw, &error);
+    if (error.code) {
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_obj_add_int(doc, root, "code", error.code);
+        yyjson_mut_obj_add_strcpy(doc, root, "message", error.message ? error.message : "");
+        *error_json = yy_doc_to_str(doc);
+        yyjson_mut_doc_free(doc);
+        free(error.message);
+    }
+    return result;
+}
+
 /* ── Server request handler ───────────────────────────────────── */
 
 static long long mcp_elapsed_us(struct timespec start, struct timespec end) {
@@ -12112,7 +12164,14 @@ char *cbm_mcp_server_handle(cbm_mcp_server_t *srv, const char *line) {
     bool request_timed_out = false;
     mcp_error_reason_t request_error = {0};
 
-    if (strcmp(req.method, "initialize") == 0) {
+    char *editor_error = NULL;
+    if (strncmp(req.method, "editor/", strlen("editor/")) == 0) {
+        result_json = handle_editor(srv, &req, &editor_error);
+    }
+
+    if (result_json) {
+        /* answered */
+    } else if (strcmp(req.method, "initialize") == 0) {
         result_json = cbm_mcp_initialize_response(req.params_raw);
         detect_session(srv);
         if (srv->background_tasks) {
@@ -12161,10 +12220,11 @@ char *cbm_mcp_server_handle(cbm_mcp_server_t *srv, const char *line) {
         char err_obj[160];
         snprintf(err_obj, sizeof(err_obj), "{\"code\":%d,\"message\":\"Method not found\"}",
                  JSONRPC_METHOD_NOT_FOUND);
+        const char *err_text = editor_error ? editor_error : err_obj;
         cbm_jsonrpc_response_t err_resp = {
             .id = req.id,
             .id_str = req.id_str,
-            .error_json = err_obj,
+            .error_json = err_text,
         };
         struct timespec t1;
         cbm_clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -12178,10 +12238,11 @@ char *cbm_mcp_server_handle(cbm_mcp_server_t *srv, const char *line) {
         long long duration_us = mcp_elapsed_us(req_t0, serialize_t1);
         /* server/discover is the modern connect probe. -32601 stays so the
          * client falls back to initialize; that miss is not an error (#2433). */
-        mcp_error_reason_t reason = mcp_error_reason(err_obj, NULL);
+        mcp_error_reason_t reason = mcp_error_reason(err_text, NULL);
         cbm_log_mcp_request(req.method, NULL, strcmp(req.method, "server/discover") != 0,
                             duration_us, handler_us, serialization_us, false, false, reason.code,
                             reason.message);
+        free(editor_error);
         cbm_mcp_server_request_scope_end(srv);
         cbm_jsonrpc_request_free(&req);
         return err;

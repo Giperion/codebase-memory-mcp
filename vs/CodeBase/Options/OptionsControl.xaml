@@ -1,0 +1,57 @@
+<UserControl x:Class="CodeBase.OptionsControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel>
+            <GroupBox Header="Для всех решений" Padding="6">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" /><ColumnDefinition /><ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition />
+                    </Grid.RowDefinitions>
+                    <Label Grid.Row="0" Content="_Сервер:" Target="{Binding ElementName=Server}" />
+                    <TextBox Grid.Row="0" Grid.Column="1" x:Name="Server" VerticalContentAlignment="Center" />
+                    <Button Grid.Row="0" Grid.Column="2" Content="..." Width="28" Margin="4,2,0,2" Click="ChooseServer" AutomationProperties.Name="Выбрать сервер" />
+                    <TextBlock Grid.Row="1" Grid.Column="1" x:Name="ServerHint" Opacity="0.7" TextWrapping="Wrap" Margin="2,2,0,8" />
+                    <Label Grid.Row="2" Content="Папка _индекса:" Target="{Binding ElementName=Cache}" />
+                    <TextBox Grid.Row="2" Grid.Column="1" x:Name="Cache" VerticalContentAlignment="Center" />
+                    <Button Grid.Row="2" Grid.Column="2" Content="..." Width="28" Margin="4,2,0,2" Click="ChooseCache" AutomationProperties.Name="Выбрать папку индекса" />
+                    <TextBlock Grid.Row="3" Grid.Column="1" x:Name="CacheHint" Opacity="0.7" TextWrapping="Wrap" Margin="2,2,0,0" />
+                </Grid>
+            </GroupBox>
+            <GroupBox x:Name="SolutionBox" Header="Для открытого решения" Padding="6" Margin="0,10,0,0">
+                <StackPanel>
+                    <TextBlock x:Name="SolutionPath" TextTrimming="CharacterEllipsis" Margin="2,0,0,6" />
+                    <Grid>    
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" /><ColumnDefinition /><ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition />
+                        </Grid.RowDefinitions>
+                        <Label Grid.Row="0" Content="_Корень:" Target="{Binding ElementName=Root}" />
+                        <TextBox Grid.Row="0" Grid.Column="1" x:Name="Root" VerticalContentAlignment="Center" />
+                        <Button Grid.Row="0" Grid.Column="2" Content="..." Width="28" Margin="4,2,0,2" Click="ChooseRoot" AutomationProperties.Name="Выбрать корень" />
+                        <TextBlock Grid.Row="1" Grid.Column="1" x:Name="RootHint" Opacity="0.7" TextWrapping="Wrap" Margin="2,2,0,8" />
+                        <Label Grid.Row="2" Content="_Файл .uproject:" Target="{Binding ElementName=Uproject}" />
+                        <TextBox Grid.Row="2" Grid.Column="1" x:Name="Uproject" VerticalContentAlignment="Center" />
+                        <Button Grid.Row="2" Grid.Column="2" Content="..." Width="28" Margin="4,2,0,2" Click="ChooseUproject" AutomationProperties.Name="Выбрать файл .uproject" />
+                        <TextBlock Grid.Row="3" Grid.Column="1" Opacity="0.7" TextWrapping="Wrap" Margin="2,2,0,8"
+                                   Text="Пусто: проект этого решения. auto: единственный в дереве. none: без проекта, со всеми плагинами." />
+                        <Label Grid.Row="4" Content="С_торонний код:" Target="{Binding ElementName=ThirdParty}" />
+                        <ComboBox Grid.Row="4" Grid.Column="1" x:Name="ThirdParty">
+                            <ComboBoxItem Content="как при прошлом индексировании, вначале только нужный проекту" Tag="" />
+                            <ComboBoxItem Content="только нужный проекту" Tag="used" />
+                            <ComboBoxItem Content="весь" Tag="all" />
+                            <ComboBoxItem Content="никакого" Tag="none" />
+                        </ComboBox>
+                        <TextBlock Grid.Row="5" Grid.Column="1" Opacity="0.7" TextWrapping="Wrap" Margin="2,2,0,0"
+                                   Text="После изменения проекта или стороннего кода индекс строится заново." />
+                    </Grid>
+                </StackPanel>
+            </GroupBox>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

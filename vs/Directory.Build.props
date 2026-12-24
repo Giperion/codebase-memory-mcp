@@ -1,0 +1,15 @@
+<Project>
+  <!-- All output goes to build\vs of the repository. -->
+  <PropertyGroup>
+    <CbmBuildDir>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\build\vs\'))</CbmBuildDir>
+    <CbmBuildDir Condition="'$(CbmOut)' != ''">$(CbmOut)\</CbmBuildDir>
+    <!-- By folder: the build of XAML makes a temporary project with another name. -->
+    <CbmProjectDir>$([System.IO.Path]::GetFileName($(MSBuildProjectDirectory)))</CbmProjectDir>
+    <BaseIntermediateOutputPath>$(CbmBuildDir)obj\$(CbmProjectDir)\</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath>$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
+    <OutputPath>$(CbmBuildDir)bin\$(CbmProjectDir)\</OutputPath>
+    <LangVersion>latest</LangVersion>
+    <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+</Project>

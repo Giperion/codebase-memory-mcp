@@ -8,6 +8,7 @@
 #define CBM_REFS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -37,6 +38,12 @@ typedef enum {
     CBM_REF_USE_COUNT
 } cbm_ref_use_t;
 
+/* A symbol by its numbers in the index: only for the same cbm_refs_t. */
+typedef struct {
+    uint32_t symbol, owner; /* `owner`: the class through which it was named; UINT32_MAX = none */
+    uint32_t made;          /* name of a member that a macro or the header tool makes, else UINT32_MAX */
+} cbm_ref_id_t;
+
 typedef struct {
     const char *name;        /* "AActor::Tick", "MoveTemp", "bReplicates", "UE_LOG" */
     uint32_t kinds;          /* of the symbol asked for: bit mask 1u << cbm_sym_kind_t, 0 = all */
@@ -57,6 +64,9 @@ typedef struct {
     /* Only this one of the symbols that the same name, kinds and declared_in stand for: its number in `targets`,
      * from 1. 0 = all. The answer then has this one target, and places that mean the others count as `other`. */
     int only_target;
+    /* Instead of `name`, `kinds`, `declared_in` and `declared_at`: this very symbol, from cbm_refs_meaning(). */
+    const cbm_ref_id_t *symbol;
+    bool likely_last;    /* hits are ordered by certainty, then the likely ones last, then by path and line */
     int memory_limit_mb; /* that this question may take; then it stops as if the time were up. 0 = 2048, below 0 = none
                           */
 } cbm_ref_query_t;
@@ -98,16 +108,18 @@ typedef struct {
 typedef struct {
     const char *path;
     uint32_t line;
-    uint32_t column;                /* in bytes, from 1; 0 = not asked for, or the file has changed since */
-    const char *text;               /* the line of the source, without blanks around it; NULL as for `column` */
-    const cbm_ref_symbol_t *around; /* the function, macro, type ... the place stands in; NULL at file level */
-    const cbm_ref_symbol_t *to;     /* the declaration that is meant; NULL if it is unresolved. If a macro or the header
-                                     * tool declares it, the place is that of its type */
-    const char *reason;             /* why it is unresolved, else NULL */
-    int target;                     /* index in `targets`; -1 if unresolved, and for what a function calls */
-    uint8_t use;                    /* cbm_ref_use_t */
-    uint8_t certainty;              /* cbm_ref_certainty_t */
-    bool called;                    /* arguments follow */
+    uint32_t column;                     /* in bytes, from 1; 0 = not asked for, or the file has changed since */
+    const char *text;                    /* the line of the source, without blanks around it; NULL as for `column` */
+    uint32_t column_utf16, length_utf16; /* the same in UTF-16 units, and how long the name is there */
+    uint32_t indent;                     /* so many blanks stood in front of `text` */
+    const cbm_ref_symbol_t *around;      /* the function, macro, type ... the place stands in; NULL at file level */
+    const cbm_ref_symbol_t *to; /* the declaration that is meant; NULL if it is unresolved. If a macro or the header
+                                 * tool declares it, the place is that of its type */
+    const char *reason;         /* why it is unresolved, else NULL */
+    int target;                 /* index in `targets`; -1 if unresolved, and for what a function calls */
+    uint8_t use;                /* cbm_ref_use_t */
+    uint8_t certainty;          /* cbm_ref_certainty_t */
+    bool called;                /* arguments follow */
     /* A value: "x = 1", "x += 1", "x++", "x[0] = 1", "x(1)" in a constructor, or "MACRO(x)" if the macro does that.
      * Also "1" in "T{1}": then the place is that of the value, and no name stands there. */
     bool written;
@@ -170,6 +182,7 @@ bool cbm_refs_callees(cbm_refs_t *refs, const cbm_ref_query_t *query, cbm_ref_re
 /* Functions of derived classes that override the target: the place and `to` are their declarations, `around` is their
  * class. */
 bool cbm_refs_overriders(cbm_refs_t *refs, const cbm_ref_query_t *query, cbm_ref_result_t *out);
+/* Of a class: the classes that have it as a direct base; the place, `to` and `around` are theirs. */
 /* Functions of base classes that the target overrides, the nearest class first. */
 bool cbm_refs_overridden(cbm_refs_t *refs, const cbm_ref_query_t *query, cbm_ref_result_t *out);
 /* Callers of callers, `levels` deep: one hit per function, `around` is the calling function and the place its first
@@ -179,6 +192,67 @@ bool cbm_refs_overridden(cbm_refs_t *refs, const cbm_ref_query_t *query, cbm_ref
  * target itself, up: `incomplete_reason` says so where it matters. A function that is only named, as for a delegate,
  * counts as called. Unresolved calls are counted in `by_certainty`, but they are no hits. */
 bool cbm_refs_chain(cbm_refs_t *refs, const cbm_ref_query_t *query, int levels, bool down, cbm_ref_result_t *out);
+
+/* ---- what a name in a file means ---- */
+
+typedef struct {
+    const char *path; /* of a file in the index, relative to the root or absolute */
+    const char *text; /* UTF-8: what the file has now in an editor; NULL: read the file */
+    size_t len;
+    uint32_t line, column; /* in UTF-16 units, from 1: of any character of the name, or behind it. 0 = by `name` */
+    const char *name;      /* its first place on the line, one that declares it before others */
+    bool types;            /* also `types` and `bases` of the meaning */
+} cbm_ref_place_t;
+
+typedef enum {
+    CBM_MEANS_NOTHING = 0, /* no name stands there */
+    CBM_MEANS_SYMBOL,
+    CBM_MEANS_LOCAL, /* a parameter or a variable of a function */
+    CBM_MEANS_FILE,  /* an #include */
+    CBM_MEANS_UNKNOWN
+} cbm_ref_means_t;
+
+/* A place in the text that was asked about, in UTF-16 units. */
+typedef struct {
+    uint32_t line, column, length;
+    const char *text; /* the line without blanks around it */
+    uint32_t indent;
+    bool written; /* the local variable changes here, or gets its first value */
+} cbm_ref_spot_t;
+
+typedef struct {
+    cbm_ref_symbol_t symbol; /* `line` is that of the text that was asked about, if it is in the same file */
+    bool defines;            /* else it only declares it */
+    bool here;               /* the place that was asked for */
+    int rank; /* less is better: 0 for code that this file can mean, more for other platforms and tools */
+} cbm_ref_declaration_t;
+
+typedef struct {
+    cbm_ref_means_t means;
+    const char *word; /* "" if there is none */
+    cbm_ref_spot_t spot;
+    bool likely;     /* of several the best one */
+    const char *why; /* it is unknown; else NULL */
+    /* CBM_MEANS_SYMBOL */
+    cbm_ref_id_t id;
+    const cbm_ref_symbol_t *symbol, *constructor; /* the second one if an object of the class `symbol` is made here */
+    const cbm_ref_declaration_t *declarations; /* definitions first, the best first; not `class A;` if there is more */
+    int declaration_count;
+    /* CBM_MEANS_LOCAL: where it stands in its function; the first one declares it */
+    const cbm_ref_spot_t *spots;
+    int spot_count;
+    /* If asked for. The class or enumeration that a value has, or that a function returns, then those of its template
+     * arguments; empty for int and the like. And the direct base classes of a class. */
+    const cbm_ref_symbol_t *types, *bases;
+    int type_count, base_count;
+    const char *file; /* CBM_MEANS_FILE: NULL if it is not in the index */
+    void *memory;
+} cbm_ref_meaning_t;
+
+/* In a function that differs from the index the name is worked out from the text that is there now. False: as above, or
+ * the file cannot be read or is not in the index; then *why says so, else it is NULL. */
+bool cbm_refs_meaning(cbm_refs_t *refs, const cbm_ref_place_t *place, cbm_ref_meaning_t *out, const char **why);
+void cbm_ref_meaning_free(cbm_ref_meaning_t *meaning);
 
 void cbm_ref_result_free(cbm_ref_result_t *result);
 const char *cbm_ref_use_name(cbm_ref_use_t use); /* "call", "construct", "named", ... */

@@ -1088,10 +1088,10 @@ TEST(folder_watch_tells_what_changed) {
     ASSERT_EQ(cbm_folder_watch_poll(w), 0);
     put(&fx, "a/two.cs", "class A {}");
     put(&fx, "a/three.rs", "fn a() {}");
-    ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_GRAPH);
+    ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_GRAPH | CBM_CHANGED_FILES);
     put(&fx, "a/note.txt", "text");
     put(&fx, "a/one.obj", "binary");
-    ASSERT_EQ(cbm_folder_watch_poll(w), 0);
+    ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_FILES);
     put(&fx, "Game.uproject", "{}");
     ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_ALL);
     put(&fx, "a/Game.Build.cs", "class G {}");
@@ -1099,7 +1099,7 @@ TEST(folder_watch_tells_what_changed) {
     put(&fx, "new/note.txt", ""); /* the new folder may have come with sources */
     ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_ALL);
     put(&fx, "a/shader.usf", "void Main() {}");
-    ASSERT_EQ(cbm_folder_watch_poll(w), 0);
+    ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_FILES);
     put(&fx, ".codebase-memory.json", "{\"extra_extensions\":{\".usf\":\"c++\"}}");
     ASSERT_EQ(cbm_folder_watch_poll(w), CBM_CHANGED_ALL);
     put(&fx, "a/shader.usf", "void Main2() {}");

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable">
+  <Extern href="stdidcmd.h" />
+  <Extern href="vsshlids.h" />
+  <Commands package="guidPackage">
+    <Groups>
+      <Group guid="guidCommands" id="Group" priority="0x0900"><Parent guid="guidSHLMainMenu" id="IDM_VS_MENU_TOOLS" /></Group>
+    </Groups>
+    <Buttons>
+      <Button guid="guidCommands" id="One" priority="1" type="Button">
+        <Parent guid="guidCommands" id="Group" />
+        <Strings><ButtonText>StandIn one</ButtonText><CanonicalName>.StandIn.One</CanonicalName><LocCanonicalName>.StandIn.One</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="Two" priority="2" type="Button">
+        <Parent guid="guidCommands" id="Group" />
+        <Strings><ButtonText>StandIn two</ButtonText><CanonicalName>.StandIn.Two</CanonicalName><LocCanonicalName>.StandIn.Two</LocCanonicalName></Strings>
+      </Button>
+    </Buttons>
+  </Commands>
+  <KeyBindings>
+    <KeyBinding guid="guidCommands" id="One" editor="guidVSStd97" key1="S" mod1="Shift Alt" />
+    <KeyBinding guid="guidCommands" id="One" editor="GUID_TextEditorFactory" key1="S" mod1="Shift Alt" />
+    <KeyBinding guid="guidCommands" id="Two" editor="GUID_TextEditorFactory" key1="G" mod1="Alt" />
+  </KeyBindings>
+  <Symbols>
+    <GuidSymbol name="guidPackage" value="{44630d46-96b5-488c-8df9-26e21db8c1a3}" />
+    <GuidSymbol name="guidCommands" value="{44630d46-96b5-488c-8df9-26e21db8c1ff}">
+      <IDSymbol name="Group" value="0x1000" />
+      <IDSymbol name="One" value="0x0100" />
+      <IDSymbol name="Two" value="0x0101" />
+    </GuidSymbol>
+  </Symbols>
+</CommandTable>

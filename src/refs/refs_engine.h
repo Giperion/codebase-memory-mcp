@@ -61,6 +61,7 @@ struct Limits {
     bool calls_only = false;                  // arguments must follow
     bool signs = false;                       // also calls that are written as an operator
     bool writes_only = false;                 // of values only the places that write them
+    bool likely_last = false;                 // see cbm_ref_query_t
     uint32_t first_file = 0, end_file = NONE; // only places in these
     bool keep_unresolved = true;
     int64_t stop_at = 0; // see now(), 0 = never
@@ -157,6 +158,10 @@ class Engine {
     bool overridden(const Target &t, std::vector<std::pair<uint32_t, uint32_t>> &out);
     // A number that all declarations of the same symbol share.
     uint32_t same_symbol(uint32_t symbol);
+    // What cbm_refs_meaning() has found.
+    std::vector<Target> targets_of(const cbm_ref_id_t &id);
+    // The same symbol, of functions the same overload; no forward declarations if there is a definition.
+    std::vector<uint32_t> declarations_of(uint32_t symbol);
     // The target that a symbol belongs to.
     Target target_of(uint32_t symbol);
     // The same without what only shares its name: static functions of other files, overloads in headers that the file

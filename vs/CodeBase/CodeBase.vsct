@@ -1,0 +1,185 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <Extern href="stdidcmd.h" />
+  <Extern href="vsshlids.h" />
+  <Include href="KnownImageIds.vsct" />
+
+  <Commands package="guidPackage">
+    <Menus>
+      <Menu guid="guidCommands" id="MainMenu" priority="0x0100" type="Menu">
+        <Parent guid="guidSHLMainMenu" id="IDG_VS_MM_TOOLSADDINS" />
+        <CommandFlag>DefaultInvisible</CommandFlag>
+        <CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>CodeBase</ButtonText><LocCanonicalName>CodeBase</LocCanonicalName></Strings>
+      </Menu>
+    </Menus>
+    <Groups>
+      <Group guid="guidCommands" id="SearchGroup" priority="0x0100"><Parent guid="guidCommands" id="MainMenu" /></Group>
+      <Group guid="guidCommands" id="GotoGroup" priority="0x0200"><Parent guid="guidCommands" id="MainMenu" /></Group>
+      <Group guid="guidCommands" id="PlaceGroup" priority="0x0300"><Parent guid="guidCommands" id="MainMenu" /></Group>
+      <Group guid="guidCommands" id="AnswerGroup" priority="0x0380"><Parent guid="guidCommands" id="MainMenu" /></Group>
+      <Group guid="guidCommands" id="IndexGroup" priority="0x0400"><Parent guid="guidCommands" id="MainMenu" /></Group>
+    </Groups>
+
+    <!-- No command is there until the package has found that nothing speaks against it: see VisibilityConstraints and
+         OtherAssistant.cs. -->
+    <Buttons>
+      <Button guid="guidCommands" id="FindSymbolDialog" priority="0x0100" type="Button">
+        <Parent guid="guidCommands" id="SearchGroup" />
+        <Icon guid="ImageCatalogGuid" id="FindSymbol" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Найти символ в решении...</ButtonText><CanonicalName>.CodeBase.FindSymbolDialog</CanonicalName><LocCanonicalName>.CodeBase.FindSymbolDialog</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="OpenFileInSolutionDialog" priority="0x0200" type="Button">
+        <Parent guid="guidCommands" id="SearchGroup" />
+        <Icon guid="ImageCatalogGuid" id="OpenDocumentFromCollection" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Открыть файл в решении...</ButtonText><CanonicalName>.CodeBase.OpenFileInSolutionDialog</CanonicalName><LocCanonicalName>.CodeBase.OpenFileInSolutionDialog</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="FindReferences" priority="0x0300" type="Button">
+        <Parent guid="guidCommands" id="SearchGroup" />
+        <Icon guid="ImageCatalogGuid" id="ReferencedElement" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Найти ссылки</ButtonText><CanonicalName>.CodeBase.FindReferences</CanonicalName><LocCanonicalName>.CodeBase.FindReferences</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="ListMethodsInCurrentFile" priority="0x0400" type="Button">
+        <Parent guid="guidCommands" id="SearchGroup" />
+        <Icon guid="ImageCatalogGuid" id="Method" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Методы текущего файла...</ButtonText><CanonicalName>.CodeBase.ListMethodsInCurrentFile</CanonicalName><LocCanonicalName>.CodeBase.ListMethodsInCurrentFile</LocCanonicalName></Strings>
+      </Button>
+
+      <Button guid="guidCommands" id="GotoImplementation" priority="0x0100" type="Button">
+        <Parent guid="guidCommands" id="GotoGroup" />
+        <Icon guid="ImageCatalogGuid" id="GoToDefinition" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Перейти к определению</ButtonText><CanonicalName>.CodeBase.GotoImplementation</CanonicalName><LocCanonicalName>.CodeBase.GotoImplementation</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="GotoRelated" priority="0x0200" type="Button">
+        <Parent guid="guidCommands" id="GotoGroup" />
+        <Icon guid="ImageCatalogGuid" id="GoToReference" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Перейти к связанному...</ButtonText><CanonicalName>.CodeBase.GotoRelated</CanonicalName><LocCanonicalName>.CodeBase.GotoRelated</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="OpenCorrespondingFile" priority="0x0300" type="Button">
+        <Parent guid="guidCommands" id="GotoGroup" />
+        <Icon guid="ImageCatalogGuid" id="SwitchSourceOrTarget" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Открыть парный файл (.h/.cpp)</ButtonText><CanonicalName>.CodeBase.OpenCorrespondingFile</CanonicalName><LocCanonicalName>.CodeBase.OpenCorrespondingFile</LocCanonicalName></Strings>
+      </Button>
+
+      <Button guid="guidCommands" id="NavigateBack" priority="0x0100" type="Button">
+        <Parent guid="guidCommands" id="PlaceGroup" />
+        <Icon guid="ImageCatalogGuid" id="Backwards" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Назад по переходам</ButtonText><CanonicalName>.CodeBase.NavigateBack</CanonicalName><LocCanonicalName>.CodeBase.NavigateBack</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="NavigateForward" priority="0x0200" type="Button">
+        <Parent guid="guidCommands" id="PlaceGroup" />
+        <Icon guid="ImageCatalogGuid" id="Forwards" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Вперёд по переходам</ButtonText><CanonicalName>.CodeBase.NavigateForward</CanonicalName><LocCanonicalName>.CodeBase.NavigateForward</LocCanonicalName></Strings>
+      </Button>
+
+      <Button guid="guidCommands" id="ShowReferences" priority="0x0100" type="Button">
+        <Parent guid="guidCommands" id="AnswerGroup" />
+        <Icon guid="ImageCatalogGuid" id="ReferencedElement" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Окно ссылок</ButtonText><CanonicalName>.CodeBase.ShowReferences</CanonicalName><LocCanonicalName>.CodeBase.ShowReferences</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="CopyAnswer" priority="0x0200" type="Button">
+        <Parent guid="guidCommands" id="AnswerGroup" />
+        <Icon guid="ImageCatalogGuid" id="Copy" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Копировать последний вопрос и ответ сервера</ButtonText><CanonicalName>.CodeBase.CopyAnswer</CanonicalName><LocCanonicalName>.CodeBase.CopyAnswer</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="ReportAnswer" priority="0x0300" type="Button">
+        <Parent guid="guidCommands" id="AnswerGroup" />
+        <Icon guid="ImageCatalogGuid" id="Bug" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Сообщить об ошибке ответа</ButtonText><CanonicalName>.CodeBase.ReportAnswer</CanonicalName><LocCanonicalName>.CodeBase.ReportAnswer</LocCanonicalName></Strings>
+      </Button>
+
+      <Button guid="guidCommands" id="RebuildIndex" priority="0x0100" type="Button">
+        <Parent guid="guidCommands" id="IndexGroup" />
+        <Icon guid="ImageCatalogGuid" id="Refresh" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Построить индекс заново</ButtonText><CanonicalName>.CodeBase.RebuildIndex</CanonicalName><LocCanonicalName>.CodeBase.RebuildIndex</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="ShowLog" priority="0x0200" type="Button">
+        <Parent guid="guidCommands" id="IndexGroup" />
+        <Icon guid="ImageCatalogGuid" id="Output" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Показать журнал</ButtonText><CanonicalName>.CodeBase.ShowLog</CanonicalName><LocCanonicalName>.CodeBase.ShowLog</LocCanonicalName></Strings>
+      </Button>
+      <Button guid="guidCommands" id="ShowOptions" priority="0x0300" type="Button">
+        <Parent guid="guidCommands" id="IndexGroup" />
+        <Icon guid="ImageCatalogGuid" id="Settings" />
+        <CommandFlag>IconIsMoniker</CommandFlag><CommandFlag>DefaultInvisible</CommandFlag><CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings><ButtonText>Параметры...</ButtonText><CanonicalName>.CodeBase.ShowOptions</CanonicalName><LocCanonicalName>.CodeBase.ShowOptions</LocCanonicalName></Strings>
+      </Button>
+    </Buttons>
+  </Commands>
+
+  <VisibilityConstraints>
+    <VisibilityItem guid="guidCommands" id="MainMenu" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="FindSymbolDialog" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="OpenFileInSolutionDialog" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="FindReferences" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="ListMethodsInCurrentFile" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="GotoImplementation" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="GotoRelated" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="OpenCorrespondingFile" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="NavigateBack" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="NavigateForward" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="ShowReferences" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="CopyAnswer" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="ReportAnswer" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="RebuildIndex" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="ShowLog" context="guidActive" />
+    <VisibilityItem guid="guidCommands" id="ShowOptions" context="guidActive" />
+  </VisibilityConstraints>
+
+  <!-- Where each key comes from: vs/README.md. Why they have scopes of their own: Keys.cs. -->
+  <KeyBindings>
+    <KeyBinding guid="guidCommands" id="FindSymbolDialog" editor="guidGlobalKeys" key1="S" mod1="Shift Alt" />
+    <KeyBinding guid="guidCommands" id="FindSymbolDialog" editor="guidEditorKeys" key1="A" mod1="Shift Alt" />
+    <KeyBinding guid="guidCommands" id="OpenFileInSolutionDialog" editor="guidGlobalKeys" key1="O" mod1="Shift Alt" />
+    <KeyBinding guid="guidCommands" id="FindReferences" editor="guidEditorKeys" key1="F" mod1="Shift Alt" />
+    <KeyBinding guid="guidCommands" id="GotoImplementation" editor="guidEditorKeys" key1="G" mod1="Alt" />
+    <KeyBinding guid="guidCommands" id="GotoRelated" editor="guidEditorKeys" key1="G" mod1="Shift Alt" />
+    <KeyBinding guid="guidCommands" id="ListMethodsInCurrentFile" editor="guidEditorKeys" key1="M" mod1="Alt" />
+    <KeyBinding guid="guidCommands" id="OpenCorrespondingFile" editor="guidEditorKeys" key1="O" mod1="Alt" />
+    <KeyBinding guid="guidCommands" id="NavigateBack" editor="guidEditorKeys" key1="VK_LEFT" mod1="Alt" />
+  </KeyBindings>
+
+  <Symbols>
+    <GuidSymbol name="guidPackage" value="{f6a1c0de-5b1e-4c7a-9d39-2c1f5a3e7b01}" />
+    <GuidSymbol name="guidGlobalKeys" value="{f6a1c0de-5b1e-4c7a-9d39-2c1f5a3e7b06}" />
+    <GuidSymbol name="guidEditorKeys" value="{f6a1c0de-5b1e-4c7a-9d39-2c1f5a3e7b07}" />
+    <GuidSymbol name="guidActive" value="{f6a1c0de-5b1e-4c7a-9d39-2c1f5a3e7b02}" />
+    <GuidSymbol name="guidCommands" value="{f6a1c0de-5b1e-4c7a-9d39-2c1f5a3e7b03}">
+      <IDSymbol name="MainMenu" value="0x1000" />
+      <IDSymbol name="SearchGroup" value="0x1100" />
+      <IDSymbol name="GotoGroup" value="0x1101" />
+      <IDSymbol name="PlaceGroup" value="0x1102" />
+      <IDSymbol name="IndexGroup" value="0x1103" />
+      <IDSymbol name="FindSymbolDialog" value="0x0100" />
+      <IDSymbol name="OpenFileInSolutionDialog" value="0x0101" />
+      <IDSymbol name="FindReferences" value="0x0102" />
+      <IDSymbol name="ListMethodsInCurrentFile" value="0x0103" />
+      <IDSymbol name="GotoImplementation" value="0x0104" />
+      <IDSymbol name="GotoRelated" value="0x0105" />
+      <IDSymbol name="OpenCorrespondingFile" value="0x0106" />
+      <IDSymbol name="NavigateBack" value="0x0107" />
+      <IDSymbol name="NavigateForward" value="0x0108" />
+      <IDSymbol name="RebuildIndex" value="0x0109" />
+      <IDSymbol name="ShowLog" value="0x010a" />
+      <IDSymbol name="ShowOptions" value="0x010b" />
+      <IDSymbol name="AnswerGroup" value="0x1120" />
+      <IDSymbol name="ShowReferences" value="0x0120" />
+      <IDSymbol name="CopyAnswer" value="0x0121" />
+      <IDSymbol name="ReportAnswer" value="0x0122" />
+    </GuidSymbol>
+  </Symbols>
+</CommandTable>

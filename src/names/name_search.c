@@ -34,6 +34,12 @@ typedef struct {
     uint8_t *in_scope; /* per scope: penalty of the scopes of this fragment; NULL if not needed */
 } fragment_t;
 
+/* What a pattern asks for besides cbm_name_match(). */
+typedef struct {
+    bool by_letter; /* no abbreviations */
+    cbm_name_anchor_t anchor;
+} strict_t;
+
 typedef struct {
     uint64_t rank, place;
     uint32_t symbol;
@@ -51,8 +57,13 @@ typedef struct {
     const cbm_name_query_t *query;
     char *text;
     cbm_name_pattern_t patterns[MAX_PATTERNS];
+    strict_t strict[MAX_PATTERNS];
     uint8_t *penalties[MAX_PATTERNS]; /* per name */
     int pattern_count;
+    cbm_name_pattern_t unwanted[MAX_PATTERNS]; /* "-slate" */
+    cbm_name_anchor_t unwanted_at[MAX_PATTERNS];
+    int unwanted_count;
+    uint8_t *unwanted_names, *unwanted_scopes; /* 1: leave it out; NULL if there are none */
     fragment_t fragments[MAX_FRAGMENTS];
     int fragment_count;
     int joined; /* pattern of all plain fragments together, or NI_NONE */
@@ -60,6 +71,7 @@ typedef struct {
     _Atomic bool failed;
     uint32_t first_file, end_file;
     int32_t lang;
+    uint32_t origins; /* of the query, or 0 */
     bool filter_files;
     int limit;
     _Atomic uint64_t bound; /* no hit can be worse than this rank */
@@ -130,7 +142,27 @@ static int add_pattern(search_t *s, const char *text, size_t len) {
         s->failed = true;
         return NI_NONE;
     }
+    s->strict[s->pattern_count].by_letter = s->query->no_abbreviations;
     return s->pattern_count++;
+}
+
+/* "-slate": true if the word is one of these. */
+static bool add_unwanted(search_t *s, const char *text, size_t len) {
+    if (!s->query->filters || len < 2 || text[0] != '-' ||
+        !(isalnum((unsigned char)text[1]) || strchr("_.~", text[1]) || (text[1] & 0x80))) {
+        return false;
+    }
+    text++;
+    len--;
+    if (s->unwanted_count < MAX_PATTERNS) {
+        s->unwanted_at[s->unwanted_count] = cbm_name_take_anchor(&text, &len);
+        if (cbm_name_pattern_init(&s->unwanted[s->unwanted_count], text, len)) {
+            s->unwanted_count++;
+        } else {
+            s->failed = true;
+        }
+    }
+    return true;
 }
 
 /* Queries are pasted from code: "Foo(int, bool)", "TMap<FName, int>::Add", "UWorld*". Removes what
@@ -157,6 +189,10 @@ static void add_fragment(search_t *s, const char *text, size_t len) {
     if (s->fragment_count == MAX_FRAGMENTS) {
         return;
     }
+    cbm_name_anchor_t anchor = {false, false};
+    if (s->query->filters) {
+        anchor = cbm_name_take_anchor(&text, &len);
+    }
     fragment_t f = {NI_NONE, s->pattern_count, 0, NULL};
     size_t from = 0;
     bool has_scope = false;
@@ -169,6 +205,9 @@ static void add_fragment(search_t *s, const char *text, size_t len) {
         }
     }
     f.name = add_pattern(s, text + from, len - from);
+    if (f.name >= 0) {
+        s->strict[f.name].anchor = anchor;
+    }
     if (f.name >= 0 || has_scope) {
         s->fragments[s->fragment_count++] = f;
     }
@@ -177,7 +216,8 @@ static void add_fragment(search_t *s, const char *text, size_t len) {
 static void add_joined(search_t *s) {
     size_t len = 0;
     for (int i = 0; i < s->fragment_count; i++) {
-        if (s->fragments[i].scope_count) {
+        const cbm_name_anchor_t *anchor = &s->strict[s->fragments[i].name >= 0 ? s->fragments[i].name : 0].anchor;
+        if (s->fragments[i].scope_count || anchor->at_start || anchor->at_end) {
             return;
         }
         len += s->patterns[s->fragments[i].name].len;
@@ -210,7 +250,7 @@ static bool parse(search_t *s, const char *text) {
         while (end < len && !isspace((unsigned char)s->text[end])) {
             end++;
         }
-        if (end > from) {
+        if (end > from && !add_unwanted(s, s->text + from, end - from)) {
             add_fragment(s, s->text + from, end - from);
         }
         from = end;
@@ -296,12 +336,18 @@ static bool set_filters(search_t *s) {
             s->lang = _stricmp(s->ix->langs[i].name, q->lang) == 0 ? (int32_t)i : s->lang;
         }
     }
-    s->filter_files = s->lang >= 0 || s->first_file > 0 || s->end_file < s->ix->head->files;
+    s->origins = q->origins;
+    if (!s->ix->project[0] && (s->origins & CBM_ORIGIN_PROJECT)) {
+        s->origins |= CBM_ORIGIN_ENGINE; /* no game: all own code is one project */
+    }
+    s->filter_files = s->lang >= 0 || s->first_file > 0 || s->end_file < s->ix->head->files || s->origins;
     return true;
 }
 
 static bool file_wanted(const search_t *s, uint32_t file) {
-    return file >= s->first_file && file < s->end_file && (s->lang < 0 || s->ix->files[file].lang == (uint32_t)s->lang);
+    return file >= s->first_file && file < s->end_file &&
+           (s->lang < 0 || s->ix->files[file].lang == (uint32_t)s->lang) &&
+           (!s->origins || (cbm_origin_of(s->ix->files[file].flags) & s->origins));
 }
 
 /* ---- penalties of names and scopes ---- */
@@ -311,11 +357,16 @@ static uint8_t rarity(uint32_t symbols) {
     return symbols >= 1000 ? 0 : symbols >= 300 ? 1 : symbols >= 100 ? 2 : symbols >= 30 ? 3 : symbols >= 10 ? 4 : 5;
 }
 
+static bool is_strict(const strict_t *t) {
+    return t->by_letter || t->anchor.at_start || t->anchor.at_end;
+}
+
 static void match_pattern(search_t *s, int pattern, uint32_t first, uint32_t end) {
     const cbm_name_index_t *ix = s->ix;
     const cbm_name_pattern_t *p = &s->patterns[pattern];
     const uint64_t *letters = ix->letters;
     const uint64_t wanted = p->letters;
+    const strict_t *strict = is_strict(&s->strict[pattern]) ? &s->strict[pattern] : NULL;
     uint8_t *penalties = s->penalties[pattern];
     const ni_length_t *l = &ix->lengths[ni_find_length(ix, first)];
     uint32_t left[BLOCK + PREFETCH]; /* the names not rejected by their letters */
@@ -333,7 +384,11 @@ static void match_pattern(search_t *s, int pattern, uint32_t first, uint32_t end
         }
         for (uint32_t i = 0; i < count; i++) {
             _mm_prefetch(text + (uint64_t)(left[i + PREFETCH] - l->first) * l->len, _MM_HINT_T0);
-            uint8_t penalty = cbm_name_match(p, text + (uint64_t)(left[i] - l->first) * l->len, l->len);
+            const char *name = text + (uint64_t)(left[i] - l->first) * l->len;
+            uint8_t penalty = cbm_name_match(p, name, l->len);
+            if (strict && penalty != CBM_NM_NONE && !cbm_name_has_part(p, strict->anchor, name, l->len)) {
+                penalty = CBM_NM_NONE;
+            }
             penalties[left[i]] = penalty == CBM_NM_ALL_INITIALS
                                      ? penalty + rarity(ix->groups[left[i] + 1] - ix->groups[left[i]])
                                      : penalty;
@@ -346,6 +401,40 @@ static void match_names(search_t *s, uint32_t first, uint32_t end, int worker) {
     for (int i = 0; i < s->pattern_count; i++) {
         match_pattern(s, i, first, end);
     }
+}
+
+static void mark_unwanted(search_t *s, uint32_t first, uint32_t end, int worker) {
+    const cbm_name_index_t *ix = s->ix;
+    const ni_length_t *l = &ix->lengths[ni_find_length(ix, first)];
+    for (uint32_t name = first; name < end; name++) {
+        while (l[1].first <= name) {
+            l++;
+        }
+        for (int i = 0; i < s->unwanted_count && !s->unwanted_names[name]; i++) {
+            const cbm_name_pattern_t *p = &s->unwanted[i];
+            s->unwanted_names[name] =
+                !(p->letters & ~ix->letters[name]) &&
+                cbm_name_has_part(p, s->unwanted_at[i], ix->text + l->text + (uint64_t)(name - l->first) * l->len,
+                                  l->len);
+        }
+    }
+}
+
+/* What is in an unwanted scope is unwanted, too. */
+static bool find_unwanted(search_t *s) {
+    const cbm_name_index_t *ix = s->ix;
+    s->unwanted_names = calloc(ix->head->names + 1ull, 1);
+    s->unwanted_scopes = calloc(ix->head->scopes + 1ull, 1);
+    if (!s->unwanted_names || !s->unwanted_scopes) {
+        return false;
+    }
+    for_blocks(s, ix->head->names, BLOCK, mark_unwanted);
+    for (uint32_t i = 1; i < ix->head->scopes; i++) {
+        ni_scope_t scope = ix->scopes[i];
+        s->unwanted_scopes[i] = (scope.name < ix->head->names && s->unwanted_names[scope.name]) ||
+                                (scope.parent < i && s->unwanted_scopes[scope.parent]);
+    }
+    return true;
 }
 
 static uint8_t add_penalty(uint32_t a, uint32_t b) {
@@ -618,7 +707,7 @@ static void keep_few(collector_t *c, int limit, name_best_t *few, candidate_t ca
 /* A group is sorted as the ranking wants it unless own code gets no preference. So when one of its
  * symbols is not good enough the rest need not be looked at. */
 static bool rest_is_worse(const search_t *s, const collector_t *c, const name_match_t *m, uint64_t rank) {
-    if (s->filter_files || m->in_scope || s->query->kinds || !s->query->third_party_last ||
+    if (s->filter_files || s->unwanted_scopes || m->in_scope || s->query->kinds || !s->query->third_party_last ||
         depends_on_kind(m->penalty)) {
         return false;
     }
@@ -635,6 +724,7 @@ static void collect_group(search_t *s, collector_t *c, uint32_t name, uint32_t l
         uint32_t meta = ix->sym_meta[i];
         uint32_t penalty = m->penalty;
         if (!(kinds >> ni_meta_kind(meta) & 1) || (s->filter_files && !file_wanted(s, ix->sym_file[i])) ||
+            (s->unwanted_scopes && ix->sym_scope[i] < ix->head->scopes && s->unwanted_scopes[ix->sym_scope[i]]) ||
             (m->in_scope && !scope_penalty(s, ix->sym_scope[i], m->in_scope, &penalty))) {
             continue;
         }
@@ -661,7 +751,8 @@ static void collect_group(search_t *s, collector_t *c, uint32_t name, uint32_t l
 /* All symbols of the name count, and none can be among the best: no need to look at them. */
 static bool only_count(search_t *s, const collector_t *c, uint32_t name, uint32_t len, const name_match_t *m) {
     uint32_t kinds = s->ix->kinds[name];
-    if (s->filter_files || m->in_scope || (s->query->kinds && (kinds & s->query->kinds) != kinds)) {
+    if (s->filter_files || s->unwanted_scopes || m->in_scope ||
+        (s->query->kinds && (kinds & s->query->kinds) != kinds)) {
         return false;
     }
     if (!s->limit) {
@@ -686,7 +777,7 @@ static void collect_names(search_t *s, uint32_t first, uint32_t end, int worker)
     for (uint32_t name = first; name < end; name++) {
         name_match_t m;
         if ((single && single[name] == CBM_NM_NONE) || (s->query->kinds && !(ix->kinds[name] & s->query->kinds)) ||
-            !match_name(s, name, &m)) {
+            (s->unwanted_names && s->unwanted_names[name]) || !match_name(s, name, &m)) {
             continue;
         }
         while (l[1].first <= name) {
@@ -748,8 +839,9 @@ typedef struct {
 
 static shown_t show_symbol(const cbm_name_index_t *ix, uint32_t symbol) {
     uint32_t meta = ix->sym_meta[symbol];
-    return (shown_t){ni_name_of_symbol(ix, symbol), ix->sym_file[symbol], ix->sym_scope[symbol], ix->sym_line[symbol],
-                     ix->sym_end[symbol], (uint16_t)meta, (uint8_t)ni_meta_kind(meta)};
+    return (shown_t){ni_name_of_symbol(ix, symbol), ix->sym_file[symbol], ix->sym_scope[symbol],
+                     ix->sym_line[symbol],          ix->sym_end[symbol],  (uint16_t)meta,
+                     (uint8_t)ni_meta_kind(meta)};
 }
 
 static bool fill_hit(CBMArena *memory, const cbm_name_index_t *ix, const shown_t *s, uint64_t rank,
@@ -816,7 +908,7 @@ static bool run(search_t *s) {
     if (!s->ix->head->names) {
         return true;
     }
-    if (!match_patterns(s)) {
+    if (!match_patterns(s) || (s->unwanted_count && !find_unwanted(s))) {
         return false;
     }
     for_blocks(s, s->ix->head->names, BLOCK, collect_names);
@@ -841,12 +933,15 @@ bool cbm_name_index_search(const cbm_name_index_t *ix, const cbm_name_query_t *q
     }
     for (int i = 0; i < MAX_PATTERNS; i++) {
         cbm_name_pattern_free(&s->patterns[i]);
+        cbm_name_pattern_free(&s->unwanted[i]);
         free(s->penalties[i]);
         free(s->fragments[i].in_scope);
     }
     for (int i = 0; i < MAX_WORKERS; i++) {
         free(s->collectors[i].best);
     }
+    free(s->unwanted_names);
+    free(s->unwanted_scopes);
     free(s->text);
     free(s);
     return done;

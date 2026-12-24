@@ -57,6 +57,8 @@ void cbm_name_cache_renew(cbm_name_cache_t *cache);
  * call for another project. */
 const cbm_name_index_t *cbm_name_cache_index(cbm_name_cache_t *cache, const char *project);
 const cbm_name_project_t *cbm_name_cache_project(const cbm_name_cache_t *cache);
+/* Another number means another index. */
+uint64_t cbm_name_cache_version(const cbm_name_cache_t *cache);
 /* The references of the same index, opened when they are first needed. NULL: *why says what is wrong. */
 cbm_refs_t *cbm_name_cache_refs(cbm_name_cache_t *cache, const char *project, const char **why);
 /* Closes the references if they have grown too large; they are opened again when needed. */

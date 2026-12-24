@@ -1,5 +1,6 @@
 #include "discover/ue_project.h"
 
+#include "discover/cs_text.h"
 #include "foundation/arena.h"
 #include "foundation/hash_table.h"
 #include "foundation/win_utf8.h"
@@ -565,117 +566,12 @@ static void enable_own_plugins(cbm_ue_project_t *p) {
 
 /* ---- C# text: *.Target.cs, *.Build.cs ---- */
 
-typedef enum { TOKEN_END = 0, TOKEN_NAME, TOKEN_STRING, TOKEN_CHAR } token_kind_t;
-
-typedef struct {
-    const char *at;
-    token_kind_t kind;
-    const char *text; /* a string without its quotes, escapes left as they are */
-    size_t len;
-} lexer_t;
-
-static bool is_name_char(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (c & 0x80);
-}
-
-static const char *skip_blank(const char *s) {
-    for (;;) {
-        if (*s == '/' && s[1] == '/') {
-            s += strcspn(s, "\n");
-        } else if (*s == '/' && s[1] == '*') {
-            const char *end = strstr(s + 2, "*/");
-            s = end ? end + 2 : s + strlen(s);
-        } else if (*s && (unsigned char)*s <= ' ') {
-            s++;
-        } else {
-            return s;
-        }
-    }
-}
-
-static const char *string_end(const char *s, char quote, bool verbatim) {
-    while (*s && *s != quote && (verbatim || *s != '\n')) {
-        s += *s == '\\' && !verbatim && s[1] ? 2 : 1;
-    }
-    return s;
-}
-
-static bool next_token(lexer_t *lexer) {
-    const char *s = skip_blank(lexer->at);
-    bool verbatim = false;
-    while ((*s == '@' || *s == '$') && (s[1] == '"' || s[1] == '@' || s[1] == '$')) {
-        verbatim |= *s++ == '@';
-    }
-    lexer->text = s;
-    if (!*s) {
-        lexer->kind = TOKEN_END;
-    } else if (*s == '"' || *s == '\'') {
-        const char *end = string_end(s + 1, *s, verbatim);
-        lexer->kind = *s == '"' ? TOKEN_STRING : TOKEN_CHAR;
-        lexer->text = s + 1;
-        lexer->len = (size_t)(end - s - 1);
-        s = *end == *s ? end + 1 : end;
-    } else if (is_name_char(*s)) {
-        lexer->kind = TOKEN_NAME;
-        while (is_name_char(*s)) {
-            s++;
-        }
-        lexer->len = (size_t)(s - lexer->text);
-    } else {
-        lexer->kind = TOKEN_CHAR;
-        lexer->len = 1;
-        s++;
-    }
-    lexer->at = s;
-    return lexer->kind != TOKEN_END;
-}
-
-static bool token_is(const lexer_t *lexer, const char *text) {
-    return lexer->kind != TOKEN_STRING && strlen(text) == lexer->len && memcmp(lexer->text, text, lexer->len) == 0;
-}
-
-enum { MAX_BLOCKS = 32 };
-
-typedef struct {
-    bool conditional[MAX_BLOCKS]; /* per open block: it only runs sometimes */
-    int depth;
-    bool statement_starts; /* with the next token */
-    bool statement_conditional;
-} target_scan_t;
-
-static bool in_conditional_block(const target_scan_t *scan) {
-    return scan->depth > MAX_BLOCKS || (scan->depth > 0 && scan->conditional[scan->depth - 1]);
-}
-
-static void track_statement(target_scan_t *scan, const lexer_t *lexer) {
-    static const char *const sometimes[] = {"if",     "else", "for", "foreach", "while",
-                                            "switch", "case", "try", "catch",   NULL};
-    if (scan->statement_starts) {
-        scan->statement_starts = scan->statement_conditional = false;
-        for (size_t i = 0; sometimes[i]; i++) {
-            scan->statement_conditional |= token_is(lexer, sometimes[i]);
-        }
-    }
-    if (token_is(lexer, "{")) {
-        bool conditional = in_conditional_block(scan) || scan->statement_conditional;
-        if (scan->depth < MAX_BLOCKS) {
-            scan->conditional[scan->depth] = conditional;
-        }
-        scan->depth++;
-    } else if (token_is(lexer, "}")) {
-        scan->depth -= scan->depth > 0;
-    } else if (!token_is(lexer, ";")) {
-        return;
-    }
-    scan->statement_starts = true;
-}
-
 /* After EnablePlugins or DisablePlugins: the strings of an Add, AddRange or assignment. */
-static void read_plugin_names(cbm_ue_project_t *p, lexer_t *lexer, bool enable, const char *target) {
+static void read_plugin_names(cbm_ue_project_t *p, cbm_cs_lexer_t *lexer, bool enable, const char *target) {
     bool adds = false;
-    while (next_token(lexer) && !token_is(lexer, ";")) {
-        adds |= token_is(lexer, "=") || token_is(lexer, "Add") || token_is(lexer, "AddRange");
-        if (!adds || lexer->kind != TOKEN_STRING) {
+    while (cbm_cs_next(lexer) && !cbm_cs_is(lexer, ";")) {
+        adds |= cbm_cs_is(lexer, "=") || cbm_cs_is(lexer, "Add") || cbm_cs_is(lexer, "AddRange");
+        if (!adds || lexer->kind != CBM_CS_STRING) {
             continue;
         }
         const char *name = cbm_arena_strndup(&p->arena, lexer->text, lexer->len);
@@ -688,20 +584,20 @@ static void read_plugin_names(cbm_ue_project_t *p, lexer_t *lexer, bool enable, 
 /* A target rule is a program. What it enables under a condition counts; what it disables counts only without one, and
  * only in the rules of the editor. */
 static void scan_target(cbm_ue_project_t *p, const char *path, const char *text, bool enable) {
-    lexer_t lexer = {.at = text};
-    target_scan_t scan = {.statement_starts = true};
+    cbm_cs_lexer_t lexer = {.at = text};
+    cbm_cs_flow_t flow = {.statement_starts = true};
     bool editor = strstr(text, "TargetType.Editor") != NULL;
-    while (next_token(&lexer)) {
-        track_statement(&scan, &lexer);
-        bool certain = editor && !scan.statement_conditional && !in_conditional_block(&scan);
-        if (enable && (token_is(&lexer, "EnablePlugins") || token_is(&lexer, "OptionalPlugins"))) {
+    while (cbm_cs_next(&lexer)) {
+        cbm_cs_follow(&flow, &lexer);
+        bool certain = editor && cbm_cs_always(&flow);
+        if (enable && (cbm_cs_is(&lexer, "EnablePlugins") || cbm_cs_is(&lexer, "OptionalPlugins"))) {
             read_plugin_names(p, &lexer, true, base_name(path));
-            scan.statement_starts = true;
-        } else if (!enable && certain && token_is(&lexer, "DisablePlugins")) {
+            flow.statement_starts = true;
+        } else if (!enable && certain && cbm_cs_is(&lexer, "DisablePlugins")) {
             read_plugin_names(p, &lexer, false, base_name(path));
-            scan.statement_starts = true;
-        } else if (!enable && certain && token_is(&lexer, "bAllowEnginePluginsEnabledByDefault") &&
-                   next_token(&lexer) && token_is(&lexer, "=") && next_token(&lexer) && token_is(&lexer, "false")) {
+            flow.statement_starts = true;
+        } else if (!enable && certain && cbm_cs_is(&lexer, "bAllowEnginePluginsEnabledByDefault") &&
+                   cbm_cs_next(&lexer) && cbm_cs_is(&lexer, "=") && cbm_cs_next(&lexer) && cbm_cs_is(&lexer, "false")) {
             p->engine_defaults = false;
         }
     }
@@ -957,23 +853,23 @@ static void scan_module(cbm_ue_project_t *p, module_t *module) {
     if (!module->text) {
         load_module(p, (size_t)(module - p->modules));
     }
-    lexer_t lexer = {.at = module->text ? module->text : ""};
+    cbm_cs_lexer_t lexer = {.at = module->text ? module->text : ""};
     bool after_third_party = false;
     bool in_class_head = false, base_follows = false;
-    while (next_token(&lexer)) {
-        if (lexer.kind == TOKEN_STRING) {
+    while (cbm_cs_next(&lexer)) {
+        if (lexer.kind == CBM_CS_STRING) {
             after_third_party = use_text(p, module, lexer.text, lexer.len, after_third_party);
-        } else if (token_is(&lexer, ";") || token_is(&lexer, "{")) {
+        } else if (cbm_cs_is(&lexer, ";") || cbm_cs_is(&lexer, "{")) {
             after_third_party = in_class_head = base_follows = false;
-        } else if (token_is(&lexer, "UEThirdPartySourceDirectory")) {
+        } else if (cbm_cs_is(&lexer, "UEThirdPartySourceDirectory")) {
             after_third_party = true;
-        } else if (token_is(&lexer, "AddVcPackage")) {
+        } else if (cbm_cs_is(&lexer, "AddVcPackage")) {
             use_folder_named(p, "vcpkg");
-        } else if (token_is(&lexer, "class")) {
+        } else if (cbm_cs_is(&lexer, "class")) {
             in_class_head = true;
-        } else if (token_is(&lexer, ":")) {
+        } else if (cbm_cs_is(&lexer, ":")) {
             base_follows = in_class_head;
-        } else if (base_follows && lexer.kind == TOKEN_NAME) {
+        } else if (base_follows && lexer.kind == CBM_CS_NAME) {
             use_text(p, module, lexer.text, lexer.len, false);
             base_follows = false;
         }
@@ -1039,9 +935,9 @@ static bool folder_mentions(const cbm_ue_project_t *p, size_t folder, const char
         if (p->modules[i].folder != folder || !p->modules[i].live || !p->modules[i].text) {
             continue;
         }
-        lexer_t lexer = {.at = p->modules[i].text};
-        while (next_token(&lexer)) {
-            if (lexer.kind == TOKEN_STRING && string_mentions(lexer.text, lexer.len, version)) {
+        cbm_cs_lexer_t lexer = {.at = p->modules[i].text};
+        while (cbm_cs_next(&lexer)) {
+            if (lexer.kind == CBM_CS_STRING && string_mentions(lexer.text, lexer.len, version)) {
                 return true;
             }
         }

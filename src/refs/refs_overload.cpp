@@ -86,7 +86,7 @@ void Resolver::add_candidates(const Found &f, int args, uint32_t file, std::vect
     }
     for (uint32_t s : unknown &&out.size() == before ? f.group : Range()) {
         const ni_decl_t &sym = ix.decls[s];
-        if (is_function_kind(sym.kind) && wanted(s, WANT_FUNCTION, file) && is_around(file, sym.file)) {
+        if (is_function_kind(sym.kind) && wanted(s, WANT_FUNCTION, file) && (f.unseen || is_around(file, sym.file))) {
             Function fn = function(s);
             bool fits = args < 0 || !fn.known || (args >= fn.min_args && args <= fn.max_args);
             out.push_back({s, f.owner, fits, 0});

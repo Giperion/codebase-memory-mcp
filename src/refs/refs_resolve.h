@@ -300,7 +300,8 @@ class Resolver {
     // "SNew(SType)": the call of the method of the class named here, see cbm_refs_creator_t.
     Use resolve_created(Body &body, uint32_t token);
     uint32_t created_type(uint32_t file, uint32_t token) const;
-    bool is_no_function(Body &body, uint32_t i); // "x.y.z": y can only be a value
+    bool is_no_function(Body &body, uint32_t i);                  // "x.y.z": y can only be a value
+    bool is_macro_parameter(uint32_t macro, uint32_t name) const; // in the text of the macro
     bool is_changed(Body &body, uint32_t token); // the value that is named there, see cbm_ref_hit_t.written
     Access access_of(Body &body, uint32_t token);
     // The fields that get their value by its position in the list that opens at a token of the file: '{', or '(' behind
@@ -411,6 +412,7 @@ class Resolver {
         Range group;
         uint32_t scope = NONE;
         bool likely = false;
+        bool unseen = false;        // see is_only_one()
         const Made *made = nullptr; // declared by a macro call; then the group is empty
         Reason why = WHY_NOT_FOUND;
         explicit operator bool() const {
@@ -576,6 +578,7 @@ class Resolver {
     bool is_generated(
         uint32_t name) const; // by Unreal's header tool: StaticClass(), StaticStruct(), IFoo::Execute_Bar()
     Type generated_type(uint32_t name) const;
+    uint32_t outer_class(uint32_t name) const;
     uint32_t choose_uncached(Range g, uint32_t want, uint32_t file, bool &ambiguous, bool &guess);
     uint32_t choose_unseen(Range g, uint32_t want, uint32_t file, uint32_t best, bool &guess);
     Type known_here(Type t, uint32_t file);
@@ -615,7 +618,10 @@ class Resolver {
         return body && body->off && pending.empty();
     }
     uint32_t best_known(const Found &f, uint32_t want, uint32_t file);
-    Found look_into(uint32_t scope, uint32_t name, uint32_t want, uint32_t file); // of a namespace
+    // "A::Name": in a namespace, and in those that it takes in with "using".
+    Found look_into(uint32_t scope, uint32_t name, uint32_t want, uint32_t file, int level = 0);
+    Found look_through_usings(uint32_t scope, uint32_t name, uint32_t want, uint32_t file, int level);
+    bool is_only_one(Range g, uint32_t want, uint32_t file);
     Found lookup_anywhere(uint32_t name, uint32_t want, const Context &c, int args);
     Found lookup_anywhere_uncached(uint32_t name, uint32_t want, const Context &c, int args);
     void read_usings(uint32_t file);
@@ -883,12 +889,15 @@ class Resolver {
     Type made_member_type(const Type &owner, const Made &made, uint32_t name);
     std::vector<Type> made_bases(uint32_t symbol, const Context &c);
     const Made *made_member(uint32_t cls, uint32_t name);
-    uint32_t find_scope(uint32_t scope, uint32_t file); // the class that "A" in "void A::f()" means
-    uint32_t renamed(uint32_t name, uint32_t file);     // what a macro stands for that names a class
+    void read_included_members(uint32_t cls, uint32_t token, std::unordered_map<uint32_t, Made> &found);
+    std::unordered_map<uint32_t, uint32_t> meant_macros; // by name: the definition that counts for expand()
+    uint32_t find_scope(uint32_t scope, uint32_t file);  // the class that "A" in "void A::f()" means
+    uint32_t renamed(uint32_t name, uint32_t file);      // what a macro stands for that names a class
 
     // the body
     static void copy_tokens(const View &v, uint32_t first, uint32_t last, Body &b);
     static std::vector<uint32_t> match_brackets(const std::vector<uint16_t> &tokens);
+    void read_local_enum(Body &b, uint32_t i, uint32_t scope_end);
     void find_locals(Body &b, uint8_t kind, uint32_t name_at, uint32_t body_at);
     void read_made_parameters(Body &b);
     uint32_t class_of_method(uint32_t function); // see cbm_refs_method

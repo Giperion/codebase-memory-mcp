@@ -238,6 +238,11 @@ TEST(cpp_scan_class_named_by_macro) {
     ASSERT_EQ(flags_of("FString"), CBM_SYMF_DEFINITION | CBM_SYMF_VIA_MACRO);
     ASSERT_STR_EQ(outline_as("a.cpp", "#define UE_STRING_CLASS FString\n#include \"String.cpp.inl\""),
                   "macro UE_STRING_CLASS");
+    SAME("#define UE_TSET_NAME TSet\n#include \"Set.h.inl\" // the class\n\n#undef UE_TSET_NAME",
+         "macro UE_TSET_NAME|class TSet");
+    SAME("#define SET_NAME TSet\n#include \"Set.h\"\n#undef SET_NAME", "macro SET_NAME");
+    SAME("#define SET_NAME TSet\n#include \"Set.h.inl\"\n#undef SET_NAMES", "macro SET_NAME");
+    SAME("#define SET_PREFIX TSmall\n#include \"Set.h.inl\"\n#undef SET_PREFIX", "macro SET_PREFIX");
     SAME("#define TMAP UE_JOIN(UE_TMAP_PREFIX, Map)\nclass TMAP { TMAP(); int a; };",
          "macro TMAP|class TMap|method TMap::TMAP|field TMap::a");
     PASS();

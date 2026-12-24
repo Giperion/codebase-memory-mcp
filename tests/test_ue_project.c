@@ -3,6 +3,7 @@
 #include "test_framework.h"
 #include "test_helpers.h"
 #include "discover/file_list.h"
+#include "discover/ue_module.h"
 #include "discover/ue_project.h"
 
 #include <string.h>
@@ -333,6 +334,70 @@ TEST(ue_third_party_names) {
     PASS();
 }
 
+/* ---- the headers that a module gets from the build ---- */
+
+/* "A.h B.h?": '?' stands for likely. */
+static const char *headers_of(const char *rules) {
+    static char text[1024];
+    CBMArena arena;
+    cbm_ue_module_t module;
+    cbm_arena_init(&arena);
+    cbm_ue_module_read(&arena, rules, &module);
+    text[0] = '\0';
+    for (size_t i = 0; i < module.count; i++) {
+        size_t len = strlen(text);
+        snprintf(text + len, sizeof(text) - len, "%s%s%s", len ? " " : "", module.headers[i].path,
+                 module.headers[i].likely ? "?" : "");
+    }
+    cbm_arena_destroy(&arena);
+    return text;
+}
+
+TEST(ue_module_headers) {
+#define IN_RULES(BODY) headers_of("using System;\npublic class A : ModuleRules { public A() : base(T) {\n" BODY "\n} }")
+#define PCH "PrivatePCHHeaderFile = "
+    ASSERT_STR_EQ(IN_RULES(PCH "\"Private/A.h\";"), "Private/A.h");
+    ASSERT_STR_EQ(IN_RULES("PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs; this." PCH "@\"Private\\A.h\";"),
+                  "Private/A.h");
+    ASSERT_STR_EQ(IN_RULES("// " PCH "\"A.h\";\n/* " PCH "\"A.h\"; */"), "");
+    ASSERT_STR_EQ(IN_RULES("if (" PCH "= \"A.h\") { x = 1; }"), "");
+    ASSERT_STR_EQ(IN_RULES(PCH "Path.Combine(ModuleDirectory, \"Private\", \"A.h\");"), "Private/A.h");
+    ASSERT_STR_EQ(IN_RULES(PCH "ModuleDirectory + \"/A.h\";"), "/A.h");
+    /* What is not known is not guessed. */
+    ASSERT_STR_EQ(IN_RULES(PCH "\"Private/\" + Name + \".h\";"), "");
+    ASSERT_STR_EQ(IN_RULES(PCH "$\"Private/{Name}.h\";"), "");
+    /* The last one counts; what stands under a condition may be there instead. */
+    ASSERT_STR_EQ(IN_RULES(PCH "\"A.h\"; " PCH "\"B.h\";"), "B.h");
+    ASSERT_STR_EQ(IN_RULES(PCH "\"A.h\"; " PCH "null;"), "");
+    ASSERT_STR_EQ(IN_RULES(PCH "\"A.h\"; if (Target.bBuildEditor) " PCH "\"B.h\";"), "A.h? B.h?");
+    ASSERT_STR_EQ(IN_RULES("if (X) { " PCH "\"A.h\"; } else { " PCH "\"B.h\"; }"), "A.h? B.h?");
+    ASSERT_STR_EQ(IN_RULES(PCH "Target.bBuildEditor ? \"A.h\" : \"B.h\";"), "A.h? B.h?");
+    ASSERT_STR_EQ(IN_RULES("#if UE_5_0_OR_LATER\n" PCH "\"A.h\";\n#endif\n"), "A.h?");
+    ASSERT_STR_EQ(IN_RULES("#if UE_5_0_OR_LATER\nint x;\n#endif\n" PCH "\"A.h\";"), "A.h");
+    ASSERT_STR_EQ(IN_RULES("if (X) { char c = '}'; } " PCH "\"A.h\";"), "A.h");
+    /* Without precompiled headers, or when the sources include them. */
+    ASSERT_STR_EQ(IN_RULES("PCHUsage = PCHUsageMode.NoPCHs; " PCH "\"A.h\";"), "");
+    ASSERT_STR_EQ(IN_RULES(PCH "\"A.h\"; PCHUsage = ModuleRules.PCHUsageMode.UseSharedPCHs;"), "");
+    ASSERT_STR_EQ(IN_RULES(PCH "\"A.h\"; PCHUsage = PCHUsageMode.NoSharedPCHs;"), "A.h");
+    ASSERT_STR_EQ(IN_RULES(PCH "\"A.h\"; if (X) { PCHUsage = PCHUsageMode.NoPCHs; }"), "A.h?");
+    ASSERT_STR_EQ(IN_RULES("ForceIncludeFiles.Add(\"A.h\"); PCHUsage = PCHUsageMode.NoPCHs;"), "A.h");
+    ASSERT_STR_EQ(IN_RULES("ForceIncludeFiles.AddRange(new string[] { \"A.h\", \"B.h\" }); " PCH "\"C.h\";"),
+                  "A.h B.h C.h");
+    PASS();
+}
+
+TEST(ue_module_header_paths) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    ASSERT_STR_EQ(cbm_ue_module_path(&arena, "Game/Source/A", "Private/A.h"), "Game/Source/A/Private/A.h");
+    ASSERT_STR_EQ(cbm_ue_module_path(&arena, "Game/Source/A", "../B/./Public//B.h"), "Game/Source/B/Public/B.h");
+    ASSERT_STR_EQ(cbm_ue_module_path(&arena, "A", "../B.h"), "B.h");
+    ASSERT_STR_EQ(cbm_ue_module_path(&arena, "", "A.h"), "A.h");
+    ASSERT_NULL(cbm_ue_module_path(&arena, "A", "../../B.h"));
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 SUITE(ue_project) {
     RUN_TEST(ue_plugins_defaults_and_dependencies);
     RUN_TEST(ue_plugins_dependency_beats_disable);
@@ -347,4 +412,6 @@ SUITE(ue_project) {
     RUN_TEST(ue_project_outside_the_root);
     RUN_TEST(ue_project_unreadable);
     RUN_TEST(ue_third_party_names);
+    RUN_TEST(ue_module_headers);
+    RUN_TEST(ue_module_header_paths);
 }

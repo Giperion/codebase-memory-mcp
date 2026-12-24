@@ -100,6 +100,14 @@ Engine/Plugins/AI/VersePerception/Source/VersePerception/Private/SightProxyRegis
   these files see, then the nearest one in the folders, unless eight times as many files see another one.
 - `unresolved`: it may mean the symbol or not; `why_unresolved` says why that is not known.
 
+**What a file sees.** Its own `#include` lines, and in Unreal Engine the headers that the build puts in front of every C++
+source of a module without one: `PrivatePCHHeaderFile` and `ForceIncludeFiles` in its `*.Build.cs`, also without a
+`.uproject`. They count for the headers of the module, too, because those are only compiled behind them, but not for other
+modules that include such a header, and not for `.c` files. If the `*.Build.cs` sets them under a condition, what they
+declare is `likely`. Of a shared precompiled header of the engine nothing is known. A name that is written with its scope
+(`MyGame::Instance`) and that exactly one file of the index declares, is `likely` that one, even if no `#include` leads
+there; not in third-party code.
+
 What is not in `total`: `declarations` of the symbol itself, `only_as_text` (a macro only makes a string of the name), and
 `not_it`: places that mean other symbols of the name, words in `UPROPERTY(...)` and other annotations, local names
 (variables, parameters), or members that a macro or the header tool makes and the index has no symbol for, each with its

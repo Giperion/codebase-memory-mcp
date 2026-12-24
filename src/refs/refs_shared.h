@@ -89,7 +89,8 @@ struct Shared {
     Facts<std::vector<uint32_t>> includes;           // files, only those in branches that count
     Facts<Reach> reaches;                            // who knows the file, see Resolver::reach_of
     std::vector<uint32_t> includers, first_includer; // of all files: who includes them, in any branch
-    std::vector<uint32_t> generated_includes;        // see cbm_refs_generated_includes
+    std::unordered_map<uint32_t, std::vector<uint32_t>> forced; // by header: who gets it from the build
+    std::vector<uint32_t> generated_includes;                   // see cbm_refs_generated_includes
     // "#include <Eigen/Dense>": the index has no file without a tail. Folders, "/Eigen/", and who includes from there.
     std::vector<std::pair<std::string, std::vector<uint32_t>>> outside;
     std::vector<std::atomic<int8_t>> strangers;     // see Resolver::is_stranger; 0 = not asked yet, 1 = yes, 2 = no
@@ -154,6 +155,7 @@ struct Shared {
     uint32_t real_class(const char *name) const;            // not a copy for a code generator
     void read_delegates();
     void read_includers();
+    void read_forced();
     void read_libraries();
     std::vector<std::pair<uint64_t, uint32_t>> library_files; // hash of the name without folders, file; sorted
 };

@@ -68,6 +68,8 @@ typedef struct {
 typedef struct {
     cbm_listed_file_t *files; /* sorted by path */
     size_t count;
+    cbm_listed_file_t *modules; /* the *.Build.cs in the same folders, sorted by path */
+    size_t module_count;
     size_t skipped_dirs;                 /* generated, ignored, unused plugins, third party */
     const char **skipped_dir_paths;      /* `skipped_dirs` paths relative to root */
     cbm_left_out_file_t *left_out_files; /* wanted by extension, in a folder that was read, but left out */

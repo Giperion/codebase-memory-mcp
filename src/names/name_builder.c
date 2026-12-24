@@ -302,6 +302,7 @@ void cbm_name_builder_free(cbm_name_builder_t *b) {
     free(b->shards);
     free(b->root);
     free(b->project);
+    free(b->modules);
     free(b);
 }
 
@@ -539,5 +540,6 @@ bool cbm_name_builder_is_same(const cbm_name_builder_t *b, const cbm_name_index_
         same += b->shards[i].same;
     }
     return old && same == files && files == old->head->files && strcmp(b->root, old->root) == 0 &&
-           strcmp(b->project ? b->project : "", old->project) == 0;
+           strcmp(b->project ? b->project : "", old->project) == 0 && b->module_bytes == old->module_bytes &&
+           (!b->module_bytes || memcmp(b->modules, old->modules, b->module_bytes) == 0);
 }

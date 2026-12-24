@@ -55,11 +55,6 @@ static bool contains(const scanner_t *s, const token_t *t, const char *word) {
     return false;
 }
 
-static bool ends_with(slice_t text, const char *suffix) {
-    size_t len = strlen(suffix);
-    return text.len >= len && memcmp(text.text + text.len - len, suffix, len) == 0;
-}
-
 /* MY_API, UE_API, Q_CORE_EXPORT, EasyBlendSDK_API */
 static bool is_export_macro(const scanner_t *s, const token_t *t) {
     slice_t text = token_text(s, t);

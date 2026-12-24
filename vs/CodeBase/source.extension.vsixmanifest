@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
   <Metadata>
-    <Identity Id="CodeBase.VisualStudio.Giperion" Version="1.0" Language="ru-RU" Publisher="Giperion" />
+    <Identity Id="CodeBase.VisualStudio.Giperion" Version="1.1" Language="ru-RU" Publisher="Giperion" />
     <DisplayName>CodeBase</DisplayName>
     <Description>Мгновенный поиск символов, файлов и ссылок в очень больших проектах на C и C++, прежде всего в Unreal Engine.</Description>
     <Tags>C++;Unreal Engine;навигация;поиск</Tags>

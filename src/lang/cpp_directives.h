@@ -354,10 +354,53 @@ static bool remember_rename(scanner_t *s, slice_t macro, const char *value, cons
     return plain;
 }
 
-static bool names_a_class(slice_t macro) {
-    static const char suffix[] = "_CLASS";
-    enum { LEN = sizeof suffix - 1 };
-    return macro.len > LEN && memcmp(macro.text + macro.len - LEN, suffix, LEN) == 0;
+static bool ends_with(slice_t text, const char *suffix) {
+    size_t len = strlen(suffix);
+    return text.len >= len && memcmp(text.text + text.len - len, suffix, len) == 0;
+}
+
+/* The word behind the '#' of the next line that is not empty; `*p` moves behind it and the blanks that follow. */
+static slice_t next_directive(const char **p) {
+    const char *at = *p;
+    slice_t word = {0};
+    while (is_blank(*at) || *at == '\r' || *at == '\n') {
+        at++;
+    }
+    if (*at != '#') {
+        return word;
+    }
+    for (at++; is_blank(*at); at++) {}
+    word.text = at;
+    while (is_lower(*at)) {
+        at++;
+    }
+    word.len = (uint32_t)(at - word.text);
+    while (is_blank(*at)) {
+        at++;
+    }
+    *p = at;
+    return word;
+}
+
+/* The macro has the name of a class for one shared file: "#define UE_TSPARSE_SET TSet", then #include
+ * "SparseSet.h.inl", which defines "class UE_TSPARSE_SET", then "#undef UE_TSPARSE_SET". `p`: behind the #define. */
+static bool names_a_class(slice_t macro, const char *p) {
+    if (ends_with(macro, "_CLASS")) {
+        return true;
+    }
+    slice_t include = next_directive(&p), file = {p + 1, 0, 0};
+    if (include.len != 7 || memcmp(include.text, "include", 7) != 0 || *p != '"') {
+        return false;
+    }
+    for (p++; *p && *p != '"' && *p != '\n'; p++) {
+        file.len++;
+    }
+    while (*p && *p != '\n') {
+        p++;
+    }
+    slice_t undef = next_directive(&p);
+    return undef.len == 5 && memcmp(undef.text, "undef", 5) == 0 && strncmp(p, macro.text, macro.len) == 0 &&
+           !is_name_char(p[macro.len]) && ends_with(file, ".h.inl") && !ends_with(macro, "_PREFIX");
 }
 
 static void read_define(scanner_t *s, const char *p, const char *end) {
@@ -377,7 +420,7 @@ static void read_define(scanner_t *s, const char *p, const char *end) {
     while (end > value && is_blank(end[-1])) {
         end--;
     }
-    if (plain && value < end && remember_rename(s, name, value, end) && names_a_class(name) && s->header) {
+    if (plain && value < end && remember_rename(s, name, value, end) && names_a_class(name, end) && s->header) {
         /* The class itself is in a shared file that this one includes: "#include "UnrealString.h.inl"". */
         slice_t real = {value, (uint32_t)(end - value), offset_of(s, value)};
         int32_t type = add_symbol(s, CBM_SYM_CLASS, real, none, CBM_SYMF_DEFINITION | CBM_SYMF_VIA_MACRO);

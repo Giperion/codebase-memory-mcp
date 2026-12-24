@@ -11,9 +11,11 @@ extern "C" {
 
 /* ---- folders: parts of a path; NULL-terminated ---- */
 extern const char *const cbm_refs_open_folders[];     /* what other modules include */
+extern const char *const cbm_refs_root_folders[];     /* where the paths in an #include start */
 extern const char *const cbm_refs_aside_folders[];    /* repeats files of the real code */
 extern const char *const cbm_refs_platform_folders[]; /* for a platform other than the one of the conditions below */
 extern const char *const cbm_refs_source_tails[];     /* file names of sources that nobody includes, with the dot */
+extern const char *const cbm_refs_unforced_tails[];   /* the build puts no header of the module in front of these */
 extern const char *const cbm_refs_dialect_tails[];    /* of a related language: C and C++ never include them */
 extern const char cbm_refs_core_folder[];    /* start of the path of headers that every file gets, included or not */
 extern const char cbm_refs_generated_tail[]; /* end of the names of headers that the header tool writes */
@@ -94,6 +96,7 @@ typedef struct {
     const char *static_class, *class_of; /* function, and the class it returns a pointer to */
     const char *static_struct, *struct_of;
     const char *generated_start; /* of other generated functions: Execute_Foo() */
+    const char *outer_start;     /* and of those for UCLASS(Within = AFoo): GetOuterAFoo() */
     const char *created;         /* what the macros below give: created<SType> */
 } cbm_refs_names_t;
 extern const cbm_refs_names_t cbm_refs_names;

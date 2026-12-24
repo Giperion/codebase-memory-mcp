@@ -483,7 +483,8 @@ size_t Resolver::expand(const std::vector<Token> &in, size_t i, uint32_t file, u
         }
         return i;
     }
-    uint32_t s = macro_definition(name, file);
+    auto meant = meant_macros.find(name);
+    uint32_t s = meant != meant_macros.end() ? meant->second : macro_definition(name, file);
     s = s == NONE && in[i].origin == NONE && from != file ? macro_definition(name, from) : s;
     if (s == NONE) {
         return i;
@@ -545,13 +546,15 @@ size_t Resolver::expand(const std::vector<Token> &in, size_t i, uint32_t file, u
             if (body.empty() || p + 1 >= v.count) {
                 continue;
             }
-            uint32_t next = v.name(p + 1);
             std::string text(ix.name(body.back().name));
-            size_t k = size_t(std::find(parameters.begin(), parameters.end(), next) - parameters.begin());
-            uint32_t right =
-                k < parameters.size() ? (k < args.size() && !args[k].empty() ? args[k][0].name : uint32_t(NONE)) : next;
-            text += std::string(ix.name(right));
-            p++;
+            size_t k = parameters.size();
+            for (; v.at(p) == TK_PASTE && p + 1 < v.count; p += 2) { // F##TYPE##CC##f: no part of it has to be a name
+                uint32_t next = v.name(p + 1);
+                k = size_t(std::find(parameters.begin(), parameters.end(), next) - parameters.begin());
+                bool given = k < args.size() && !args[k].empty();
+                text += ix.name(k == parameters.size() ? next : given ? args[k][0].name : uint32_t(NONE));
+            }
+            p--;
             if (body.back().token == ',' && k < parameters.size()) { // , ##__VA_ARGS__
                 body.insert(body.end(), k < args.size() ? args[k].begin() : args[0].end(),
                             k < args.size() ? args[k].end() : args[0].end());
@@ -587,10 +590,19 @@ size_t Resolver::expand(const std::vector<Token> &in, size_t i, uint32_t file, u
         }
         body.push_back({t, n});
     }
+    size_t again = 0; // "#define X X" must not go on forever
     for (size_t k = 0; k < body.size() && out.size() < LONGEST;) {
         if (body[k].name != NONE && body[k].name != name) {
-            size_t next = expand(body, k, file, def.file, out, level + 1);
+            size_t size = out.size(), next = expand(body, k, file, def.file, out, level + 1);
             if (next != k) {
+                // "SELECT(a, b)(a, b)": what came out is a macro, too, and finds its arguments behind the first ones.
+                bool more = out.size() > size && next < body.size() && body[next].token == '(';
+                uint32_t last =
+                    more && shared.is_macro(out.back().name) ? macro_definition(out.back().name, file) : NONE;
+                if (last != NONE && takes_arguments(last) && again++ < body.size()) {
+                    body[--next] = out.back();
+                    out.pop_back();
+                }
                 k = next;
                 continue;
             }
@@ -755,6 +767,56 @@ std::vector<uint32_t> Resolver::made_names(uint32_t member) {
     return out;
 }
 
+// "enum class EName { #include "Names.inl" };": each line of that file calls a macro, which the file of the class
+// defines just before, often several times with other texts. `token`: the #include.
+void Resolver::read_included_members(uint32_t cls, uint32_t token, std::unordered_map<uint32_t, Made> &found) {
+    const ni_decl_t &c = ix.decls[cls];
+    uint32_t written = file_view(c.file).name(token + 1), from = NONE;
+    for (const ni_link_t &l : ix.links_of(c.file)) {
+        from = l.name == written ? l.file : from;
+    }
+    if (from == NONE || from == c.file) {
+        return;
+    }
+    View v = file_view(from);
+    for (uint32_t i = 0; i + 1 < v.count; i++) {
+        uint32_t name = v.name(i);
+        if (name == NONE || v.t[i + 1] != '(' || !shared.is_macro(name)) {
+            i = v.t[i] == TK_DEFINE ? uint32_t(std::find(v.t + i, v.t + v.count, uint16_t(TK_LINE_END)) - v.t) : i;
+            continue;
+        }
+        if (!meant_macros.count(name)) {
+            uint32_t last = NONE;
+            for (uint32_t s : ix.symbols_named(name)) {
+                const ni_decl_t &d = ix.decls[s];
+                bool fits = d.kind == CBM_SYM_MACRO && d.file == c.file && d.name_token < token;
+                last = fits && (last == NONE || d.name_token > ix.decls[last].name_token) ? s : last;
+            }
+            if (last == NONE) { // UE_PUSH_MACRO("TRUE"): not made for this place
+                i = skip_group(v, i + 1);
+                continue;
+            }
+            meant_macros[name] = last;
+        }
+        std::unique_ptr<Expansion> e = expansion(v, i, c.file, nullptr);
+        for (uint32_t k = 0; e && k < e->view.count; k++) {
+            const View &w = e->view;
+            uint16_t before = k ? w.t[k - 1] : uint16_t(','), after = w.at(k + 1);
+            bool declared = c.kind == CBM_SYM_ENUM
+                                ? before == ',' && (after == '=' || after == ',' || after == TK_END)
+                                : (before >= CBM_FIRST_NAME || (before >= K_VOID && before <= K_CONST)) &&
+                                      (after == ';' || after == '=' || after == ':');
+            if (w.is_name(k) && declared) {
+                found.emplace(w.name(k), Made{NONE, 0, false});
+            } else if (w.t[k] == '(' || w.t[k] == '{') {
+                k = skip_group(w, k);
+            }
+        }
+        i = skip_group(v, i + 1);
+    }
+    meant_macros.clear();
+}
+
 // What the macro calls in a class declare beyond what the scanner knows: Text_Lambda of SLATE_ATTRIBUTE.
 const Made *Resolver::made_member(uint32_t cls, uint32_t name) {
     const auto *known = shared.made_members.find(cls);
@@ -789,6 +851,10 @@ const Made *Resolver::made_member(uint32_t cls, uint32_t name) {
                 continue;
             }
             uint16_t t = file.t[i];
+            if (t == TK_INCLUDE) {
+                read_included_members(cls, i++, found);
+                continue;
+            }
             if (t == '{' || t == '(' || t == TK_DEFINE) {
                 i = t == TK_DEFINE ? i : skip_group(file, i);
                 while (t == TK_DEFINE && i < c.end_token && file.t[i] != TK_LINE_END) {

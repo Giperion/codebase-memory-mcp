@@ -980,6 +980,112 @@ TEST(names_stage_keeps_what_cannot_be_read_and_says_so) {
     PASS();
 }
 
+/* ---- *.Build.cs: the headers that the build puts in front of the sources ---- */
+
+/* The header of the file, with '?' behind it if it is only likely; "" if there is none. */
+static const char *forced_header(const fixture_t *fx, const char *path) {
+    static char text[CBM_SZ_1K];
+    text[0] = '\0';
+    cbm_name_index_t *ix = cbm_name_index_open(fx->index);
+    int32_t file = ix ? ni_find_file(ix, path) : NI_NONE;
+    const ni_forced_t *h = file >= 0 ? &ix->forced[ix->files[file].forced] : NULL;
+    for (; h && h->file != NI_NO_ID; h++) {
+        size_t len = strlen(text);
+        snprintf(text + len, sizeof(text) - len, "%s%s%s", len ? " " : "", ni_file_path(ix, h->file),
+                 h->likely ? "?" : "");
+    }
+    cbm_name_index_close(ix);
+    return text;
+}
+
+/* Does the index that is brought up to date say the same as one made from nothing, on the disk and in memory? */
+static bool stays_equal(const fixture_t *fx, bool in_memory, bool expect_new) {
+    fixture_t other = *fx;
+    cbm_name_report_t r;
+    snprintf(other.index, sizeof(other.index), "%s.fresh", fx->index);
+    bool done = in_memory ? run_in_memory(fx, &r) : run_stage(fx, true, &r);
+    done = done && r.scanned == 0 && r.replaced == expect_new;
+    cbm_name_report_free(&r);
+    done = run_stage(&other, false, &r) && done;
+    cbm_name_report_free(&r);
+    cbm_name_index_t *mine = cbm_name_index_open(fx->index), *fresh = cbm_name_index_open(other.index);
+    done = done && mine && fresh && same_index(mine, fresh);
+    cbm_name_index_close(mine);
+    cbm_name_index_close(fresh);
+    return done;
+}
+
+#define RULES(BODY) "public class MyGame : ModuleRules { public MyGame() { " BODY " } }\n"
+
+TEST(names_stage_follows_the_rules_of_a_module) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    char path[CBM_SZ_2K];
+    ASSERT_TRUE(open_fixture(&fx));
+    put_ballast(&fx);
+    put(&fx, "Source/Pch.h", "#include \"World.h\"\nvoid FromPch();\n");
+    put(&fx, "Source/Sub/Sub.cpp", "int Sub;\n");
+    put(&fx, "Source/Sub/Sub.c", "int Plain;\n");
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    ASSERT_STR_EQ(forced_header(&fx, "Source/World.cpp"), "");
+    for (int in_memory = 0; in_memory < 2; in_memory++) {
+        put(&fx, "Source/MyGame.Build.cs", RULES("PrivatePCHHeaderFile = \"Pch.h\";"));
+        ASSERT_TRUE(stays_equal(&fx, in_memory, true));
+        ASSERT_STR_EQ(forced_header(&fx, "Source/World.cpp"), "Source/Pch.h");
+        ASSERT_STR_EQ(forced_header(&fx, "Source/Sub/Sub.cpp"), "Source/Pch.h");
+        ASSERT_STR_EQ(forced_header(&fx, "Source/Sub/Sub.c"), ""); /* no header for C++ */
+        ASSERT_STR_EQ(forced_header(&fx, "Source/World.h"), "");   /* it is a part of the header */
+        ASSERT_STR_EQ(forced_header(&fx, "Source/Pch.h"), "");     /* itself */
+        ASSERT_TRUE(stays_equal(&fx, in_memory, false));
+        put(&fx, "Source/MyGame.Build.cs", RULES("if (Target.bBuildEditor) { PrivatePCHHeaderFile = \"Pch.h\"; }"));
+        ASSERT_TRUE(stays_equal(&fx, in_memory, true));
+        ASSERT_STR_EQ(forced_header(&fx, "Source/World.cpp"), "Source/Pch.h?");
+        put(&fx, "Source/Sub/Sub.Build.cs", RULES("PCHUsage = PCHUsageMode.NoPCHs;"));
+        ASSERT_TRUE(stays_equal(&fx, in_memory, true));
+        ASSERT_STR_EQ(forced_header(&fx, "Source/World.cpp"), "Source/Pch.h?");
+        ASSERT_STR_EQ(forced_header(&fx, "Source/Sub/Sub.cpp"), "");
+        put(&fx, "Source/Sub/Sub.Build.cs", RULES("PrivatePCHHeaderFile = \"../ThirdParty/zip/zip.h\";"));
+        ASSERT_TRUE(stays_equal(&fx, in_memory, true));
+        ASSERT_STR_EQ(forced_header(&fx, "Source/Sub/Sub.cpp"), "Source/ThirdParty/zip/zip.h");
+        snprintf(path, sizeof(path), "%s/Source/Sub/Sub.Build.cs", fx.root);
+        ASSERT_EQ(cbm_unlink(path), 0);
+        ASSERT_TRUE(stays_equal(&fx, in_memory, true));
+        ASSERT_STR_EQ(forced_header(&fx, "Source/Sub/Sub.cpp"), "Source/Pch.h?");
+        snprintf(path, sizeof(path), "%s/Source/MyGame.Build.cs", fx.root);
+        ASSERT_EQ(cbm_unlink(path), 0);
+        ASSERT_TRUE(stays_equal(&fx, in_memory, true));
+        ASSERT_STR_EQ(forced_header(&fx, "Source/World.cpp"), "");
+    }
+    cbm_name_index_forget(fx.index);
+    close_fixture(&fx);
+    PASS();
+}
+
+TEST(names_stage_keeps_the_rules_that_cannot_be_read) {
+    fixture_t fx;
+    cbm_name_report_t r;
+    ASSERT_TRUE(open_fixture(&fx));
+    put(&fx, "Source/Pch.h", "void FromPch();\n");
+    put(&fx, "Source/MyGame.Build.cs", RULES("PrivatePCHHeaderFile = \"Pch.h\";"));
+    ASSERT_TRUE(run_stage(&fx, false, &r));
+    cbm_name_report_free(&r);
+    static const char *const kept[] = {"Source/MyGame.Build.cs", "Source"};
+    for (int i = 0; i < 2; i++) { /* the file, then the whole folder */
+        HANDLE held = keep_for_itself(&fx, kept[i]);
+        ASSERT_NEQ(held, INVALID_HANDLE_VALUE);
+        ASSERT_TRUE(run_stage(&fx, true, &r));
+        ASSERT_EQ(r.failure_count, 1);
+        ASSERT_TRUE(r.failures[0].unread);
+        cbm_name_report_free(&r);
+        ASSERT_STR_EQ(forced_header(&fx, "Source/World.cpp"), "Source/Pch.h");
+        CloseHandle(held);
+    }
+    ASSERT_TRUE(stays_equal(&fx, false, false));
+    close_fixture(&fx);
+    PASS();
+}
+
 TEST(names_stage_counts_links_it_does_not_follow) {
     fixture_t fx;
     cbm_name_report_t r;
@@ -1282,6 +1388,8 @@ SUITE(names_stage) {
     RUN_TEST(names_stage_tells_when_there_will_be_a_new_version);
     RUN_TEST(names_version_in_memory_and_other_writers);
     RUN_TEST(names_stage_keeps_what_cannot_be_read_and_says_so);
+    RUN_TEST(names_stage_follows_the_rules_of_a_module);
+    RUN_TEST(names_stage_keeps_the_rules_that_cannot_be_read);
     RUN_TEST(names_stage_counts_links_it_does_not_follow);
     RUN_TEST(find_symbol_works_without_a_graph);
     RUN_TEST(find_symbol_sees_a_new_index_at_once);

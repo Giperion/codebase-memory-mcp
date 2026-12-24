@@ -375,9 +375,24 @@ int common_folders(const char *a, const char *b) {
     return count;
 }
 
+// "UCLASS(Within = APlayerController)" makes GetOuterAPlayerController(). The class, NONE for other names.
+uint32_t Resolver::outer_class(uint32_t name) const {
+    std::string_view text = name == NONE ? std::string_view() : ix.name(name), start = cbm_refs_names.outer_start;
+    if (!text.starts_with(start)) {
+        return NONE;
+    }
+    for (uint32_t s : ix.symbols_named(ix.find_name(text.substr(start.size())))) {
+        const ni_decl_t &d = ix.decls[s];
+        if (is_class_kind(d.kind) && d.body_token != NONE && d.parent == NONE) {
+            return s;
+        }
+    }
+    return NONE;
+}
+
 bool Resolver::is_generated(uint32_t name) const {
     return name != NONE && (name == n_static_class || name == n_static_struct ||
-                            ix.name(name).starts_with(cbm_refs_names.generated_start));
+                            ix.name(name).starts_with(cbm_refs_names.generated_start) || outer_class(name) != NONE);
 }
 
 // "#include <regex.h>" in third-party code is the header of the system, not our Regex.h, though the index has only
@@ -430,14 +445,21 @@ const std::vector<uint32_t> &Resolver::included(uint32_t file) {
     c.files.clear();
     seen_stamp.resize(ix.head->files);
     seen_now++;
-    seen_stamp[file] = seen_now;
-    c.files.push_back(file);
+    auto add = [&](uint32_t other) {
+        if (seen_stamp[other] != seen_now) {
+            seen_stamp[other] = seen_now;
+            c.files.push_back(other);
+        }
+    };
+    add(file);
+    for (const ni_forced_t *h = ix.forced_in(file); h->file != NONE; h++) {
+        if (!h->likely) {
+            add(h->file); // only here: who includes this file does not get the header with it
+        }
+    }
     for (size_t i = 0; i < c.files.size(); i++) {
         for (uint32_t other : includes_of(c.files[i])) {
-            if (seen_stamp[other] != seen_now) {
-                seen_stamp[other] = seen_now;
-                c.files.push_back(other);
-            }
+            add(other);
         }
     }
     std::sort(c.files.begin(), c.files.end());
@@ -491,6 +513,13 @@ const Reach &Resolver::reach_of(uint32_t file) {
                 if (shared.is_foreign(from) == shared.is_foreign(out[i]) || library) {
                     add(from, out[i]);
                 }
+            }
+        }
+    }
+    for (size_t i = 0, all = shared.forced.empty() ? 0 : out.size(); i < all; i++) {
+        if (auto files = shared.forced.find(out[i]); files != shared.forced.end()) {
+            for (uint32_t from : files->second) {
+                add(from, out[i]);
             }
         }
     }
@@ -728,7 +757,10 @@ uint32_t Resolver::choose_uncached(Range g, uint32_t want, uint32_t file, bool &
             best_score = score;
             best = s;
         } else if (score == best_score && sym.file != ix.decls[best].file) {
-            tie = true;
+            // Who sees two aliases of one name sees the same type twice: else it would not compile.
+            bool same = sym.kind == CBM_SYM_ALIAS && ix.decls[best].kind == CBM_SYM_ALIAS && file != NONE &&
+                        sees(file, sym.file) && sees(file, ix.decls[best].file);
+            tie |= !same;
         }
     }
     ambiguous = tie;
@@ -1084,7 +1116,54 @@ bool Resolver::is_vague(Range g, uint32_t want, uint32_t file) {
     return false;
 }
 
-Resolver::Found Resolver::look_into(uint32_t scope, uint32_t name, uint32_t want, uint32_t file) {
+// "namespace A { using namespace B; using C::Name; }": A::Name means theirs, too.
+Resolver::Found Resolver::look_through_usings(uint32_t scope, uint32_t name, uint32_t want, uint32_t file, int level) {
+    enum { DEEPEST = 4 };
+    Found f;
+    if (level == DEEPEST) {
+        return f;
+    }
+    read_usings(file);
+    const std::vector<Using> &own = usings_of(file); // the first ones in `usings` have lost their place
+    for (size_t i = 0; i < usings.size() && !f; i++) {
+        const Using u = i < own.size() ? own[i] : usings[i];
+        if (u.open && u.within == scope && u.scope != scope && (u.name == NONE || u.name == name)) {
+            f = look_into(u.scope, name, want, file, level + 1);
+        }
+    }
+    return f;
+}
+
+// The file does not see it, but writes it with its scope, and nothing else has this name there: the build puts headers
+// in front of a source that nobody finds in the text. Libraries have their own names for the same things.
+bool Resolver::is_only_one(Range g, uint32_t want, uint32_t file) {
+    if (shared.is_foreign(file)) {
+        return false;
+    }
+    uint32_t there = NONE;
+    bool spaces = false;
+    for (uint32_t s : g) {
+        const ni_decl_t &d = ix.decls[s];
+        if (!wanted(s, want, file) || (d.flags & CBM_SYMF_FORWARD) || (d.marks & CBM_PLACE_QUALIFIED)) {
+            continue;
+        }
+        bool space = d.kind == CBM_SYM_NAMESPACE, aside = ix.file_marks[d.file] & ~ix.file_marks[file] & FILE_ASIDE;
+        if (shared.is_foreign(d.file)) {
+            return false;
+        }
+        if (aside || (ix.file_marks[d.file] & FILE_OTHER_PLATFORM) || is_inactive(d.file, d.name_token)) {
+            continue;
+        }
+        if (there != NONE && (space != spaces || (!space && there != d.file))) {
+            return false;
+        }
+        there = d.file;
+        spaces = space;
+    }
+    return there != NONE;
+}
+
+Resolver::Found Resolver::look_into(uint32_t scope, uint32_t name, uint32_t want, uint32_t file, int level) {
     Found f;
     Range g = group(scope, name);
     Sight known = g.empty() ? NOT_THERE : visibility(g, want, file);
@@ -1095,6 +1174,14 @@ Resolver::Found Resolver::look_into(uint32_t scope, uint32_t name, uint32_t want
         f.group = g;
         f.scope = scope;
         f.likely = known == AROUND;
+        return f;
+    }
+    f = look_through_usings(scope, name, want, file, level);
+    if (!f && scope && known == HIDDEN && is_only_one(g, want, file)) { // "::Name" is too little to go by
+        f = Found();
+        f.group = g;
+        f.scope = scope;
+        f.likely = f.unseen = true;
     }
     return f;
 }
@@ -1193,11 +1280,12 @@ const Env *Resolver::env_of(const Type &t, const Env *next, int level) {
     if (level < 4 && t.outer) {
         next = env_of(*t.outer, next, level + 1);
     }
-    if (t.kind != T_CLASS || !t.arg_count || !(ix.decls[t.symbol].flags & CBM_SYMF_TEMPLATE)) {
+    uint32_t cls = t.kind == T_CLASS && t.arg_count ? real_class(t.symbol) : uint32_t(NONE);
+    if (cls == NONE || !(ix.decls[cls].flags & CBM_SYMF_TEMPLATE)) {
         return next;
     }
-    std::vector<Parameter> params = template_parameters(t.symbol);
-    const ni_decl_t &s = ix.decls[t.symbol];
+    std::vector<Parameter> params = template_parameters(cls);
+    const ni_decl_t &s = ix.decls[cls];
     for (size_t i = 0; i < params.size(); i++) {
         if (params[i].name == NONE) {
             continue;
@@ -1618,6 +1706,12 @@ Type Resolver::type_of_path(const View &v, const Path &p, uint32_t parts, const 
         if (!f) {
             f = lookup_anywhere(name, want, c, -1);
         }
+        if (!f && k + 1 < p.count && is_only_one(group(0, name), want, c.file)) {
+            f = Found();
+            f.group = group(0, name);
+            f.scope = 0;
+            f.likely = f.unseen = true;
+        }
         t = type_from(f, name, args, arg_count, c);
     }
     return t;
@@ -1762,9 +1856,6 @@ Type Resolver::alias_target(uint32_t symbol, const Type *owner, const Type *args
     if (const Type *known = plain ? shared.alias_types.find(symbol) : nullptr) {
         return *known;
     }
-    if (s.marks & CBM_PLACE_MADE) {
-        return t;
-    }
     if (plain ? !begin_fact(FACT_ALIAS, symbol) : depth > 24) {
         t.why = WHY_TOO_MUCH;
         if (!plain) {
@@ -1786,7 +1877,10 @@ Type Resolver::alias_target(uint32_t symbol, const Type *owner, const Type *args
     while (v.at(behind) == '[' || shared.is_macro(v.name(behind))) { // using X [[deprecated]] = ...
         behind = v.at(behind) == '[' ? skip_group(v, behind) + 1 : behind + 1;
     }
-    if (v.at(behind) == '=') { // using X = ...; namespace X = ...;
+    if ((s.marks & CBM_PLACE_MADE) || (s.flags & CBM_SYMF_VIA_MACRO)) { // UE_DECLARE_LWC_TYPE(Box2,, FBox2D)
+        std::vector<Type> made = !too_deep(MOST_DEPTH) ? made_bases(symbol, c) : std::vector<Type>();
+        t = made.empty() ? t : made[0];
+    } else if (v.at(behind) == '=') { // using X = ...; namespace X = ...;
         if (v.at(s.name_token - 1) == K_NAMESPACE) {
             Path p;
             if (parse_path(v, behind + 1, false, p)) {

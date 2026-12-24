@@ -161,6 +161,21 @@ cbm_source_status_t cbm_source_read_id(cbm_source_t *source, void *volume, uint6
                      size);
 }
 
+cbm_source_status_t cbm_source_read_below(cbm_source_t *source, void *volume, wchar_t *path, size_t folder_len,
+                                          const char *file, uint64_t id, uint64_t size) {
+    if (id && volume != INVALID_HANDLE_VALUE) {
+        cbm_source_status_t status = cbm_source_read_id(source, volume, id, size);
+        if (status != CBM_SOURCE_UNREADABLE) {
+            return status;
+        }
+    }
+    int len = MultiByteToWideChar(CP_UTF8, 0, file, -1, path + folder_len, CBM_SOURCE_PATH - 1 - (int)folder_len);
+    for (int i = 0; i < len; i++) {
+        path[folder_len + i] = path[folder_len + i] == L'/' ? L'\\' : path[folder_len + i];
+    }
+    return len ? cbm_source_read(source, path, size) : CBM_SOURCE_UNREADABLE;
+}
+
 static bool holds(const char *const *list, const char *wanted) {
     while (*list && strcmp(*list, wanted) != 0) {
         list++;

@@ -6,7 +6,9 @@
 #include "names/pool.h"
 #include "refs/refs_data.h"
 
-enum { FILE_CHUNK = 128, BUCKET_BITS = 18, SAME_FOLDER = 1000, PER_FOLDER = 4, OPEN_FOLDER = 10, ASIDE_FOLDER = -8 };
+enum { FILE_CHUNK = 128, BUCKET_BITS = 18 };
+/* How well a file fits to an #include. */
+enum { SAME_FOLDER = 1000, PER_FOLDER = 4, OPEN_FOLDER = 10, ROOT_FOLDER = 10, ASIDE_FOLDER = -8, OTHER_PLATFORM = -6 };
 
 typedef struct {
     uint64_t hash; /* of the last part of the path, whatever its case */
@@ -52,7 +54,8 @@ static void describe_files(int chunk, void *ctx) {
         const char *path = r->join->files[i].in->path;
         r->lengths[i] = (uint32_t)strlen(path);
         r->bonus[i] = (int8_t)((is_below(path, cbm_refs_open_folders) ? OPEN_FOLDER : 0) +
-                               (is_below(path, cbm_refs_aside_folders) ? ASIDE_FOLDER : 0));
+                               (is_below(path, cbm_refs_aside_folders) ? ASIDE_FOLDER : 0) +
+                               (is_below(path, cbm_refs_platform_folders) ? OTHER_PLATFORM : 0));
         size_t start = file_part(path, r->lengths[i]);
         r->files[i] = (named_file_t){lower_hash(path + start, r->lengths[i] - start), i};
     }
@@ -80,6 +83,17 @@ static size_t clean_path(const char *text, uint32_t len, char *out, size_t cap) 
     return len - skip;
 }
 
+/* Does `folder`, which ends with a slash, end with one of these? Then headers are written relative to it. */
+static bool is_root(const char *path, size_t folder) {
+    for (const char *const *f = cbm_refs_root_folders; *f; f++) {
+        size_t len = strlen(*f);
+        if (folder >= len && _strnicmp(path + folder - len, *f, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* How near `path` is to the file `own`, whose folder is `folder` characters long. */
 static int score_of(const char *path, size_t len, const char *own, size_t folder, size_t wanted) {
     int score = 0;
@@ -103,7 +117,8 @@ static uint32_t find_file(const resolver_t *r, uint32_t from, const char *wanted
             (path_len > len && path[path_len - len - 1] != '/')) {
             continue;
         }
-        int score = score_of(path, path_len, own, folder, len) + r->bonus[file];
+        int score = score_of(path, path_len, own, folder, len) + r->bonus[file] +
+                    (is_root(path, path_len - len) ? ROOT_FOLDER : 0);
         if (score > best_score) {
             best_score = score;
             best = file;

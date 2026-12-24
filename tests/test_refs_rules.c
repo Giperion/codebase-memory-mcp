@@ -1364,7 +1364,7 @@ TEST(rules_words_of_the_compiler) {
                                        {"ThirdParty/Two/stdint.h", "typedef unsigned size_t;\n"}};
     tree_t t;
     ASSERT_TRUE(open_sources(&t, sources, 4));
-    ASSERT_STR_EQ(uses(&t, "__FUNCTION__"), "4?");
+    ASSERT_STR_EQ(uses(&t, "__FUNCTION__"), "");
     ASSERT_STR_EQ(uses(&t, "MAC_ONLY"), "macro 4>Mac.h:2");
     ASSERT_STR_EQ(uses(&t, "noinline"), "");
     ASSERT_STR_EQ(callers(&t, "Take"), "6>6");
@@ -2796,6 +2796,274 @@ TEST(rules_lists_in_files_that_do_not_see_the_class) {
     PASS();
 }
 
+/* Like uses(), with '~' in front of the '>' for what is only likely. */
+static const char *marked_uses(const tree_t *t, const char *name) {
+    static char text[CBM_SZ_4K];
+    cbm_ref_query_t query = {.name = name, .limit = 100};
+    cbm_ref_result_t r;
+    size_t len = 0;
+    text[0] = '\0';
+    if (!cbm_refs_uses(t->refs, &query, &r)) {
+        return "failed";
+    }
+    for (int i = 0; i < r.count; i++) {
+        const cbm_ref_hit_t *h = &r.hits[i];
+        bool known = h->use != CBM_REF_CALL && h->use != CBM_REF_UNKNOWN;
+        len += (size_t)snprintf(text + len, sizeof(text) - len, "%s%s%s", i ? ", " : "",
+                                known ? cbm_ref_use_name((cbm_ref_use_t)h->use) : "", known ? " " : "");
+        len += put_place(text + len, sizeof(text) - len, t, h->path, h->line);
+        len += (size_t)snprintf(text + len, sizeof(text) - len, "%s", !h->to ? "?" : h->likely ? "~>" : ">");
+        if (h->to) {
+            len += put_place(text + len, sizeof(text) - len, t, h->to->path, h->to->line);
+        }
+    }
+    cbm_ref_result_free(&r);
+    return text;
+}
+
+/* ---- headers that the build puts in front of a source ---- */
+
+static const char game_pch[] = "#include \"Base.h\"\n"
+                               "class UGame;\n"
+                               "namespace MyGame { extern UGame *Instance; }\n"
+                               "void Late();\n";
+
+TEST(rules_the_precompiled_header_of_a_module) {
+    static const source_t sources[] = {
+        {"Game/Use.cpp", "#include \"Use.h\"\nvoid Run() { MyGame::Instance->Send(1); }\n"},
+        {"Game/Use.h", "inline void Early() { MyGame::Instance->Send(2); }\n"},
+        {"Game/MyGame.Build.cs", "public class MyGame : ModuleRules {\n"
+                                 "  public MyGame(ReadOnlyTargetRules Target) : base(Target) {\n"
+                                 "    PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;\n"
+                                 "    // PrivatePCHHeaderFile = \"Old.h\";\n"
+                                 "    PrivatePCHHeaderFile = \"MyGamePCH.h\";\n  }\n}\n"},
+        {"Game/MyGamePCH.h", game_pch},
+        {"Game/Base.h", "#pragma once\ninline void Alone() { Late(); }\n"},
+        {"Game/Game.h", "class UGame { public: void Send(int); };\n"},
+        {"Game/Plain.c", "void Plain() { Instance(); Shared(); }\n"},
+        /* A module in a folder of the first one has its own rules, and one outside of it none of its headers. */
+        {"Game/Tools/MyTools.Build.cs",
+         "class MyTools : ModuleRules { MyTools() { PCHUsage = PCHUsageMode.NoPCHs; } }\n"},
+        {"Game/Tools/Tool.cpp", "#include \"../Use.h\"\nvoid Tool() { Shared(); }\n"},
+        {"Game/Shared.h", "void Shared();\n"},
+        {"Other/Other.cpp", "#include \"../Game/Use.h\"\nvoid Far() { Shared(); }\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 11));
+    /* The class is only declared in the precompiled header: its definition is the only one there is. */
+    ASSERT_STR_EQ(callers(&t, "UGame::Send"), "2>Game/Game.h:1, Game/Use.h:1>Game/Game.h:1");
+    ASSERT_STR_EQ(marked_uses(&t, "MyGame::Instance"),
+                  "value 2>Game/MyGamePCH.h:3, value Game/Use.h:1>Game/MyGamePCH.h:3, Game/Plain.c:1?");
+    /* What the precompiled header includes itself comes before the end of it. */
+    ASSERT_STR_EQ(marked_uses(&t, "Late"), "Game/Base.h:2~>Game/MyGamePCH.h:4");
+    /* What nobody names with its scope is not guessed. */
+    ASSERT_STR_EQ(uses(&t, "Shared"), "Game/Plain.c:1?, Game/Tools/Tool.cpp:2?, Other/Other.cpp:2?");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_a_forced_header_under_a_condition) {
+    static const source_t sources[] = {
+        {"Game/Private/Use.cpp", "void Run() { Always(); Sometimes(); Forced(); }\n"},
+        {"Game/MyGame.Build.cs", "public class MyGame : ModuleRules {\n"
+                                 "  public MyGame(ReadOnlyTargetRules Target) : base(Target) {\n"
+                                 "    if (Target.bBuildEditor) { PrivatePCHHeaderFile = \"../Shared/Some.h\"; }\n"
+                                 "    ForceIncludeFiles.Add(\"Private/All.h\");\n  }\n}\n"},
+        {"Game/Private/All.h", "void Always();\n"},
+        {"Shared/Some.h", "void Sometimes();\n"},
+        {"Shared/Forced.h", "void Forced();\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 5));
+    ASSERT_STR_EQ(marked_uses(&t, "Always"), "1>Game/Private/All.h:1");
+    ASSERT_STR_EQ(marked_uses(&t, "Sometimes"), "1~>Shared/Some.h:1");
+    ASSERT_STR_EQ(marked_uses(&t, "Forced"), "1?");
+    close_tree(&t);
+    PASS();
+}
+
+/* A name with its scope that no other file has is likely meant, though no #include leads there. */
+TEST(rules_a_name_with_its_scope_that_is_the_only_one) {
+    static const source_t sources[] = {
+        {"Main.cpp", "void Run() {\n"
+                     "  Only::Call();\n"
+                     "  Twice::Call2();\n"
+                     "  FOnly::Make();\n"
+                     "  Lib::Zip();\n"
+                     "  Bare();\n"
+                     "  ::Bare2();\n"
+                     "  TMap<int, int>::Bare2();\n"
+                     "}\n"},
+        {"Only.h",
+         "namespace Only { void Call(); void Bare(); }\nstruct FOnly { static void Make(); };\nvoid Bare2();\n"},
+        {"One.h", "namespace Twice { void Call2(); }\n"},
+        {"Two.h", "namespace Twice { void Call2(); }\n"},
+        {"ThirdParty/lib/lib.h", "namespace Lib { void Zip(); }\n"},
+        {"ThirdParty/lib/lib.cpp", "void Own() { Only::Call(); }\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 6));
+    ASSERT_STR_EQ(marked_uses(&t, "Only::Call"), "2~>Only.h:1, ThirdParty/lib/lib.cpp:1?");
+    ASSERT_STR_EQ(marked_uses(&t, "FOnly::Make"), "4~>Only.h:2");
+    ASSERT_STR_EQ(marked_uses(&t, "Twice::Call2"), "3?");
+    ASSERT_STR_EQ(marked_uses(&t, "Lib::Zip"), "5?");
+    ASSERT_STR_EQ(marked_uses(&t, "Only::Bare"), "6?");
+    /* A sign at the start says little: it may stand behind something else. */
+    ASSERT_STR_EQ(marked_uses(&t, "Bare2"), "7?, 8?");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_a_namespace_that_takes_in_another_one) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "namespace xml { struct Element { int Size; }; }\n"
+                                "namespace list { struct Node {}; struct Hidden {}; }\n"
+                                "namespace UI { using namespace xml; using list::Node; }\n"
+                                "void Run(UI::Element *e, UI::Node n) { e->Size = 1; }\n"
+                                "UI::Hidden *Wrong;\n"));
+    ASSERT_STR_EQ(marked_uses(&t, "xml::Element"), "type 4>1");
+    ASSERT_STR_EQ(marked_uses(&t, "xml::Element::Size"), "value 4>1");
+    ASSERT_STR_EQ(marked_uses(&t, "list::Hidden"), "5?");
+    close_tree(&t);
+    PASS();
+}
+
+/* "Thing.h" is the one that stands directly in a folder of headers, not one of a folder in there. */
+TEST(rules_an_include_starts_at_a_folder_of_headers) {
+    static const source_t sources[] = {
+        {"Game/Private/Use.cpp", "#include \"Thing.h\"\n#include \"Thing/Thing.h\"\nvoid Run() { Wide(); Deep(); }\n"},
+        {"Core/Classes/Thing/Thing.h", "void Deep();\n"},
+        {"Core/Public/Thing.h", "void Wide();\n"},
+        {"Game/Private/Other.cpp", "#include \"Thing.h\"\nvoid Two() { Wide(); Deep(); }\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    ASSERT_STR_EQ(uses(&t, "Wide"), "Game/Private/Other.cpp:2>Core/Public/Thing.h:1, 3>Core/Public/Thing.h:1");
+    /* The index may be wrong about that, so the other one is not left out. */
+    ASSERT_STR_EQ(marked_uses(&t, "Deep"),
+                  "Game/Private/Other.cpp:2~>Core/Classes/Thing/Thing.h:1, 3>Core/Classes/Thing/Thing.h:1");
+    close_tree(&t);
+    PASS();
+}
+
+/* ---- names that only one place knows ---- */
+
+TEST(rules_a_type_that_is_a_macro_elsewhere) {
+    static const source_t sources[] = {{"Main.cpp", "#include \"Types.h\"\n"
+                                                    "#define DISABLE_WARNINGS\n"
+                                                    "struct FHost { int Text; int Other; void Run(); };\n"
+                                                    "void FHost::Run() {\n"
+                                                    "    TCHAR Text[8];\n"
+                                                    "    Text[0] = 1;\n"
+                                                    "    DISABLE_WARNINGS\n"
+                                                    "    Other = 2;\n"
+                                                    "}\n"},
+                                       {"Types.h", "typedef wchar_t TCHAR;\n"},
+                                       {"Hide.h", "#define TCHAR SYSTEM_TCHAR\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 3));
+    ASSERT_STR_EQ(uses(&t, "FHost::Text"), "");
+    ASSERT_STR_EQ(uses(&t, "FHost::Other"), "value 8>3");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_names_within_a_macro_or_a_function) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "int Format; int Low; void Print(...);\n"
+                                "#define LOG(Format, ...) Print(Format, Low, ##__VA_ARGS__)\n"
+                                "int Run(int a) {\n"
+                                "    enum ELevel : int { Low, High = 3 };\n"
+                                "    enum class EKind { Low, Format };\n"
+                                "    ELevel Now = Low;\n"
+                                "    EKind Kind = EKind::Low;\n"
+                                "    return Format + __LINE__;\n"
+                                "}\n"));
+    ASSERT_STR_EQ(uses(&t, "Format"), "value 8>1");
+    ASSERT_STR_EQ(uses(&t, "Low"), "value 2>1");
+    close_tree(&t);
+    PASS();
+}
+
+TEST(rules_the_outer_object_of_a_class) {
+    tree_t t;
+    ASSERT_TRUE(open_source(&t, "class AMyOwner { public: void Tell(); };\n"
+                                "UCLASS(Within = MyOwner)\nclass UMyPart {\n  GENERATED_BODY()\n  void Run();\n};\n"
+                                "void UMyPart::Run() { GetOuterAMyOwner()->Tell(); GetOuterAMissing()->Tell(); }\n"));
+    ASSERT_STR_EQ(callers(&t, "AMyOwner::Tell"), "7>1, 7?");
+    close_tree(&t);
+    PASS();
+}
+
+/* "#include" in the body of a class: each line there calls a macro that makes a member. */
+TEST(rules_members_from_an_included_list) {
+    static const source_t sources[] = {{"Main.cpp",
+                                        "#include \"Names.h\"\n"
+                                        "int Run(FFlags &f) { f.Fog = 1; f.Missing = 2; return (int)EName::Tick; }\n"
+                                        "int Tick; int Fog; int Missing;\n"
+                                        "int Wrong = (int)EName::Missing;\n"},
+                                       {"Names.h", "#define NAME(Number, Name) Name = Number,\n"
+                                                   "enum class EName {\n#include \"Names.inl\"\n    Last };\n"
+                                                   "#undef NAME\n"
+                                                   "#define NAME(Number, Name) unsigned Name : 1;\n"
+                                                   "struct FFlags {\n#include \"Flags.inl\"\n};\n"},
+                                       {"Names.inl", "PUSH(\"TRUE\")\nNAME(0, None)\nNAME(1, Tick)\n"},
+                                       {"Flags.inl", "NAME(0, Fog)\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 4));
+    /* Only the argument in the list itself is left: which macro takes it depends on who includes the file. */
+    ASSERT_STR_EQ(uses(&t, "Tick"), "Names.inl:3?");
+    ASSERT_STR_EQ(uses(&t, "Fog"), "Flags.inl:1?");
+    ASSERT_STR_EQ(uses(&t, "Missing"), "2?, 4?");
+    close_tree(&t);
+    PASS();
+}
+
+/* A macro that chooses another one by the number of arguments, and names made of several parts. */
+TEST(rules_an_alias_made_by_a_chosen_macro) {
+    static const source_t sources[] = {
+        {"Main.cpp", "#include \"Box.h\"\n"
+                     "void Run(FBox2D &b, FRotationMatrix &r) { b.Min = 1; r.Turn(); }\n"},
+        {"Box.h", "#include \"Fwd.h\"\n"
+                  "namespace UE { namespace Math {\n"
+                  "template <class T> struct TBox2 { T Min; };\n"
+                  "template <class T> struct TRotationMatrix { void Turn(); };\n"
+                  "} }\n"
+                  "UE_DECLARE_LWC_TYPE(Box2,, FBox2D);\n"
+                  "UE_DECLARE_LWC_TYPE(RotationMatrix, 44);\n"},
+        {"Fwd.h", "#define DECLARE_EX(TYPE, CC, NAME, PART) typedef UE::Math::T##TYPE<float> F##TYPE##CC##f; "
+                  "typedef UE::Math::T##TYPE<PART> NAME;\n"
+                  "#define DECLARE_3(TYPE, DIM, NAME) DECLARE_EX(TYPE, DIM, NAME, double)\n"
+                  "#define DECLARE_2(TYPE, DIM) DECLARE_3(TYPE, DIM, F##TYPE)\n"
+                  "#define EXPAND(X) X\n"
+                  "#define CHOOSE(A, B, C, MACRO, ...) MACRO\n"
+                  "#define SELECT(...) EXPAND(CHOOSE(__VA_ARGS__, DECLARE_3, DECLARE_2, DECLARE_1))\n"
+                  "#define UE_DECLARE_LWC_TYPE(...) EXPAND(SELECT(__VA_ARGS__)(__VA_ARGS__))\n"
+                  "namespace UE { namespace Math { template <class T> struct TBox2; } }\n"
+                  "using FBox2D = UE::Math::TBox2<double>;\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 3));
+    /* Both aliases are visible, so they are the same type. */
+    ASSERT_STR_EQ(marked_uses(&t, "UE::Math::TBox2::Min"), "value 2>Box.h:3");
+    ASSERT_STR_EQ(callers(&t, "UE::Math::TRotationMatrix::Turn"), "2>Box.h:4");
+    close_tree(&t);
+    PASS();
+}
+
+/* "#define UE_TSPARSE_SET TSet" in front of a shared file that defines "class UE_TSPARSE_SET". */
+TEST(rules_a_class_that_gets_its_name_from_who_includes_it) {
+    static const source_t sources[] = {
+        {"Main.cpp", "#include \"Set.h\"\n"
+                     "struct FItem { void Use(); };\n"
+                     "void Run(TSet<FItem> &s) { s.Add(1); s.First().Use(); }\n"},
+        {"Set.h", "template <class T> class TSet;\n"
+                  "#define UE_TSPARSE_SET TSet\n#include \"SparseSet.h.inl\"\n#undef UE_TSPARSE_SET\n"},
+        {"SparseSet.h.inl",
+         "template <class T>\nclass UE_TSPARSE_SET {\npublic:\n  void Add(int);\n  T &First();\n};\n"}};
+    tree_t t;
+    ASSERT_TRUE(open_sources(&t, sources, 3));
+    ASSERT_STR_EQ(callers(&t, "TSet::Add"), "3>SparseSet.h.inl:4");
+    ASSERT_STR_EQ(callers(&t, "FItem::Use"), "3>2");
+    close_tree(&t);
+    PASS();
+}
+
 SUITE(refs_rules) {
     RUN_TEST(rules_every_line_with_the_name_is_in_the_answer);
     RUN_TEST(rules_what_is_declared_still_counts);
@@ -2897,4 +3165,15 @@ SUITE(refs_rules) {
     RUN_TEST(rules_lists_in_macro_calls_at_file_level);
     RUN_TEST(rules_lists_in_containers);
     RUN_TEST(rules_lists_in_files_that_do_not_see_the_class);
+    RUN_TEST(rules_the_precompiled_header_of_a_module);
+    RUN_TEST(rules_a_forced_header_under_a_condition);
+    RUN_TEST(rules_a_name_with_its_scope_that_is_the_only_one);
+    RUN_TEST(rules_a_namespace_that_takes_in_another_one);
+    RUN_TEST(rules_an_include_starts_at_a_folder_of_headers);
+    RUN_TEST(rules_a_type_that_is_a_macro_elsewhere);
+    RUN_TEST(rules_names_within_a_macro_or_a_function);
+    RUN_TEST(rules_the_outer_object_of_a_class);
+    RUN_TEST(rules_members_from_an_included_list);
+    RUN_TEST(rules_an_alias_made_by_a_chosen_macro);
+    RUN_TEST(rules_a_class_that_gets_its_name_from_who_includes_it);
 }

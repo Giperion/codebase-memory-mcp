@@ -466,7 +466,9 @@ Type Resolver::call_result(const Found &f, const Type *args, uint32_t arg_count,
 
 Type Resolver::generated_type(uint32_t name) const {
     Type t;
-    t.symbol = name == n_static_class ? shared.uclass : name == n_static_struct ? shared.uscriptstruct : uint32_t(NONE);
+    t.symbol = name == n_static_class    ? shared.uclass
+               : name == n_static_struct ? shared.uscriptstruct
+                                         : outer_class(name);
     t.kind = t.symbol == NONE ? T_UNKNOWN : T_CLASS;
     t.pointers = t.symbol != NONE;
     t.why = t.symbol == NONE ? WHY_NO_RESULT : WHY_NONE;
@@ -1082,6 +1084,24 @@ static bool is_attribute(const View &v, uint32_t i) {
     return false;
 }
 
+// "#define LOG(Format, ...) Print(Format, __VA_ARGS__)": within it both mean nothing else.
+bool Resolver::is_macro_parameter(uint32_t macro, uint32_t name) const {
+    if (macro == NONE || name == NONE || ix.decls[macro].kind != CBM_SYM_MACRO) {
+        return false;
+    }
+    View v = file_view(ix.decls[macro].file);
+    uint32_t i = ix.decls[macro].name_token + 1;
+    if (v.at(i) != TK_MACRO_PARAMETERS) {
+        return false;
+    }
+    for (i += 2; i < v.count && v.t[i] != ')' && v.t[i] != TK_LINE_END; i++) {
+        if (v.name(i) == name || (v.t[i] == TK_ELLIPSIS && (name == shared.n_va_args || name == shared.n_va_opt))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // A function of an object can only be called: "x.f" without arguments behind it is a value, unless a macro adds them.
 bool Resolver::is_no_function(Body &b, uint32_t i) {
     const View &v = b.view;
@@ -1107,6 +1127,9 @@ Use Resolver::resolve_once(Body &b, uint32_t i) {
         Use use;
         use.declares = true;
         return use;
+    }
+    if (is_macro_parameter(b.symbol, b.view.name(i))) {
+        return Use();
     }
     if (Use member; resolve_initialized(b, i, member)) {
         return member;
@@ -1426,6 +1449,13 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
                 }
                 return undecided(f.why == WHY_NOT_FOUND ? WHY_NO_MEMBER : f.why);
             }
+        } else if (outer.kind == T_LOCAL && body->view.t == v.t) { // "enum class ELocal { A }": nothing the index knows
+            for (uint32_t k = outer.symbol, end = skip_group(v, k); k < end; k++) {
+                if (v.name(k) == name) {
+                    return use;
+                }
+            }
+            return undecided(WHY_NO_MEMBER);
         } else {
             return undecided(outer.kind == T_PARAM ? WHY_DEPENDENT : outer.why ? outer.why : WHY_TYPE_UNKNOWN);
         }
@@ -1475,7 +1505,7 @@ Use Resolver::resolve_in(Body &b, const View &v, uint32_t i) {
             return use;
         }
     }
-    if (!f && ix.name(name).ends_with(cbm_refs_api_tail)) {
+    if (!f && (ix.name(name).ends_with(cbm_refs_api_tail) || shared.predefined.count(name))) {
         use.kind = USE_MACRO;
         use.decided = true;
         return use;

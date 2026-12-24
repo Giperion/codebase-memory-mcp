@@ -146,6 +146,14 @@ void Shared::read_includers() {
     });
 }
 
+void Shared::read_forced() {
+    for (uint32_t f = 0; f < ix.head->files; f++) {
+        for (const ni_forced_t *h = ix.forced_in(f); h->file != NONE; h++) {
+            forced[h->file].push_back(f);
+        }
+    }
+}
+
 Shared::Shared(const RefIndex &ix)
     : ix(ix), alias_types(ix.head->symbols), value_types(ix.head->symbols), functions(ix.head->symbols),
       class_bases(ix.head->symbols), parameters(ix.head->symbols), special_arguments(ix.head->symbols),
@@ -202,6 +210,7 @@ Shared::Shared(const RefIndex &ix)
         }
     });
     read_includers();
+    read_forced();
     read_libraries();
     auto first = [](const std::vector<uint32_t> &found) { return found.empty() ? uint32_t(NONE) : found[0]; };
     shared_ref_class = first(classes(cbm_refs_names.created));

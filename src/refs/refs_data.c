@@ -3,11 +3,13 @@
 #include <stddef.h>
 
 const char *const cbm_refs_open_folders[] = {"/Public/", "/Classes/", "/Internal/", NULL};
+const char *const cbm_refs_root_folders[] = {"/Public/", "/Classes/", "/Internal/", "/Private/", NULL};
 const char *const cbm_refs_aside_folders[] = {"/Programs/", "/Extras/", NULL};
 const char *const cbm_refs_platform_folders[] = {"/Mac/",        "/Linux/",    "/Android/",  "/IOS/",
                                                  "/Apple/",      "/Unix/",     "/TVOS/",     "/Posix/",
                                                  "/LinuxArm64/", "/VisionOS/", "/IntelICX/", NULL};
 const char *const cbm_refs_source_tails[] = {".c", ".cpp", ".cc", ".cxx", ".m", ".mm", ".ispc", ".c++", NULL};
+const char *const cbm_refs_unforced_tails[] = {".c", ".m", ".mm", ".ispc", ".isph", NULL};
 const char *const cbm_refs_dialect_tails[] = {".ispc", ".isph", NULL};
 const char cbm_refs_core_folder[] = "Engine/Source/Runtime/Core/Public/";
 const char cbm_refs_generated_tail[] = ".generated.h";
@@ -125,6 +127,7 @@ const cbm_refs_names_t cbm_refs_names = {
     .static_struct = "StaticStruct",
     .struct_of = "UScriptStruct",
     .generated_start = "Execute_",
+    .outer_start = "GetOuter",
     .created = "TSharedRef",
 };
 

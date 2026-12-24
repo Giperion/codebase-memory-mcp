@@ -36,6 +36,7 @@ void ni_join_end(ni_join_t *j) {
     free(j->files);
     free(j->placed);
     free(j->scopes);
+    free(j->forced);
 }
 
 /* ---- files ---- */

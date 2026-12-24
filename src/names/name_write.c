@@ -3,6 +3,7 @@
 #include "names/name_join.h"
 
 #include "names/name_match.h"
+#include "names/name_modules.h"
 #include "names/name_rank.h"
 #include "names/pool.h"
 
@@ -158,7 +159,9 @@ static bool lay_out(writer_t *w, const char *path, bool in_memory) {
                                               [NI_TOKENS] = 2 * j->token_count,
                                               [NI_LINES] = j->line_count,
                                               [NI_LOCAL_NAMES] = 4 * j->local_name_count,
-                                              [NI_LINKS] = j->link_count * sizeof(ni_link_t)};
+                                              [NI_LINKS] = j->link_count * sizeof(ni_link_t),
+                                              [NI_MODULES] = j->b->module_bytes,
+                                              [NI_FORCED] = j->forced_count * sizeof(ni_forced_t)};
     if (j->local_name_count >= UINT32_MAX) {
         return false;
     }
@@ -210,6 +213,10 @@ static void write_small_sections(writer_t *w) {
     write_lengths(j, 0, j->name_count, section(w, NI_LENGTHS));
     write_lengths(j, j->name_count, j->word_count, section(w, NI_WORD_LENGTHS));
     memcpy(section(w, NI_SCOPES), j->scopes, j->scope_count * sizeof(ni_scope_t));
+    if (j->b->module_bytes) {
+        memcpy(section(w, NI_MODULES), j->b->modules, j->b->module_bytes);
+    }
+    memcpy(section(w, NI_FORCED), j->forced, j->forced_count * sizeof(ni_forced_t));
 }
 
 /* ---- file by file ---- */
@@ -564,7 +571,8 @@ static bool write_index(writer_t *w) {
     cbm_pool_for(chunks(j->file_count, FILE_CHUNK), 0, write_files, w);
     memcpy(section(w, NI_FILES), j->placed, j->file_count * sizeof(*j->placed));
     cbm_pool_for(j->shards, 0, free_piles, w);
-    if (!ni_resolve_links(j, section(w, NI_LINKS)) || !write_postings(w)) {
+    if (!ni_resolve_links(j, section(w, NI_LINKS)) ||
+        !ni_exclude_included(j, section(w, NI_FILES), section(w, NI_LINKS)) || !write_postings(w)) {
         return false;
     }
     cbm_pool_for(chunks(j->word_count, NAME_CHUNK), 0, write_words, w);
@@ -592,7 +600,7 @@ static bool finish(cbm_name_builder_t *b, const char *path, goal_t goal) {
         return false;
     }
     ni_join_t *j = &w->join;
-    bool done = ni_join_begin(j, b) && ni_join_files(j) && ni_join_names(j) && ni_join_scopes(j);
+    bool done = ni_join_begin(j, b) && ni_join_files(j) && ni_join_names(j) && ni_join_scopes(j) && ni_join_modules(j);
     w->fame = done ? calloc(j->name_count + 1ull, sizeof(*w->fame)) : NULL;
     done = w->fame && lay_out(w, path, goal.in_memory) && write_index(w) &&
            (goal.in_memory ? ni_output_publish_memory(&w->out, goal.file, goal.changed, w->shared)

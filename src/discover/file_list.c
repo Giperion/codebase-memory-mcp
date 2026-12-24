@@ -924,10 +924,22 @@ static bool apply_project(cbm_ue_project_t *project, const cbm_file_list_opts_t 
 
 /* ---- the list ---- */
 
+static bool is_module(const entry_t *entry) {
+    return entry->descriptor && ends_with(entry->name, strlen(entry->name), ".Build.cs", 9);
+}
+
 static size_t count_files(const dir_t *dir) {
     size_t count = 0;
     for (size_t i = 0; i < dir->count; i++) {
         count += dir->entries[i].dir ? count_files(dir->entries[i].dir) : dir->entries[i].wanted;
+    }
+    return count;
+}
+
+static size_t count_modules(const dir_t *dir) {
+    size_t count = 0;
+    for (size_t i = 0; i < dir->count; i++) {
+        count += dir->entries[i].dir ? count_modules(dir->entries[i].dir) : is_module(&dir->entries[i]);
     }
     return count;
 }
@@ -952,6 +964,9 @@ static bool emit(const tree_t *tree, const dir_t *dir, uint32_t flags, bool no_t
             ok = emit(tree, entry->dir, flags & DIR_INHERITED, no_third_party, skipped, out);
         } else if (entry->wanted) {
             out->files[out->count++] = listed_file(tree, entry, flags);
+        }
+        if (is_module(entry)) {
+            out->modules[out->module_count++] = listed_file(tree, entry, flags);
         }
     }
     return ok;
@@ -1075,7 +1090,8 @@ static bool add_left_out(const tree_t *tree, cbm_file_list_t *out) {
 static bool finish_list(const cbm_file_list_opts_t *opts, const tree_t *tree, cbm_file_list_t *out) {
     size_t count = count_files(tree->top);
     out->files = malloc((count + 1) * sizeof(*out->files));
-    if (!out->files) {
+    out->modules = malloc((count_modules(tree->top) + 1) * sizeof(*out->modules));
+    if (!out->files || !out->modules) {
         return false;
     }
     strings_t skipped = {0};
@@ -1163,6 +1179,7 @@ void cbm_file_list_free(cbm_file_list_t *list) {
         free(memory);
     }
     free(list->files);
+    free(list->modules);
     free((void *)list->skipped_dir_paths);
     free((void *)list->unreadable);
     free(list->left_out_files);

@@ -6,6 +6,7 @@
 #include "foundation/platform.h"
 #include "foundation/win_utf8.h"
 #include "names/name_internal.h"
+#include "names/name_modules.h"
 #include "names/name_source.h"
 #include "names/pool.h"
 
@@ -14,7 +15,7 @@
 #include <string.h>
 
 /* More than 16 threads only queue up in the file system. */
-enum { MAX_WORKERS = 128, AUTO_WORKERS = 16, WATCH_MS = 250, FILE_LIMIT_MS = 10000, MAX_WIDE_PATH = 32767 };
+enum { MAX_WORKERS = 128, AUTO_WORKERS = 16, WATCH_MS = 250, FILE_LIMIT_MS = 10000 };
 
 /* The low bits of scan_t.state; the rest counts the files of the thread, so a state says which file it belongs to. */
 enum { IDLE = 0, SCANNING = 1, ABANDONED = 2, STATE_MASK = 3, NEXT_FILE = 4 };
@@ -188,22 +189,6 @@ static bool scan_file(stage_t *s, int shard, scan_t *scan, const cbm_listed_file
     return true;
 }
 
-/* `path` holds the root folder and has room for the rest. */
-static cbm_source_status_t read_file(const stage_t *s, scan_t *scan, wchar_t *path, size_t root_len,
-                                     const cbm_listed_file_t *file) {
-    if (file->id && s->volume != INVALID_HANDLE_VALUE) {
-        cbm_source_status_t status = cbm_source_read_id(&scan->source, s->volume, file->id, file->size);
-        if (status != CBM_SOURCE_UNREADABLE) {
-            return status;
-        }
-    }
-    int len = MultiByteToWideChar(CP_UTF8, 0, file->path, -1, path + root_len, MAX_WIDE_PATH - (int)root_len);
-    for (int i = 0; i < len; i++) {
-        path[root_len + i] = path[root_len + i] == L'/' ? L'\\' : path[root_len + i];
-    }
-    return len ? cbm_source_read(&scan->source, path, file->size) : CBM_SOURCE_UNREADABLE;
-}
-
 static bool handle_file(stage_t *s, int shard, scan_t *scan, wchar_t *path, size_t root_len,
                         const cbm_listed_file_t *file) {
     if (s->old && cbm_name_index_file_current(s->old, file) &&
@@ -217,7 +202,8 @@ static bool handle_file(stage_t *s, int shard, scan_t *scan, wchar_t *path, size
         atomic_store(&s->stop, true);
         return true;
     }
-    cbm_source_status_t status = read_file(s, scan, path, root_len, file);
+    cbm_source_status_t status =
+        cbm_source_read_below(&scan->source, s->volume, path, root_len, file->path, file->id, file->size);
     if (status == CBM_SOURCE_NO_TEXT || status == CBM_SOURCE_TOO_LARGE) { /* the old symbols are gone for certain */
         add_failure(s, file->path, cbm_source_status_text(status), false);
         return true;
@@ -259,7 +245,7 @@ static void worker(void *arg) {
     stage_t *s = own.stage;
     scan_t *scan = s->scans[own.shard];
     size_t root_len = wcslen(s->root);
-    wchar_t *path = malloc((MAX_WIDE_PATH + 1) * sizeof(*path));
+    wchar_t *path = malloc(CBM_SOURCE_PATH * sizeof(*path));
     bool ours = true;
     if (path) {
         wmemcpy(path, s->root, root_len);
@@ -387,6 +373,16 @@ static bool list_files(stage_t *s) {
     r->unused_plugin_files = s->list.unused_plugin_files;
     r->unused_third_party_files = s->list.unused_third_party_files;
     return listed;
+}
+
+static void add_unread(void *context, const char *path, const char *reason) {
+    add_failure(context, path, reason, true);
+}
+
+/* They are read every time: that takes less than to find out which of them have changed. */
+static bool read_modules(stage_t *s) {
+    ni_modules_from_t from = {&s->list, s->root, s->volume, s->old, add_unread, s};
+    return ni_read_modules(s->builder, &from);
 }
 
 static int compare_path(const void *path, const void *file) {
@@ -539,6 +535,9 @@ static const char *run(stage_t *s, bool reuse) {
         atomic_store(&s->stop, true);
     }
     complete_queue(&s->queue);
+    if (listed && !read_modules(s)) {
+        atomic_store(&s->stop, true);
+    }
     wait_for_workers(s, started);
     r->scanned = atomic_load(&s->scanned);
     r->reused = atomic_load(&s->reused);

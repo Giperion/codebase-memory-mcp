@@ -15,7 +15,7 @@
 enum {
     /* Raise it with every change of the layout, of the name order, of cbm_name_letters() or of what
      * the scanners report: unchanged files are never scanned again. */
-    NI_VERSION = 8,
+    NI_VERSION = 9,
     NI_MAX_NAME = 4096,
     NI_MAX_DEPTH = 200, /* deeper scopes are attached here: only broken code gets there */
     NI_ALIGN = 64,
@@ -63,6 +63,8 @@ typedef enum {
     NI_LINES,       /* uint8_t[] */
     NI_LOCAL_NAMES, /* uint32_t[]: name or word for each of cbm_token_sink_t.names */
     NI_LINKS,       /* ni_link_t[]: the files that each file includes */
+    NI_MODULES,     /* char[]: what the *.Build.cs say, see name_modules.c */
+    NI_FORCED,      /* ni_forced_t[]: lists of headers that the build puts in front of a source; the first is empty */
     NI_SECTION_COUNT
 } ni_section_t;
 #define NI_LAST_CHECKED NI_WORD_LENGTHS /* the sections up to here are checked when the file is opened */
@@ -103,8 +105,8 @@ typedef struct {
     uint64_t tokens, lines, names, links; /* starts in the sections */
     uint32_t flags, lang, first, count;   /* first, count: in NI_DECLS */
     uint32_t token_count, line_count, name_count, link_count;
-    uint32_t marks; /* NI_FILE_* */
-    uint32_t unused;
+    uint32_t marks;  /* NI_FILE_* */
+    uint32_t forced; /* first of its rows in NI_FORCED */
 } ni_file_t;
 enum { NI_FILE_TOKENS = 1 /* has tokens, even if none */, NI_FILE_TRUNCATED = 2 };
 
@@ -125,6 +127,11 @@ typedef struct {
     uint32_t name; /* as written */
     uint32_t file; /* NI_NO_ID = not in the index */
 } ni_link_t;
+
+typedef struct {
+    uint32_t file; /* NI_NO_ID = the list ends here */
+    uint32_t likely;
+} ni_forced_t;
 
 /* The part of an index file that does not change with the numbers of names and files: NI_TOKENS and NI_LINES, 40 % of
  * it. A version in memory maps these pages instead of copying them. */
@@ -166,6 +173,9 @@ struct cbm_name_index {
     const uint8_t *lines;
     const uint32_t *local_names;
     const ni_link_t *links;
+    const char *modules;
+    uint64_t module_bytes;
+    const ni_forced_t *forced;
     struct ni_memory *memory; /* where the data is, if not in the file */
     ni_shared_t shared;       /* what a newer version can take from the file */
     long volatile *users;     /* of this data: several of these structures can share it */
@@ -391,6 +401,8 @@ struct cbm_name_builder {
     ni_shard_t *shards;
     int shard_count;
     char *root, *project;
+    char *modules; /* NI_MODULES */
+    uint64_t module_bytes;
     const cbm_name_index_t *volatile old; /* where unchanged files are */
     SRWLOCK lang_lock;
     ni_lang_t langs[NI_MAX_LANGS];

@@ -45,6 +45,9 @@ typedef struct {
 
     ni_scope_t *scopes;
     uint32_t scope_count;
+
+    ni_forced_t *forced;
+    uint32_t forced_count, forced_cap;
 } ni_join_t;
 
 bool ni_join_begin(ni_join_t *j, cbm_name_builder_t *b);

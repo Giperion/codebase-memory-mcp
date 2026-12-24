@@ -460,6 +460,39 @@ void Resolver::read_made_parameters(Body &b) {
     }
 }
 
+// "enum class ELocal : uint8 { A, B = 2 };" at token i. The index has only those outside of functions.
+void Resolver::read_local_enum(Body &b, uint32_t i, uint32_t scope_end) {
+    const View &v = b.view;
+    uint32_t k = i + 1, name = 0;
+    bool scoped = v.at(k) == K_CLASS || v.at(k) == K_STRUCT;
+    k += scoped;
+    if (v.is_name(k)) {
+        name = k++;
+    }
+    if (v.at(k) == ':') {
+        while (k < v.count && v.t[k] != '{' && v.t[k] != ';') {
+            k++;
+        }
+    }
+    if (v.at(k) != '{' || b.match[k] == NONE) {
+        return;
+    }
+    uint32_t end = b.match[k];
+    Type number;
+    number.kind = T_BUILTIN;
+    number.symbol = K_INT;
+    if (name) {
+        b.locals.push_back({v.name(name), name, scope_end, i, k, 0, 0, LOCAL_CLASS, 2, {}});
+    }
+    for (uint32_t e = k + 1; e < end; e++) {
+        if (v.is_name(e) && (v.t[e - 1] == '{' || v.t[e - 1] == ',')) {
+            b.locals.push_back({v.name(e), e, scoped ? end : scope_end, NONE, NONE, 0, 0, LOCAL_PLAIN, 2, number});
+        } else if (v.t[e] == '(' || v.t[e] == '{') {
+            e = skip_group(v, e);
+        }
+    }
+}
+
 // Of the declaration that the body holds: `name_at` and `body_at` are its tokens there, NONE if it has none.
 void Resolver::find_locals(Body &b, uint8_t kind, uint32_t name_at, uint32_t body_at) {
     const View &v = b.view;
@@ -488,6 +521,12 @@ void Resolver::find_locals(Body &b, uint8_t kind, uint32_t name_at, uint32_t bod
     size_t header_level = 0;
     bool begins = false, label = false;
     uint32_t begins_at = NONE, statement = NONE; // `statement`: where the last one began
+    // "TCHAR Text[8];": a type, though some header has a macro of this name, too.
+    auto declares = [&](uint32_t i) {
+        enum { TYPES = 1u << CBM_SYM_CLASS | 1u << CBM_SYM_STRUCT | 1u << CBM_SYM_ENUM | 1u << CBM_SYM_ALIAS };
+        uint16_t next = v.at(i + 2);
+        return (next == '[' || next == ';' || next == '=' || next == ',') && (ix.kinds_of(v.name(i)) & TYPES);
+    };
     for (uint32_t i = start; i < v.count; i++) {
         uint16_t t = v.t[i];
         begins |= i == begins_at;
@@ -504,6 +543,9 @@ void Resolver::find_locals(Body &b, uint8_t kind, uint32_t name_at, uint32_t bod
                 b.locals.push_back({v.name(name), name, braces.back().end, i, k, 0, 0, LOCAL_CLASS, 2, {}});
                 blocks.push_back(k);
             }
+        }
+        if (t == K_ENUM && i > start) {
+            read_local_enum(b, i, braces.back().end);
         }
         if (t == '{' && i > start) { // a member function of a local class
             uint32_t k = i - 1;
@@ -606,7 +648,7 @@ void Resolver::find_locals(Body &b, uint8_t kind, uint32_t name_at, uint32_t bod
                 read_parameters(b, open, b.match[j]);
             }
         } else if (begins && t >= CBM_FIRST_NAME &&
-                   ((v.is_name(i + 1) && is_annotation(v.name(i))) ||
+                   ((v.is_name(i + 1) && is_annotation(v.name(i)) && !declares(i)) ||
                     (v.at(i + 1) == '(' && shared.is_macro(v.name(i)) && b.match[i + 1] != NONE &&
                      v.at(b.match[i + 1] + 1) != ';' && v.at(b.match[i + 1] + 1) != '.' &&
                      v.at(b.match[i + 1] + 1) != '{'))) {

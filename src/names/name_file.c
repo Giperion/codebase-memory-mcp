@@ -113,6 +113,8 @@ static bool sizes_fit(const ni_header_t *head) {
         [NI_LINES] = head->span[NI_LINES].size,
         [NI_LOCAL_NAMES] = head->span[NI_POSTINGS].size,
         [NI_LINKS] = head->span[NI_LINKS].size / sizeof(ni_link_t) * sizeof(ni_link_t),
+        [NI_MODULES] = head->span[NI_MODULES].size,
+        [NI_FORCED] = head->span[NI_FORCED].size / sizeof(ni_forced_t) * sizeof(ni_forced_t),
     };
     uint64_t end = sizeof(*head);
     for (int i = 0; i < NI_SECTION_COUNT; i++) {
@@ -296,6 +298,9 @@ static void set_sections(cbm_name_index_t *ix, const char *base) {
     ix->lines = SECTION(ix, base, NI_LINES);
     ix->local_names = SECTION(ix, base, NI_LOCAL_NAMES);
     ix->links = SECTION(ix, base, NI_LINKS);
+    ix->modules = SECTION(ix, base, NI_MODULES);
+    ix->module_bytes = ix->head->span[NI_MODULES].size;
+    ix->forced = SECTION(ix, base, NI_FORCED);
 }
 
 static cbm_name_index_t *new_index(void) {

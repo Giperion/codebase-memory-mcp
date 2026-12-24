@@ -98,6 +98,10 @@ struct RefIndex {
         const ni_link_t *first = index->links + files[file].links;
         return {first, first + files[file].link_count};
     }
+    // The headers that the build puts in front of the file: rows up to one with the file NONE.
+    const ni_forced_t *forced_in(uint32_t file) const {
+        return index->forced + files[file].forced;
+    }
     const char *path(uint32_t file) const {
         return index->paths + files[file].path;
     }
